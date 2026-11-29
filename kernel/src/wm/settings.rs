@@ -80,7 +80,8 @@ pub(super) fn content_height(window: &Window, page: Page) -> usize {
         Page::System | Page::Appearance => 270,
         Page::Display => DISPLAY_CARD_H,
         Page::Storage => 162,
-        Page::Devices | Page::About => 150,
+        Page::Devices => 150,
+        Page::About => 180,
         Page::Input => 116,
         Page::Network => 166,
     };
@@ -94,7 +95,20 @@ pub(super) fn interval_button(window: &Window) -> Rect {
     Rect::new(window.x + 30, window.y + TITLEBAR_H as i32 + 172, 230, 28)
 }
 
+pub(super) fn copy_button(window: &Window) -> Rect {
+    Rect::new(window.x + 30, window.y + TITLEBAR_H as i32 + 148, 220, 28)
+}
+
 impl Wm {
+    pub(super) fn restore_defaults(&mut self) {
+        self.confirm_defaults = false;
+        self.prefs.accent = prefs::Prefs::DEFAULT.accent;
+        self.prefs.gradient = prefs::Prefs::DEFAULT.gradient;
+        self.accent = ACCENTS[self.prefs.accent as usize];
+        fill_wallpaper(&mut self.wallpaper, self.width, self.height, self.prefs.gradient);
+        self.save_preferences();
+        invalidate();
+    }
     pub(super) fn cycle_interval(&mut self) {
         self.prefs.sample_seconds = match self.prefs.sample_seconds {
             1 => 2,
@@ -130,7 +144,7 @@ impl Wm {
             Page::Display => self.draw_display(f, &w, mx, my),
             Page::Input => self.draw_input(f, &w),
             Page::About => {
-                self.card(f, x, y, width, 150, "About ZenithOS");
+                self.card(f, x, y, width, 180, "About ZenithOS");
                 draw_text(
                     f,
                     self.width,
@@ -143,6 +157,9 @@ impl Wm {
                 );
                 self.monitor_row(f, left, y + 72, right, "Kernel", env!("CARGO_PKG_VERSION"));
                 self.monitor_row(f, left, y + 102, right, "License", "MIT");
+                let r = copy_button(&w);
+                let label = if self.copied_until != 0 { "Copied" } else { "Copy system information" };
+                draw_button(f, self.width, height, &r, label, false, r.contains(mx, my), self.accent);
             }
             Page::System => {
                 self.card(f, x, y, width, 244, "System");

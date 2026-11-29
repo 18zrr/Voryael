@@ -5,8 +5,7 @@ use super::*;
 pub(super) struct Tab {
     pub(super) dir: String,
     pub(super) query: String,
-    pub(super) reverse: bool,
-    pub(super) grid: bool,
+    pub(super) view: prefs::ExplorerView,
     back: Vec<String>,
     forward: Vec<String>,
     selection: usize,
@@ -18,8 +17,7 @@ impl Tab {
         Self {
             dir: String::new(),
             query: String::new(),
-            reverse: false,
-            grid: false,
+            view: prefs::ExplorerView::DEFAULT,
             back: Vec::new(),
             forward: Vec::new(),
             selection: 0,
@@ -37,6 +35,7 @@ fn remember(history: &mut Vec<String>, location: String) {
 
 impl Files {
     pub(super) fn set_listing(&mut self, mut entries: Vec<(String, bool)>) {
+        self.read_failed = false;
         let query = self.tab.query.as_bytes();
         if !query.is_empty() {
             entries.retain(|(name, _)| {
@@ -47,11 +46,12 @@ impl Files {
         }
         entries.sort_unstable_by(|a, b| {
             let names = a.0.cmp(&b.0);
-            b.1.cmp(&a.1).then(if self.tab.reverse {
-                names.reverse()
+            if self.tab.view.by_kind {
+                let kind = a.1.cmp(&b.1);
+                (if self.tab.view.descending { kind.reverse() } else { kind }).then(names)
             } else {
-                names
-            })
+                b.1.cmp(&a.1).then(if self.tab.view.descending { names.reverse() } else { names })
+            }
         });
         self.entries = entries;
         self.status = if query.is_empty() {
@@ -118,6 +118,25 @@ impl Files {
         self.input.clone_from(&self.tab.query);
     }
 
+    pub(super) fn clear_search(&mut self) {
+        self.tab.query.clear();
+        self.refresh();
+    }
+
+    pub(super) fn open_location(&mut self) {
+        self.mode = Mode::Browse;
+        if self.input.is_empty() { return; }
+        let mut path = if self.input.starts_with('/') { String::new() } else { self.tab.dir.clone() };
+        for part in self.input.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => path.truncate(path.rfind('/').unwrap_or(0)),
+                name => { path.push('/'); path.push_str(name); }
+            }
+        }
+        if path == self.tab.dir { self.clear_search(); } else { self.navigate(path); }
+    }
+
     fn switch_tab(&mut self, slot: usize) {
         if let Some(new) = self.other_tabs[slot].take() {
             self.tab.selection = self.selected;
@@ -139,6 +158,7 @@ impl Files {
 
     fn open_slot(&mut self, i: usize) {
         let mut tab = Tab::new();
+        tab.view = self.tab.view;
         tab.dir.clone_from(&self.tab.dir);
         self.other_tabs[i] = Some(tab);
         self.switch_tab(i);
@@ -212,8 +232,9 @@ impl Files {
                 match i {
                     0 => self.travel(false),
                     1 => self.travel(true),
+                    2 if !self.tab.query.is_empty() => self.clear_search(),
                     2 => self.search(),
-                    3 => self.tab.grid = !self.tab.grid,
+                    3 => self.tab.view.grid = !self.tab.view.grid,
                     _ => self.close_tab(),
                 }
                 return true;
@@ -268,8 +289,8 @@ impl Files {
         for (i, label) in [
             "Back",
             "Forward",
-            "Find",
-            if self.tab.grid { "List" } else { "Grid" },
+            if self.tab.query.is_empty() { "Find" } else { "Clear" },
+            if self.tab.view.grid { "List" } else { "Grid" },
             "Close",
         ]
         .iter()
@@ -282,7 +303,7 @@ impl Files {
                 h,
                 &r,
                 label,
-                false,
+                i == 2 && !self.tab.query.is_empty(),
                 r.contains(mx, my),
                 ACCENTS[0],
             );

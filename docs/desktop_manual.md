@@ -1,16 +1,34 @@
-# ZenithOS v0.4.0 — Aurora desktop guide
+# ZenithOS v0.4.1 — Aurora desktop guide
 
 **Zenith Settings:** choose a page in the sidebar (tabs on narrow windows), or
 use Tab/Shift+Tab. On System, click the interval button or press Enter to
 cycle Monitor's sampling interval. Settings persist on writable Zenith FS.
-Display changes require a supported guest adapter.
+Display changes require a supported guest adapter. On **Style**, **Restore
+defaults** asks before restoring the lilac accent and landscape wallpaper.
+Choose **Restore** (Enter) or **Cancel** (Esc). Resolution and Monitor
+preferences are unaffected. A failed save is reported as session-only.
+On **About**, **Copy system information** copies the OS release, kernel
+version, and architecture as plain text. The button reads **Copied** for two seconds.
+
+The desktop's upper-right badge and **Settings → Display** show the monitor's
+preferred refresh rate in Hz, or **Not reported** if unavailable.
 
 **Zenith Monitor:** CPU activity is the share of elapsed scheduler time spent
 outside the idle task on the boot CPU. The second graph shows usage of the
 128 MiB kernel heap, not total physical RAM. Up to 60 samples are shown;
-closing/minimizing resets the visible history. Scroll for storage, boot and
+closing/minimizing a live Monitor resets the visible history. **Pause**
+freezes the task list and graphs at the displayed sample time (seconds since
+boot). Click the control or press **Space** to pause or resume. Space still
+types a space in the task search. The window title shows **Paused** until
+**Resume** starts a fresh interval.
+Press **R** outside the search field to clear both graphs and start sampling
+again. The last-sample time reads **pending** until the first fresh interval.
+Scroll for storage, boot and
 input details. Use `tasks` in Terminal for the raw task counters.
-Press S to sort by CPU share or ID. Ctrl+F filters names; Enter keeps
+Press **S** to switch between CPU share (highest first) and ID (lowest first).
+Press **D** to reverse the current order. Column and direction are saved on
+writable Zenith FS. Missing or unsupported sort settings use ascending ID.
+Ctrl+F filters names; Enter keeps
 the filter and Esc clears it. Disk counters are successful 512-byte PIO
 sector transfers since boot, including metadata I/O.
 
@@ -23,16 +41,28 @@ use session power actions, or inspect the last eight notifications. Dismiss
 latest or clear history. Volume control is unavailable. Logout clears both
 notification history and the clipboard.
 
+**Screenshot:** press **F10** to save the desktop, including the pointer, to
+the root of the mounted Zenith FS volume. Press **F3** for the notification
+with its filename (for example, `/Screenshot-0001.qoi`) or a save error.
+Captures use lossless QOI at the guest resolution and never replace an
+existing file. Explorer's **F5** refreshes the listing.
+
 Right-click empty desktop space for Terminal, File Manager, Settings, About,
 or Refresh. Use Up/Down and Enter, or click an item; Esc dismisses the menu.
-F1 opens Launchpad. On short displays, wheel over the application tiles to
+In Explorer or Monitor, click **Help** in the title bar or press **F1** to
+show keyboard shortcuts for that window.
+Press **Esc** or **F1** to return. Elsewhere F1 opens Launchpad; **Shift+F1**
+opens it from either app as well. On short displays, wheel over the application tiles to
 reveal the remaining rows; the search box and session buttons stay in place.
 Arrow keys also bring the selected tile into view. Hover dock icons for labels. The clock and date use firmware
-time; `--:--` indicates an unavailable RTC.
+time; `--:--` indicates an unavailable RTC. Hover over the clock for the
+full date (`YYYY-MM-DD`). The tooltip updates when the date changes.
 
 Use titlebar controls to minimize, maximize/restore or close windows. Drag
 the titlebar to move a window; drag its resize handle to resize. Clicking a
 running dock icon focuses/restores it, or minimizes the active window.
+Closing the focused window returns to the most recently focused visible
+window. Closing a background window leaves the active window in front.
 Alt+Tab / Alt+Shift+Tab cycle applications. About shows release metadata,
 boot mode, memory and available display/pointer information.
 
@@ -42,8 +72,23 @@ The launcher still accepts `file`. Ctrl+T opens a directory tab, Ctrl+Tab /
 Ctrl+Shift+Tab switches, and Ctrl+W closes one (up to four). Click a breadcrumb
 or use Alt+Left/Right for per-tab back/forward history. Wide browse windows
 show a Locations sidebar. Ctrl+F filters the current folder by name on Enter;
-Esc clears the filter. Click the Name header to reverse sorting. Grid/List or
-Ctrl+G changes the view.
+Esc or the highlighted **Clear** button clears the filter. Click **Name** or **Kind** to sort; click the active
+header again to reverse direction. Grid/List or Ctrl+G changes the view.
+The active tab's view, sort column, and direction are remembered on writable
+Zenith FS, including after reboot.
+
+**Ctrl+L** accepts a folder path: `/` starts at the volume root, while a
+relative path starts in the current tab's folder. `.` and `..` are supported.
+Press **Enter** to navigate or **Esc** to cancel. A failed lookup leaves the
+current listing in place; **Alt+Left** goes back after a successful jump.
+
+The status bar counts the marked entries, or the current entry if none are
+marked, against the total in the current listing. When filtering, the total
+is the number of matches. Longer status messages move the count to the header.
+**Ctrl+A** marks all files in the listing, including off-screen matches,
+and skips folders. Use Ctrl+C or Ctrl+X, then Ctrl+V in the destination.
+**Ctrl+Shift+A** clears all marks. The current row remains available for a
+single-file operation.
 
 Space marks or unmarks entries for transfer. Ctrl+C copies the marked files
 (or the current file); Ctrl+X prepares files or directories for moving.
@@ -51,7 +96,7 @@ Navigate to another directory and press Ctrl+V. Copy accepts files up to
 256 KiB; moving preserves the inode, including directory contents. Each item
 commits atomically. A collision stops the batch without overwriting; the
 status reports the completed count and remaining items can be retried.
-Delete and Rename act on the **current** row only.
+Delete and the Rename toolbar button act on the **current** row only.
 
 Wheel over the list or grid to browse without changing the selected file.
 Use arrows, Home/End and Page Up/Down to move the selection. Single-click
@@ -59,10 +104,13 @@ selects; double-click, Enter and **Open** all activate the selected entry.
 Folders open in the current tab. The built-in editor opens extensionless
 notes and `.txt`, `.md`, `.log`, `.cfg`, `.conf`, `.ini` and `.csv` as plain
 text (case-insensitive). It checks the contents before opening. Other
-extensions show a status message. Backspace goes up; F5 refreshes.
+extensions show a status message. Backspace goes up; **F5** refreshes the
+current directory and keeps the current and marked entries that still exist.
 
 - N: new file; D: new folder.
-- F2: rename (prefilled); Ctrl+A clears the name field.
+- F2: rename the single marked entry, or the current entry if none are
+  marked. Multiple marks must be reduced to one first. Ctrl+A clears the
+  prefilled name. F2 and F5 apply only while browsing.
 - C: copy a file to a new name in the same directory.
 - Delete: confirmation; Enter deletes, Esc cancels.
 - P: properties (type, bytes, mode and owner/group); Enter or Esc returns.

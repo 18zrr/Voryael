@@ -14,6 +14,8 @@ mod prefs;
 mod nightfall;
 mod context;
 mod monitor;
+mod screenshot;
+pub use screenshot::capture as capture_screenshot;
 pub use monitor::key as monitor_key;
 mod settings;
 mod control;
@@ -148,6 +150,7 @@ struct Window {
     maximized: bool,
     restore: (i32, i32, usize, usize),
     scroll: usize,
+    shortcut_help: bool,
 }
 
 impl Window {
@@ -159,7 +162,7 @@ impl Window {
                 // Empty history has one line; each notice occupies two.
                 12 + 278 + if notices == 0 { 20 } else { notices * 40 } + 12
             }
-            WindowKind::Monitor => 14 + 354 + 126 + 146 + 116 + 12,
+            WindowKind::Monitor => 14 + 388 + 126 + 146 + 116 + 12,
             WindowKind::About => 12 + 78 + 82 + 7*24 + 20 + 12,
             _ => 0,
         };
@@ -188,6 +191,8 @@ struct Resize {
 struct Wm {
     monitor: monitor::Monitor,
     settings_page: Page,
+    confirm_defaults: bool,
+    copied_until: u64,
     context: Option<(i32, i32, usize)>,
     clock: Option<rtc::DateTime>,
     files: files::Files,
@@ -217,6 +222,8 @@ impl Wm {
         Wm {
             monitor: monitor::Monitor::new(),
             settings_page: Page::System,
+            confirm_defaults: false,
+            copied_until: 0,
             context: None,
             clock: None,
             files: files::Files::new(),
@@ -694,6 +701,7 @@ pub fn init() {
     wm.width = width;
     wm.height = height;
     wm.prefs = prefs;
+    wm.files.restore_view(prefs.explorer);
     wm.accent = ACCENTS[prefs.accent as usize];
     wm.wallpaper = vec![0u32; MAX_SURFACE_PIXELS];
     fill_wallpaper(&mut wm.wallpaper, width, height, prefs.gradient);
@@ -907,6 +915,10 @@ pub fn tick() {
     let now = timer::ticks();
     {
         let mut wm = WM.lock();
+        if wm.copied_until != 0 && now >= wm.copied_until {
+            wm.copied_until = 0;
+            invalidate();
+        }
         let visible = wm.find(WindowKind::Monitor)
             .and_then(|i| wm.windows[i]).is_some_and(|w| !w.minimized);
         let seconds = wm.prefs.sample_seconds;
@@ -953,7 +965,27 @@ pub fn tick() {
     render();
 }
 
-/// Toggle the Start menu (F1 or the taskbar button).
+/// Handle context help before app shortcuts. Shift+F1 always reaches Launchpad.
+pub fn shortcut_help_key(event: KeyEvent) -> bool {
+    if start_menu::is_open() || event.alt && event.key == Key::Tab || event.key == Key::F(1) && event.shift {
+        return false;
+    }
+    let mut wm = WM.lock();
+    let Some(i) = wm.top_visible() else { return false };
+    let w = wm.windows[i].as_mut().unwrap();
+    if !matches!(w.kind, WindowKind::Files | WindowKind::Monitor) { return false; }
+    if event.key == Key::F(1) {
+        if !event.repeat { w.shortcut_help = !w.shortcut_help; }
+    } else if w.shortcut_help {
+        if event.key == Key::Escape { w.shortcut_help = false; }
+    } else {
+        return false;
+    }
+    invalidate();
+    true
+}
+
+/// Toggle the Start menu.
 pub fn toggle_menu() {
     if LOGGED_OUT.load(Ordering::Acquire) { return; }
     if !initialized() {
@@ -1193,7 +1225,7 @@ pub fn pump() -> Action {
                 } else if !TaskbarLayout::new(wm.width, wm.height).panel.contains(event.x,event.y) {
                     if let Some(i) = wm.window_at(event.x,event.y) {
                         let w = wm.windows[i].unwrap();
-                        if event.y < w.y + TITLEBAR_H as i32 { continue; }
+                        if w.shortcut_help || event.y < w.y + TITLEBAR_H as i32 { continue; }
                         if w.kind == WindowKind::Terminal {
                             fb::scroll_lines(event.scroll * 3);
                         } else if w.kind == WindowKind::Files {
@@ -1306,6 +1338,14 @@ fn render() {
 }
 
 impl Wm {
+    fn save_explorer_view(&mut self) {
+        let view = self.files.view();
+        if self.prefs.explorer != view {
+            self.prefs.explorer = view;
+            self.save_preferences();
+        }
+    }
+
     fn save_preferences(&mut self) {
         if self.prefs.save().is_ok() {
             self.set_display_status("Preferences saved to disk");
@@ -1329,6 +1369,7 @@ impl Wm {
                 self.windows = [None; MAX_WINDOWS];
                 self.order_len = 0;
                 self.files = files::Files::new();
+                self.files.restore_view(self.prefs.explorer);
                 crate::clipboard::set("");
                 crate::notifications::clear();
                 self.display_input_active = false;
@@ -1373,6 +1414,9 @@ impl Wm {
     }
 
     fn focus_index(&mut self, index: usize) {
+        if !self.windows[index].is_some_and(|w| w.kind == WindowKind::Settings) {
+            self.confirm_defaults = false;
+        }
         if let Some(position) = self.order[..self.order_len]
             .iter()
             .position(|&entry| entry == index)
@@ -1410,11 +1454,15 @@ impl Wm {
     }
 
     fn close_window(&mut self, index: usize) {
+        let was_focused = self.top_visible() == Some(index);
         if self.windows[index].is_some_and(|w| w.kind == WindowKind::Files)
             && !self.files.request_close(true) {
             self.focus_index(index);
             invalidate();
             return;
+        }
+        if self.windows[index].is_some_and(|w| w.kind == WindowKind::Settings) {
+            self.confirm_defaults = false;
         }
         self.windows[index] = None;
         if let Some(position) = self.order[..self.order_len]
@@ -1432,6 +1480,7 @@ impl Wm {
         if self.resizing.map(|resize| resize.window) == Some(index) {
             self.resizing = None;
         }
+        if was_focused { self.focus_next_visible(); }
         invalidate();
     }
 
@@ -1484,6 +1533,7 @@ impl Wm {
             maximized: false,
             restore: (x, y, w, h),
             scroll: 0,
+            shortcut_help: false,
         }
     }
 
@@ -1594,7 +1644,7 @@ impl Wm {
         if let Some(i) = self.window_at(x, y) {
             // A control can belong to a partially covered window. Give it
             // keyboard focus too, as long as the click is in the work area.
-            if y < self.height.saturating_sub(TASKBAR_H) as i32 {
+            if !matches!(hit, Hit::Close(_)) && y < self.height.saturating_sub(TASKBAR_H) as i32 {
                 self.focus_index(i);
             }
         }
@@ -1689,22 +1739,54 @@ impl Wm {
                 }
                 invalidate();
             }
+            Hit::ShortcutHelp(index) => {
+                self.focus_index(index);
+                if let Some(w) = &mut self.windows[index] {
+                    w.shortcut_help = !w.shortcut_help;
+                }
+                invalidate();
+            }
             Hit::Body(index) => {
                 self.focus_index(index);
                 if let Some(w) = self.windows[index] {
-                    if w.kind == WindowKind::Files { self.files.click(&w,x,y); }
+                    if w.shortcut_help {
+                        self.windows[index].as_mut().unwrap().shortcut_help = false;
+                        invalidate();
+                        return Action::None;
+                    }
+                    if w.kind == WindowKind::Files {
+                        self.files.click(&w,x,y);
+                        self.save_explorer_view();
+                    }
+                    let content_y = y + w.offset(self.settings_page);
+                    if w.kind == WindowKind::Monitor && monitor::pause_button(&w).contains(x, content_y) {
+                        self.monitor.toggle_pause();
+                    }
+                    if w.kind == WindowKind::Settings && self.settings_page == Page::About
+                        && settings::copy_button(&settings::content(&w)).contains(x, content_y) {
+                        crate::clipboard::set(concat!(env!("ZENITH_RELEASE_ASCII"), "\nKernel: ",
+                            env!("CARGO_PKG_VERSION"), "\nArchitecture: x86_64"));
+                        crate::notifications::post("Settings", "System information copied");
+                        self.copied_until = timer::ticks() + 200;
+                    }
                     if w.kind == WindowKind::Control { return self.control_click(&w, x, y + w.offset(self.settings_page)); }
                 }
                 invalidate();
             }
             Hit::SettingsPage(page) => {
                 self.settings_page = page;
+                self.confirm_defaults = false;
                 self.display_input_active = false;
                 invalidate();
             }
             Hit::SampleInterval => {
                 self.cycle_interval();
             }
+            Hit::Defaults => {
+                self.confirm_defaults = !self.confirm_defaults;
+                invalidate();
+            }
+            Hit::ConfirmDefaults => self.restore_defaults(),
             Hit::Swatch(swatch) => {
                 self.accent = ACCENTS[swatch.min(ACCENTS.len() - 1)];
                 self.prefs.accent = swatch as u8;
@@ -1841,6 +1923,9 @@ impl Wm {
                 return Hit::Minimize(index);
             }
             if y < window.y + TITLEBAR_H as i32 {
+                if help_button(&window).is_some_and(|r| r.contains(x, y)) {
+                    return Hit::ShortcutHelp(index);
+                }
                 return Hit::Titlebar(index);
             }
             if !window.maximized
@@ -1857,6 +1942,11 @@ impl Wm {
                 let content = settings::content(&window);
                 match self.settings_page {
                     Page::Appearance => {
+                        let [first, confirm] = defaults_buttons(&content);
+                        if first.contains(x,y) { return Hit::Defaults; }
+                        if self.confirm_defaults {
+                            return if confirm.contains(x,y) { Hit::ConfirmDefaults } else { Hit::Body(index) };
+                        }
                         if wallpaper_button(&content).contains(x,y) { return Hit::Wallpaper; }
                         if let Some(swatch) = settings_swatch_at(&content, x, y) {
                             return Hit::Swatch(swatch);
@@ -1979,18 +2069,23 @@ impl Wm {
         let icon_y = y + (TITLEBAR_H as i32 - 22) / 2;
         app_icon(frame, stride, height, icon_x, icon_y, 22, window.kind.icon());
         let title_color = if active { FG } else { MUTED };
+        let help = help_button(window);
         draw_text(
             frame,
             stride,
             height,
             x + 42,
             y + (TITLEBAR_H as i32 - GLYPH_HEIGHT as i32) / 2,
-            x + w as i32 - 160,
-            window.kind.title(),
+            help.as_ref().map_or(x + w as i32 - 160, |r| r.x - 4),
+            if window.kind == WindowKind::Monitor && self.monitor.paused { "Paused - Zenith Monitor" } else { window.kind.title() },
             title_color,
         );
 
         // Window controls with rounded hover pills.
+        if let Some(r) = help {
+            draw_button(frame, stride, height, &r, "Help", window.shortcut_help,
+                r.contains(mouse_x, mouse_y), self.accent);
+        }
         let controls = control_rects(window);
         for (control, glyph) in controls.iter().zip(["min", "max", "close"].iter()) {
             let hovered = control.contains(mouse_x, mouse_y);
@@ -2054,6 +2149,19 @@ impl Wm {
             }
         }
 
+        if window.shortcut_help {
+            let rows = if window.kind == WindowKind::Files {
+                ["Ctrl+L: folder path   Ctrl+F: find", "Space: mark   Ctrl+A: mark files", "Ctrl+Shift+A: clear marks", "Ctrl+C/X/V: copy / cut / paste", "F2: rename   F5: refresh"]
+            } else {
+                ["S: change sort column", "D: reverse sort direction", "Space: pause / resume", "R: reset graphs and resume", "Ctrl+F: find   Esc: clear filter"]
+            };
+            let top = y + TITLEBAR_H as i32 + 8;
+            self.card(frame, x + 8, top, w - 16, 164, "Keyboard shortcuts");
+            for (i, line) in rows.iter().chain(["Esc: back   Shift+F1: Launchpad"].iter()).enumerate() {
+                draw_text(frame, stride, height, x + 22, top + 38 + 20 * i as i32, x + w as i32 - 16, line, FG);
+            }
+            return;
+        }
         match window.kind {
             WindowKind::Files => self.files.draw(frame,stride,height,window),
             WindowKind::Browser => {
@@ -2252,7 +2360,7 @@ impl Wm {
         let x = window.x + 16;
         let top = window.y + TITLEBAR_H as i32 + 14;
         self.draw_accounting(frame, window, top);
-        let y = top + 354;
+        let y = top + 388;
         let card_w = window.w.saturating_sub(32);
         let max_x = x + card_w as i32 - 14;
         let label_x = x + 14;
@@ -2378,6 +2486,14 @@ impl Wm {
         self.monitor_row(frame, label_x, y + 66, max_x, "Accent", accent.as_str());
 
         let swatches = settings_swatches(window);
+        let [first, confirm] = defaults_buttons(window);
+        draw_button(frame, stride, height, &first,
+            if self.confirm_defaults { "Cancel" } else { "Restore defaults" },
+            false, first.contains(mouse_x,mouse_y), self.accent);
+        if self.confirm_defaults {
+            draw_text(frame,stride,height,label_x,first.y-28,max_x,"Reset accent and wallpaper?",FG);
+            draw_button(frame,stride,height,&confirm,"Restore",false,confirm.contains(mouse_x,mouse_y),self.accent);
+        }
         let r = wallpaper_button(window);
         rounded_rect(frame,stride,height,r.x,r.y,r.w,r.h,5,MENU_TILE_SELECTED);
         draw_text_centered(frame,stride,height,r.x+r.w as i32/2,r.y+1,
@@ -2462,6 +2578,8 @@ impl Wm {
             "Current",
             resolution.as_str(),
         );
+        let rate = preferred_refresh_label();
+        self.monitor_row(frame, label_x, display_y + 154, max_x, "Preferred rate", rate.as_str());
         if !display::available() {
             draw_text(frame, stride, height, label_x, display_y + 76, max_x,
                 "Mode switching unavailable on this adapter", MUTED);
@@ -2558,19 +2676,6 @@ impl Wm {
             false,
             controls.apply.contains(mouse_x, mouse_y),
             self.accent,
-        );
-
-        self.monitor_row(
-            frame,
-            label_x,
-            display_y + 154,
-            max_x,
-            "Refresh rate",
-            if display::available() {
-                "Host-controlled"
-            } else {
-                "Firmware-controlled"
-            },
         );
 
         if self.display_status_len > 0 {
@@ -2771,8 +2876,7 @@ impl Wm {
             38,
         );
         if layout.start.contains(mouse_x,mouse_y) && !start_menu::is_open() {
-            rounded_rect(frame,stride,height,layout.start.x,panel.y-32,86,26,8,TASKBAR_BG);
-            draw_text(frame,stride,height,layout.start.x+8,panel.y-29,layout.start.x+80,"Start (F1)",FG);
+            self.dock_tooltip(frame, layout.start.x + 26, panel.y, "Start (F1)");
         }
 
         // Pinned applications.
@@ -2794,11 +2898,7 @@ impl Wm {
             }
             app_icon(frame, stride, height, rect.x+8, rect.y+5, 36, kind.icon());
             if hovered && !start_menu::is_open() {
-                let label = kind.title();
-                let w = ui_art::text_width(label) as usize + 20;
-                let left = rect.x + (52 - w as i32)/2;
-                rounded_rect(frame, stride, height, left, panel.y-32, w, 26, 8, TASKBAR_BG);
-                draw_text(frame, stride, height, left+10, panel.y-29, left+w as i32, label, FG);
+                self.dock_tooltip(frame, rect.x + 26, panel.y, kind.title());
             }
 
             if let Some(window) = self.find(*kind).and_then(|index| self.windows[index]) {
@@ -2874,6 +2974,17 @@ impl Wm {
             date.push_dec(t.day as u64);
         } else { date.push_str("RTC unavailable"); }
         draw_text(frame, stride, height, panel.right()-110, panel.y+35, panel.right()-8, date.as_str(), MUTED);
+        let clock_area = Rect::new(panel.right()-110, panel.y+6, 102, panel.h-12);
+        if clock_area.contains(mouse_x, mouse_y) && !start_menu::is_open() {
+            self.dock_tooltip(frame, clock_area.x + 51, panel.y, date.as_str());
+        }
+    }
+
+    fn dock_tooltip(&self, frame: &mut [u32], center: i32, top: i32, label: &str) {
+        let w = ui_art::text_width(label) as usize + 20;
+        let left = (center - w as i32 / 2).clamp(0, self.width.saturating_sub(w) as i32);
+        rounded_rect(frame,self.width,self.height,left,top-32,w,26,8,TASKBAR_BG);
+        draw_text(frame,self.width,self.height,left+10,top-29,left+w as i32,label,FG);
     }
 
     fn draw_start_menu(&self, frame: &mut [u32], mouse_x: i32, mouse_y: i32) {
@@ -3128,6 +3239,8 @@ impl Wm {
 // ---------------------------------------------------------------------------
 
 enum Hit {
+    Defaults,
+    ConfirmDefaults,
     Control,
     SettingsPage(Page),
     SampleInterval,
@@ -3139,6 +3252,7 @@ enum Hit {
     MenuApp(usize),
     MenuInside,
     Titlebar(usize),
+    ShortcutHelp(usize),
     Minimize(usize),
     Maximize(usize),
     Close(usize),
@@ -3247,6 +3361,13 @@ fn browser_view(window: &Window) -> Rect {
               window.y + TITLEBAR_H as i32 + 2 + ((h - vh) / 2) as i32, vw, vh)
 }
 
+fn help_button(window: &Window) -> Option<Rect> {
+    matches!(window.kind, WindowKind::Files | WindowKind::Monitor).then(|| {
+        let [minimize, _, _] = control_rects(window);
+        Rect::new(minimize.x - 54, window.y + 6, 50, 28)
+    })
+}
+
 fn control_rects(window: &Window) -> [Rect; 3] {
     let close = Rect::new(
         window.x + window.w as i32 - 46,
@@ -3261,6 +3382,12 @@ fn control_rects(window: &Window) -> [Rect; 3] {
 
 fn wallpaper_button(window: &Window) -> Rect {
     Rect::new(window.x+208,window.y+TITLEBAR_H as i32+110,90,22)
+}
+
+fn defaults_buttons(window: &Window) -> [Rect; 2] {
+    let x = window.x + 30;
+    let y = window.y + TITLEBAR_H as i32 + 198;
+    [Rect::new(x,y,150,28), Rect::new(x+158,y,88,28)]
 }
 
 /// Fit the active window to either half of the work area, or restore its
@@ -3294,6 +3421,14 @@ pub fn snap_key(key: Key) -> bool {
 pub fn settings_navigation(event: KeyEvent) -> bool {
     let mut wm = WM.lock();
     if !wm.settings_focused() || wm.display_input_active { return false; }
+    if wm.confirm_defaults {
+        match event.key {
+            Key::Enter if !event.repeat => wm.restore_defaults(),
+            Key::Escape => { wm.confirm_defaults = false; invalidate(); }
+            _ => {}
+        }
+        return true;
+    }
     match event.key {
         Key::Tab => wm.settings_page = wm.settings_page.adjacent(event.shift),
         Key::Enter if wm.settings_page == Page::System => wm.cycle_interval(),
@@ -3308,6 +3443,7 @@ pub fn file_key(event: KeyEvent) -> bool {
     let Some(window) = wm.top_visible().and_then(|i| wm.windows[i]) else { return false; };
     if window.kind != WindowKind::Files { return false; }
     wm.files.key(event, &window);
+    wm.save_explorer_view();
     if wm.files.take_closed() {
         if let Some(i) = wm.find(WindowKind::Files) { wm.close_window(i); }
     }
@@ -3492,6 +3628,17 @@ fn draw_button(
     );
 }
 
+fn preferred_refresh_label() -> TextBuffer {
+    let mut label = TextBuffer::new();
+    if let Some(hz) = display::preferred_hz() {
+        label.push_dec(u64::from(hz));
+        label.push_str(" Hz");
+    } else {
+        label.push_str("Not reported");
+    }
+    label
+}
+
 fn fill_wallpaper(buffer: &mut [u32], width: usize, height: usize, gradient: bool) {
     let pixels = width.saturating_mul(height);
     if width == 0 || height == 0 || buffer.len() < pixels {
@@ -3516,6 +3663,13 @@ fn fill_wallpaper(buffer: &mut [u32], width: usize, height: usize, gradient: boo
     rounded_rect(buffer,width,height,16,12,(right-16+14) as usize,36,17,0x182036);
     logo::draw(buffer,width,height,23,14,31);
     draw_text(buffer,width,height,61,20,right, label,FG);
+    let mut refresh = TextBuffer::new();
+    refresh.push_str("Preferred: ");
+    refresh.push_str(preferred_refresh_label().as_str());
+    let badge_width = ui_art::text_width(refresh.as_str()) + 28;
+    let x = width as i32 - badge_width - 16;
+    rounded_rect(buffer, width, height, x, 12, badge_width as usize, 36, 17, 0x182036);
+    draw_text(buffer, width, height, x + 14, 20, width as i32 - 30, refresh.as_str(), FG);
 }
 
 /// Ordered 4x4 dithering: a ±1 LSB perturbation breaks up gradient banding

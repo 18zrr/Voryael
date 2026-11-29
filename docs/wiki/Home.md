@@ -1,6 +1,6 @@
 # Zenith OS Wiki
 
-Development build: **ZenithOS v0.4.0 — Aurora**. Release identity is derived
+Development build: **ZenithOS v0.4.1 — Aurora**. Release identity is derived
 from the workspace manifest and `release-codenames.txt`. See
 [release identity](Release-Identity.md) for naming and artifact conventions.
 

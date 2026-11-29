@@ -197,7 +197,7 @@ def exercise(io, work, disk, log, usb):
     click()
     click()
     expect_label(shot(), "Cannot open: requires ASCII text", x, 387, muted)
-    key("f1")
+    key("shift-f1")
     enter("monitor")
     move(290, 215)
     wheel("down", 25)

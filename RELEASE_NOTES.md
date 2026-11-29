@@ -1,3 +1,62 @@
+# ZenithOS v0.4.1 — Aurora
+
+- **Settings:** Style → Restore defaults resets the accent and wallpaper
+  after confirmation. Cancel makes no changes. A failed save uses the same
+  session-only status and notification as other Settings changes. About →
+  Copy system information puts the OS release, kernel version and architecture
+  on the desktop clipboard and briefly labels the button **Copied**.
+- **Monitor:** S selects ID or CPU share; D reverses direction. Both values
+  are saved in `desktop.prefs` v4. v1–v3 preferences still load. Missing or
+  unsupported sort settings use ascending task ID. Pause freezes the task
+  sample and both graphs. The last sample is timestamped in seconds since
+  boot; Resume starts a fresh interval on the existing sampling schedule.
+  A **Paused** window title remains visible when another window takes focus.
+  Space toggles pause/resume unless typing in the task filter.
+  **R** clears both graph histories and starts a fresh sampling interval,
+  including when paused. The sort, filter and interval settings are retained.
+- **Explorer:** F2 renames a single selected entry. F5 rereads the current
+  folder, preserving surviving marks and the current entry by name.
+  Neither shortcut interrupts editing or a dialog. List/grid, sort column
+  (Name or Kind) and direction survive reopening and reboot. Empty folders,
+  searches with no results, and directory read errors have distinct messages.
+  The status bar shows selected and total entries in the current listing.
+  Ctrl+A marks all listed files for batch copy or move, including filtered
+  matches. An active search changes the Find button to **Clear**.
+  **Ctrl+Shift+A** clears all marks while keeping the current row. **Ctrl+L**
+  opens a folder by path, with relative paths and back/forward history.
+- **Keyboard help:** The title-bar **Help** button or F1 opens shortcut help in Explorer and Monitor. Esc or
+  F1 closes help; Shift+F1 opens Launchpad from either app.
+- **Desktop:** closing the active window returns focus to the most recently
+  focused visible window; closing a background window does not raise it.
+  The taskbar uses the same focus order. The clock tooltip shows the cached
+  firmware date and updates across midnight.
+- **Display:** the desktop and Settings show the preferred refresh rate
+  advertised by the monitor at boot. QEMU checks covered a 60 Hz display
+  and the **Not reported** fallback when EDID is disabled.
+- **Screenshots:** **F10** captures the composited desktop and pointer at
+  guest resolution. Zenith FS saves a lossless `Screenshot-0001.qoi` in the
+  root directory, using the first unused number. Control Center (F3) reports
+  the filename or save error.
+
+**Verification:** The locked workspace build and all 48 workspace tests
+passed. The BIOS ISO and UEFI image booted to the desktop and shell in QEMU.
+`tools/test_desktop_polish.py` exercised reset/cancel and save failure,
+sorting and personalization after reboot, Explorer shortcuts, focus and
+taskbar indicators, and clock hover across New Year's midnight. It also
+verified Explorer grid and Kind sorting after reboot, all three directory
+messages, pasting the About details into a saved note, and a frozen Monitor
+sample followed by advancing sample time after Resume. Framebuffer checks
+covered empty and multi-selection counts, both F1 help panels, the two-second
+copy confirmation, direct folder navigation and failed lookup, clearing
+marks, and restarting Monitor history from pause. Two numbered screenshot
+files were read back from Zenith FS, decoded, and compared with the QEMU
+desktop. A 3840×2160 capture and a disconnected-volume error were also
+checked. The existing
+pointer and desktop/storage polish regressions passed. A note saved by
+v0.4.0 opened in the v0.4.1 editor; v2 preference migration and fallback
+from an unavailable sort column were checked on disposable disks. Zenith FS
+remains v5. No physical hardware testing.
+
 # ZenithOS v0.4.0 — Aurora
 
 **Development build.** The first Aurora increment replaces the bump heap with

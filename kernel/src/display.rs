@@ -10,9 +10,9 @@
 //!
 //! Refresh rate is not a Bochs VBE register. For a VM the host owns the
 //! virtual monitor timing, and a physical panel is programmed by its GPU
-//! driver. The Settings UI therefore reports refresh as host-controlled.
+//! driver. The preferred timing in firmware EDID is informational only.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::io::{inw, outw};
 use crate::pci;
@@ -40,6 +40,35 @@ pub const MAX_WIDTH: usize = 3840;
 pub const MAX_HEIGHT: usize = 2160;
 
 static AVAILABLE: AtomicBool = AtomicBool::new(false);
+static PREFERRED_HZ: AtomicU32 = AtomicU32::new(0);
+
+/// Whole-Hz refresh for the monitor's preferred timing, if advertised.
+pub fn preferred_hz() -> Option<u32> {
+    let hz = PREFERRED_HZ.load(Ordering::Relaxed);
+    (hz != 0).then_some(hz)
+}
+
+fn edid_preferred_hz() -> Option<u32> {
+    let fb = crate::limine::framebuffer()?;
+    if fb.edid == 0 || fb.edid_size < 128 { return None; }
+    // Limine supplies a resident EDID buffer. Only inspect the base block.
+    let block = unsafe { &*(fb.edid as *const [u8; 128]) };
+    if block[..8] != [0, 255, 255, 255, 255, 255, 255, 0]
+        || block.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)) != 0
+        || block[18] != 1 || block[24] & 2 == 0 {
+        return None;
+    }
+    let timing = &block[54..72];
+    let clock = u32::from(u16::from_le_bytes([timing[0], timing[1]])) * 10_000;
+    if clock == 0 || timing[17] & 0x80 != 0 { return None; } // Progressive timings only.
+    let total = |lo: u8, blank: u8, hi: u8| {
+        let active = u32::from(lo) + (u32::from(hi >> 4) << 8);
+        let blanking = u32::from(blank) + (u32::from(hi & 15) << 8);
+        (active > 0 && blanking > 0).then_some(active + blanking)
+    };
+    let pixels = total(timing[2], timing[3], timing[4])? * total(timing[5], timing[6], timing[7])?;
+    Some((clock + pixels / 2) / pixels)
+}
 
 fn dispi_write(index: u16, value: u16) {
     unsafe {
@@ -57,6 +86,7 @@ fn dispi_read(index: u16) -> u16 {
 
 /// Detect a Bochs-compatible VBE adapter and remember whether modes can be set.
 pub fn init() {
+    PREFERRED_HZ.store(edid_preferred_hz().unwrap_or(0), Ordering::Relaxed);
     let mut found = false;
     'search: for bus in 0..8u8 {
         for slot in 0..32u8 {

@@ -1,4 +1,4 @@
-# ZenithOS v0.4.0 — Aurora terminal manual
+# ZenithOS v0.4.1 — Aurora terminal manual
 
 Open Terminal from Start, the dock or the desktop context menu. Commands run
 at `zenith>`. Up/Down recalls history; normal line editing is supported.

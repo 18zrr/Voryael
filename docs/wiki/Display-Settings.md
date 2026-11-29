@@ -88,8 +88,14 @@ display 1920x1080    switch mode
 
 ## Monitor refresh rate
 
-**Monitor-Hz switching is not implemented.** The Settings card reports
-`Host-controlled` for a VM and `Firmware-controlled` otherwise. Bochs VBE has
+The desktop badge and **Settings → Display → Preferred rate** show the
+monitor's preferred refresh in whole Hz (for example, `60 Hz`). The guest
+reads the preferred progressive timing from the display identification data
+(EDID) supplied at boot. When it is missing or unsupported, both views say
+`Not reported`. This describes the monitor's preference, not a measurement
+of the active mode.
+
+**Monitor-Hz switching is not implemented.** Bochs VBE has
 no refresh-rate register: QEMU's virtual display has no host-refresh
 programming, and a physical panel's timing is owned by its GPU driver.
 

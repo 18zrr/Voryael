@@ -20,4 +20,11 @@ python3 tools/make_iso.py "$OUTPUT" \
 
 echo "Bootable ISO ready: $OUTPUT"
 cp "$OUTPUT" zenith.iso # Compatibility path used by launchers and existing commands.
+ISO_ARCHIVE_DIR="${ZENITH_ISO_ARCHIVE_DIR:-$HOME/ZenithOS/All-iso}"
+mkdir -p "$ISO_ARCHIVE_DIR"
+if [[ "$(realpath "$ISO_ARCHIVE_DIR")" != "$(pwd -P)" ]]; then
+    cp "$OUTPUT" "$ISO_ARCHIVE_DIR/$OUTPUT"
+    cp "$OUTPUT" "$ISO_ARCHIVE_DIR/zenith.iso"
+fi
+echo "ISO copies available in: $ISO_ARCHIVE_DIR"
 echo "Test with: qemu-system-x86_64 -cdrom $OUTPUT -boot d -display none -serial stdio"

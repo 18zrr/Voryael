@@ -1,7 +1,7 @@
 # Zenith OS - Project Status
 
-Development build: **ZenithOS v0.4.0 — Aurora**. Published baseline:
-**ZenithOS v0.3.2 — Nightfall**. See the [milestone plan](docs/aurora-development.md)
+Current release: **ZenithOS v0.4.1 — Aurora**. Published baseline:
+[ZenithOS v0.4.1 — Aurora](https://github.com/18zrr/ZenithOS/releases/tag/v0.4.1). See the [milestone plan](docs/aurora-development.md)
 and `RELEASE_NOTES.md` for the implemented subset.
 The workspace manifest and `release-codenames.txt` are authoritative.
 Canonical artifacts use lowercase codenames; the short image names below

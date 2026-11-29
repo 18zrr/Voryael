@@ -3,7 +3,13 @@ use crate::task::{self, IDLE_TASK, TASK_NAMES};
 
 const SAMPLES: usize = 60;
 
+pub(super) fn pause_button(window: &Window) -> Rect {
+    Rect::new(window.x + window.w as i32 - 118, window.y + TITLEBAR_H as i32 + 224, 88, 28)
+}
+
 pub(super) struct Monitor {
+    pub(super) paused: bool,
+    last_sample: Option<u64>,
     previous: Option<[u64; TASK_NAMES.len()]>,
     next: u64,
     cpu: [u8; SAMPLES],
@@ -12,15 +18,24 @@ pub(super) struct Monitor {
     share: [u8; TASK_NAMES.len()],
     live: [bool; TASK_NAMES.len()],
     volume_kib: Option<(usize, usize)>,
-    by_cpu: bool,
     query: [u8; 24],
     query_len: usize,
     searching: bool,
 }
 
 impl Monitor {
+    fn reset_history(&mut self) {
+        self.count = 0;
+        self.previous = None;
+        self.last_sample = None;
+        self.share.fill(0);
+        self.paused = false;
+    }
+
     pub(super) const fn new() -> Self {
         Self {
+            paused: false,
+            last_sample: None,
             previous: None,
             next: 0,
             cpu: [0; SAMPLES],
@@ -29,17 +44,23 @@ impl Monitor {
             share: [0; TASK_NAMES.len()],
             live: [false; TASK_NAMES.len()],
             volume_kib: None,
-            by_cpu: false,
             query: [0; 24],
             query_len: 0,
             searching: false,
         }
     }
 
+    pub(super) fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        self.previous = None; // Start a fresh accounting interval when sampling resumes.
+    }
+
     pub(super) fn update(&mut self, now: u64, visible: bool, seconds: u8) -> bool {
+        if self.paused { return false; }
         if !visible {
             self.previous = None;
             self.count = 0;
+            self.last_sample = None;
             return false;
         }
         if self.previous.is_some() && now < self.next {
@@ -61,6 +82,7 @@ impl Monitor {
                 core::array::from_fn(|i| runtime[i].saturating_sub(previous[i]));
             let total: u64 = elapsed.iter().sum();
             if total > 0 {
+                self.last_sample = Some(now);
                 self.share = elapsed.map(|v| ((u128::from(v) * 100) / u128::from(total)) as u8);
                 self.cpu.rotate_left(1);
                 self.heap.rotate_left(1);
@@ -84,12 +106,15 @@ impl Wm {
         let m = &self.monitor;
         let title = if m.searching || m.query_len > 0 {
             "Find tasks:"
-        } else if m.by_cpu {
-            "Tasks by CPU | S: sort   Ctrl+F: find"
         } else {
-            "Tasks by ID | S: sort   Ctrl+F: find"
+            match (self.prefs.sort_cpu, self.prefs.sort_desc) {
+                (false, false) => "ID ascending | S: column  D: direction",
+                (false, true) => "ID descending | S: column  D: direction",
+                (true, false) => "CPU ascending | S: column  D: direction",
+                (true, true) => "CPU descending | S: column  D: direction",
+            }
         };
-        self.card(frame, x, y, width, 212, title);
+        self.card(frame, x, y, width, 246, title);
         if m.query_len > 0 {
             draw_text(
                 frame,
@@ -103,8 +128,13 @@ impl Wm {
             );
         }
         let mut order: [usize; TASK_NAMES.len()] = core::array::from_fn(|i| i);
-        if m.by_cpu {
-            order.sort_unstable_by_key(|&i| (core::cmp::Reverse(m.share[i]), i));
+        if self.prefs.sort_cpu {
+            order.sort_unstable_by(|&a, &b| {
+                let cmp = m.share[a].cmp(&m.share[b]);
+                (if self.prefs.sort_desc { cmp.reverse() } else { cmp }).then(a.cmp(&b))
+            });
+        } else if self.prefs.sort_desc {
+            order.reverse();
         }
         let query = &m.query[..m.query_len];
         let visible = order.into_iter().filter(|&i| {
@@ -174,7 +204,18 @@ impl Wm {
                 SEARCH_BG,
             );
         }
-        self.card(frame, x, y + 222, width, 122, "Mounted storage");
+        let r = pause_button(window);
+        let mut stamp = TextBuffer::new();
+        stamp.push_str("Last sample: ");
+        if let Some(ticks) = m.last_sample {
+            stamp.push_dec(ticks / 100);
+            stamp.push_str(" s after boot");
+        } else {
+            stamp.push_str("pending");
+        }
+        draw_text(frame, self.width, h, left, r.y + 4, r.x - 4, stamp.as_str(), MUTED);
+        draw_button(frame, self.width, h, &r, if m.paused { "Resume" } else { "Pause" }, false, false, self.accent);
+        self.card(frame, x, y + 256, width, 122, "Mounted storage");
         let mut value = TextBuffer::new();
         if let Some((free, total)) = m.volume_kib {
             value.push_dec(free as u64);
@@ -184,7 +225,7 @@ impl Wm {
         } else {
             value.push_str("Not mounted");
         }
-        self.monitor_row(frame, left, y + 266, right, "Zenith FS v5", value.as_str());
+        self.monitor_row(frame, left, y + 300, right, "Zenith FS v5", value.as_str());
         let (read, written) = crate::ata::sector_counts();
         let mut io = TextBuffer::new();
         io.push_dec(read);
@@ -193,7 +234,7 @@ impl Wm {
         self.monitor_row(
             frame,
             left,
-            y + 296,
+            y + 330,
             right,
             "Sectors read / written",
             io.as_str(),
@@ -229,7 +270,23 @@ pub fn key(event: KeyEvent) -> bool {
                 m.query_len += 1;
             }
         }
-        Key::Char(b's') if !event.ctrl && !event.alt => m.by_cpu = !m.by_cpu,
+        Key::Char(b' ') if !event.ctrl && !event.alt => {
+            if !event.repeat { m.toggle_pause(); }
+        }
+        Key::Char(b'r') if !event.ctrl && !event.alt => {
+            if !event.repeat { m.reset_history(); }
+        }
+        Key::Char(b's' | b'd') if !event.ctrl && !event.alt => {
+            if !event.repeat {
+                if event.key == Key::Char(b's') {
+                    wm.prefs.sort_cpu = !wm.prefs.sort_cpu;
+                    wm.prefs.sort_desc = wm.prefs.sort_cpu;
+                } else {
+                    wm.prefs.sort_desc = !wm.prefs.sort_desc;
+                }
+                wm.save_preferences();
+            }
+        }
         _ => return false,
     }
     invalidate();

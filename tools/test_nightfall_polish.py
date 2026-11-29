@@ -95,12 +95,12 @@ def run(iso):
                                 wait("replacementdraft")
                                 # Mark both files, copy into Home in another tab,
                                 # then cut the copies into a newly created folder.
-                                keys("f1", *"explorer", "ret", "home", "spc", "down", "spc",
+                                keys("shift-f1", *"explorer", "ret", "home", "spc", "down", "spc",
                                      "ctrl-c", "ctrl-t", "backspace", "ctrl-v")
                                 keys("d", *"moved", "ret", "ctrl-f", *"note", "ret", "home",
                                      "ctrl-x", "esc", "home", "ret", "ctrl-v")
                                 keys("alt-left", "alt-right", "ctrl-g", "home", "e", "ctrl-a", "ctrl-c", "esc")
-                                keys("ctrl-tab", "f1", *"terminal", "ret")
+                                keys("ctrl-tab", "shift-f1", *"terminal", "ret")
                                 text("echo clip")
                                 keys("ctrl-v", "ret")
                                 wait("cliporiginal\nzenith>")
@@ -125,7 +125,7 @@ def run(iso):
                             # a loader falling back to defaults would save 2 twice.
                             keys("f1", *"settings", "ret", "ret")
                             keys("f1", *"monitor", "ret", "ctrl-alt-left", "ctrl-alt-down", "pgdn")
-                            keys("f1", *"terminal", "ret")
+                            keys("shift-f1", *"terminal", "ret")
                             shell("tasks")
                             wait("Kernel heap bytes:")
                             # Reading a file allocates a temporary buffer. Once
@@ -150,7 +150,7 @@ def run(iso):
                     if vm.poll() is None:
                         vm.terminate()
             seconds = 5 if second else 2
-            assert bytes([ord("Z"), ord("P"), 2, 0, 0, 0, 0, 0, 0, seconds]) in disk.read_bytes()
+            assert bytes([ord("Z"), ord("P"), 4, 0, 0, 0, 0, 0, 0, seconds, 0, 0, 0, 0, 0]) in disk.read_bytes()
         assert b"replacementdraftdiscard" not in disk.read_bytes()
     print("PASS: shell create/read, selection, Save As, rename, properties navigation, "
           "delete confirmation, unsaved cancel/discard, reboot persistence, date/version, "

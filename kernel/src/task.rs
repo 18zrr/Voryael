@@ -532,10 +532,15 @@ fn shell_task() {
                 continue;
             }
             if crate::wm::welcome_key(event) { continue; }
+            if event.key == keyboard::Key::F(10) {
+                if !event.repeat { crate::wm::capture_screenshot(); }
+                continue;
+            }
             if crate::wm::context_key(event) { continue; }
+            if crate::wm::shortcut_help_key(event) { continue; }
             match event.key {
                 keyboard::Key::F(1) => {
-                    crate::wm::toggle_menu();
+                    if !event.repeat { crate::wm::toggle_menu(); }
                     continue;
                 }
                 keyboard::Key::F(3) => {

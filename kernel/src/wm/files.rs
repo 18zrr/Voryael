@@ -24,6 +24,7 @@ enum Mode {
     ConfirmClose,
     Properties,
     Search,
+    Location,
 }
 
 pub(super) struct Files {
@@ -39,6 +40,7 @@ pub(super) struct Files {
     mode: Mode,
     input: String,
     status: String,
+    read_failed: bool,
     cursor: usize,
     original: String,
     name_input: String,
@@ -67,6 +69,7 @@ impl Files {
             mode: Mode::Browse,
             input: String::new(),
             status: String::new(),
+            read_failed: false,
             cursor: 0,
             original: String::new(),
             name_input: String::new(),
@@ -75,6 +78,10 @@ impl Files {
             closed: false,
         }
     }
+
+    pub(super) fn view(&self) -> prefs::ExplorerView { self.tab.view }
+
+    pub(super) fn restore_view(&mut self, view: prefs::ExplorerView) { self.tab.view = view; }
 
     pub fn dirty(&self) -> bool {
         matches!(self.mode, Mode::Edit | Mode::SaveAs | Mode::ConfirmClose) && self.input != self.original
@@ -147,6 +154,7 @@ impl Files {
         let selected = self.entries.get(self.selected).map(|(n,_)| n.clone());
         self.mode = Mode::Browse;
         self.entries.clear();
+        self.read_failed = true;
         match volume(|fs| fs.list(&self.tab.dir)) {
             Ok(entries) => {
                 self.set_listing(entries);
@@ -320,16 +328,18 @@ impl Files {
 
     fn handle_key(&mut self, event: KeyEvent, w: &Window) {
         let key = event.key;
-        if self.mode == Mode::Search {
+        if matches!(self.mode, Mode::Search | Mode::Location) {
             match key {
                 Key::Escape => self.mode = Mode::Browse,
+                Key::Enter if self.mode == Mode::Location => self.open_location(),
                 Key::Enter => {
                     self.tab.query.clone_from(&self.input);
                     self.refresh();
                 }
                 Key::Backspace => { self.input.pop(); }
                 Key::Char(b'a') if event.ctrl => self.input.clear(),
-                Key::Char(b @ 32..=126) if !event.ctrl && self.input.len() < 56 => self.input.push(b as char),
+                Key::Char(b @ 32..=126) if !event.ctrl && !event.alt
+                    && self.input.len() < if self.mode == Mode::Location { 1024 } else { 56 } => self.input.push(b as char),
                 _ => {}
             }
             return;
@@ -461,16 +471,31 @@ impl Files {
         }
         match key {
             Key::Char(b' ') => self.toggle_mark(),
+            Key::Char(b'a' | b'A') if event.ctrl && event.shift && !event.alt => {
+                self.marked.clear();
+                self.status = "All marks cleared".into();
+            }
+            Key::Char(b'a') if event.ctrl && !event.alt => {
+                if !event.repeat {
+                    self.marked = self.entries.iter().filter(|(_, folder)| !folder)
+                        .map(|(name, _)| name.clone()).collect();
+                    self.status = format!("{} files marked for Copy or Cut", self.marked.len());
+                }
+            }
             Key::Char(b'c' | b'x') if event.ctrl => self.copy_selection(key == Key::Char(b'x')),
             Key::Char(b'v') if event.ctrl => self.paste_selection(),
             Key::Left if event.alt => self.travel(false),
             Key::Right if event.alt => self.travel(true),
             Key::Char(b'f') if event.ctrl => self.search(),
-            Key::Char(b'g') if event.ctrl => self.tab.grid = !self.tab.grid,
+            Key::Char(b'l') if event.ctrl && !event.alt => {
+                self.input.clear();
+                self.mode = Mode::Location;
+            }
+            Key::Char(b'g') if event.ctrl => self.tab.view.grid = !self.tab.view.grid,
             Key::Char(b't') if event.ctrl => self.new_tab(),
             Key::Char(b'w') if event.ctrl => self.close_tab(),
             Key::Tab if event.ctrl => self.next_tab(event.shift),
-            Key::Escape if !self.tab.query.is_empty() => { self.tab.query.clear(); self.refresh(); }
+            Key::Escape if !self.tab.query.is_empty() => self.clear_search(),
             Key::Home => self.selected = 0,
             Key::End => self.selected = self.entries.len().saturating_sub(1),
             Key::PageUp => self.selected = self.selected.saturating_sub(self.list_geometry(&self.pane(w)).1.max(1)),
@@ -483,8 +508,24 @@ impl Files {
             }
             Key::Enter => self.tool(1),
             Key::Backspace => self.tool(0),
-            Key::F(2) => self.tool(4),
-            Key::F(5) => self.refresh(),
+            Key::F(2) => {
+                match self.marked.as_slice() {
+                    [] => self.tool(4),
+                    [name] => {
+                        if let Some(i) = self.entries.iter().position(|(n, _)| n == name) {
+                            self.selected = i;
+                            self.tool(4);
+                        }
+                    }
+                    _ => self.status = "Select one entry to rename".into(),
+                }
+            }
+            Key::F(5) => {
+                let mut marked = core::mem::take(&mut self.marked);
+                self.refresh();
+                marked.retain(|name| self.entries.iter().any(|(n, _)| n == name));
+                self.marked = marked;
+            }
             Key::Char(b'n') => self.tool(2),
             Key::Char(b'd') => self.tool(3),
             Key::Char(b'c') => self.tool(5),
@@ -527,9 +568,9 @@ impl Files {
         self.tab.first_row = (first / cols).clamp((row + 1).saturating_sub(rows), row);
     }
     fn columns(&self, w: &Window) -> usize {
-        if self.tab.grid { ((w.w - 24) / 132).max(1) } else { 1 }
+        if self.tab.view.grid { ((w.w - 24) / 132).max(1) } else { 1 }
     }
-    fn cell_height(&self) -> i32 { if self.tab.grid { 44 } else { 24 } }
+    fn cell_height(&self) -> i32 { if self.tab.view.grid { 44 } else { 24 } }
     pub fn click(&mut self, w: &Window, x: i32, y: i32) {
         let previous = self.last_click.take();
         if self.mode != Mode::Browse {
@@ -549,7 +590,9 @@ impl Files {
         }
         let (top, rows, first) = self.list_geometry(w);
         if y >= top - 27 && y < top - 2 {
-            self.tab.reverse = !self.tab.reverse;
+            let by_kind = x >= w.x + w.w as i32 - 12 - 94;
+            self.tab.view.descending = self.tab.view.by_kind == by_kind && !self.tab.view.descending;
+            self.tab.view.by_kind = by_kind;
             self.refresh();
             return;
         }
@@ -710,23 +753,26 @@ impl Files {
         }
         let (top, rows, first) = self.list_geometry(w);
         draw_text(f, stride, h, left + 8, top - 24, right,
-            if self.tab.reverse { "Name (Z-A)" } else { "Name (A-Z)" }, DIM);
-        if !self.tab.grid { draw_text(f, stride, h, right - 76, top - 24, right, "Kind", DIM); }
+            if self.tab.view.by_kind { "Name" } else if self.tab.view.descending { "Name (Z-A)" } else { "Name (A-Z)" }, DIM);
+        let kind = if !self.tab.view.by_kind { "Kind" } else if self.tab.view.descending { "Kind (Z-A)" } else { "Kind (A-Z)" };
+        draw_text(f, stride, h, right - 94, top - 24, right, kind, DIM);
         fill(f, stride, h, left, top - 2, w.w - 24, 1, CARD_LINE);
-        if rows >= 3 && self.entries.is_empty() && self.mode == Mode::Browse {
+        if rows > 0 && self.entries.is_empty() && self.mode == Mode::Browse {
             let mid = top + (rows / self.columns(w)) as i32 * self.cell_height() / 2;
-            let mounted = self.status == "0 entries";
+            let (title, hint) = if self.read_failed {
+                ("Cannot read directory", "Check storage and press F5 to retry.")
+            } else if self.tab.query.is_empty() {
+                ("This folder is empty", "Use + File or + Folder to get started.")
+            } else {
+                ("No results", "Esc: clear search")
+            };
             draw_text_centered(
                 f,
                 stride,
                 h,
                 (left + right) / 2,
-                mid - 23,
-                if !self.tab.query.is_empty() { "No matching entries" } else if mounted {
-                    "This folder is empty"
-                } else {
-                    "Storage unavailable"
-                },
+                (mid - 23).max(top),
+                title,
                 FG,
             );
             draw_text_centered(
@@ -735,11 +781,7 @@ impl Files {
                 h,
                 (left + right) / 2,
                 mid + 3,
-                if !self.tab.query.is_empty() { "Esc: clear search" } else if mounted {
-                    "Use + File or + Folder to get started."
-                } else {
-                    "Attach a Zenith FS disk to browse files."
-                },
+                if mid - top >= 24 { hint } else { "" },
                 MUTED,
             );
         }
@@ -763,7 +805,7 @@ impl Files {
                 fill(f, stride, h, left + 13, y + 10, 7, 1, 0x4b6987);
                 fill(f, stride, h, left + 13, y + 14, 5, 1, 0x4b6987);
             }
-            if self.tab.grid {
+            if self.tab.view.grid {
                 draw_text(f, stride, h, left + 8, y + 22, right - 4, name, FG);
                 continue;
             }
@@ -786,6 +828,7 @@ impl Files {
             Mode::Rename => "Rename to:",
             Mode::Copy => "Copy as:",
             Mode::Search => "Find in folder:",
+            Mode::Location => "Folder path:",
             Mode::Delete => "Delete selection? Enter: delete   Esc: cancel",
             _ => self.status.as_str(),
         };
@@ -796,6 +839,27 @@ impl Files {
             draw_text(f,stride,h,left,y-26,right,&self.status,STATUS_WARN);
         }
         fill(f, stride, h, left, y - 4, w.w - 24, 1, CARD_LINE);
+        if self.mode == Mode::Browse && !self.read_failed {
+            let selected = self.marked.len().max(usize::from(!self.entries.is_empty()));
+            let mut count = TextBuffer::new();
+            count.push_dec(selected as u64);
+            count.push_str(" selected / ");
+            count.push_dec(self.entries.len() as u64);
+            count.push_str(" total");
+            let width = ui_art::text_width(count.as_str());
+            if left + ui_art::text_width(prompt) + 10 <= right - width {
+                draw_text(f, stride, h, right - width, y, right, count.as_str(), MUTED);
+            } else {
+                // Keep long operation errors readable in the footer.
+                if width > right - left - 196 {
+                    count = TextBuffer::new();
+                    count.push_dec(selected as u64);
+                    count.push(b'/');
+                    count.push_dec(self.entries.len() as u64);
+                }
+                draw_text(f, stride, h, left + 100, top - 24, right - 96, count.as_str(), MUTED);
+            }
+        }
         draw_text(
             f,
             stride,
@@ -807,14 +871,23 @@ impl Files {
             if self.mode == Mode::Browse { MUTED } else { FG },
         );
         if self.mode != Mode::Browse && self.mode != Mode::Delete {
+            let start = left + ui_art::text_width(prompt) + 8;
+            let mut field = self.input.as_str();
+            if self.mode == Mode::Location {
+                let mut width = ui_art::text_width(field);
+                while width > right - start && !field.is_empty() {
+                    width -= ui_art::text_width(&field[..1]);
+                    field = &field[1..]; // Path input is printable ASCII.
+                }
+            }
             draw_text(
                 f,
                 stride,
                 h,
-                left + ui_art::text_width(prompt) + 8,
+                start,
                 y,
                 right,
-                &self.input,
+                field,
                 ACCENTS[0],
             );
         }

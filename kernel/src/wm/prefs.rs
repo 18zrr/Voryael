@@ -3,6 +3,17 @@ use zenith_fs::FsError;
 
 const NAME: &str = "desktop.prefs";
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct ExplorerView {
+    pub grid: bool,
+    pub by_kind: bool,
+    pub descending: bool,
+}
+
+impl ExplorerView {
+    pub const DEFAULT: Self = Self { grid: false, by_kind: false, descending: false };
+}
+
 #[derive(Clone, Copy)]
 pub struct Prefs {
     pub width: u16,
@@ -10,6 +21,9 @@ pub struct Prefs {
     pub accent: u8,
     pub gradient: bool,
     pub sample_seconds: u8,
+    pub sort_cpu: bool,
+    pub sort_desc: bool,
+    pub(super) explorer: ExplorerView,
 }
 
 impl Prefs {
@@ -19,18 +33,35 @@ impl Prefs {
         accent: 0,
         gradient: false,
         sample_seconds: 1,
+        sort_cpu: false,
+        sort_desc: false,
+        explorer: ExplorerView::DEFAULT,
     };
     pub fn load() -> Self {
         volume(|fs| {
             let id = fs.resolve(NAME)?;
-            let data = fs.read_range(id, 0, 12)?;
+            let data = fs.read_range(id, 0, 16)?;
             let [b'Z', b'P', version, accent, wall, wl, wh, hl, hh, ref tail @ ..] = data[..]
             else {
                 return Err(FsError::InvalidPath);
             };
-            let sample_seconds = match (version, tail) {
-                (1, []) => 1,
-                (2, [seconds @ (1 | 2 | 5)]) => *seconds,
+            let (monitor_version, monitor, explorer) = match (version, tail) {
+                (4, [monitor @ .., grid, kind, desc]) if monitor.len() == 3 => (
+                    3, monitor, ExplorerView {
+                        grid: *grid == 1,
+                        by_kind: *kind == 1 && *desc <= 1,
+                        descending: *kind <= 1 && *desc == 1,
+                    }
+                ),
+                _ => (version, tail, ExplorerView::DEFAULT),
+            };
+            let (sample_seconds, sort_cpu, sort_desc) = match (monitor_version, monitor) {
+                (1, []) => (1, false, false),
+                (2, [seconds @ (1 | 2 | 5)]) => (*seconds, false, false),
+                (3, [seconds @ (1 | 2 | 5), column, direction]) => {
+                    if *column <= 1 && *direction <= 1 { (*seconds, *column == 1, *direction == 1) }
+                    else { (*seconds, false, false) }
+                }
                 _ => return Err(FsError::InvalidPath),
             };
             let (width, height) = (u16::from_le_bytes([wl, wh]), u16::from_le_bytes([hl, hh]));
@@ -47,6 +78,9 @@ impl Prefs {
                 accent,
                 gradient: wall == 1,
                 sample_seconds,
+                sort_cpu,
+                sort_desc,
+                explorer,
             })
         })
         .unwrap_or(Self::DEFAULT)
@@ -58,7 +92,7 @@ impl Prefs {
             let bytes = [
                 b'Z',
                 b'P',
-                2,
+                4,
                 self.accent,
                 self.gradient as u8,
                 wl,
@@ -66,6 +100,11 @@ impl Prefs {
                 hl,
                 hh,
                 self.sample_seconds,
+                self.sort_cpu as u8,
+                self.sort_desc as u8,
+                self.explorer.grid as u8,
+                self.explorer.by_kind as u8,
+                self.explorer.descending as u8,
             ];
             match fs.resolve(NAME) {
                 Ok(id) => fs.write(id, &bytes),
