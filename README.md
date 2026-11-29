@@ -1,7 +1,6 @@
-# ZenithOS v0.4.0 — Aurora
+# ZenithOS v0.4.1 — Aurora
 
-**Latest release:** [ZenithOS v0.4.0 — Aurora](https://github.com/18zrr/ZenithOS/releases/tag/v0.4.0).
-The current development branch targets **ZenithOS v0.4.1 — Aurora**.
+**Latest release:** [ZenithOS v0.4.1 — Aurora](https://github.com/18zrr/ZenithOS/releases/tag/v0.4.1).
 The [Aurora implementation plan](docs/aurora-development.md) tracks the milestone.
 
 Zenith OS is an independent x86_64 operating system written in Rust, with
@@ -13,19 +12,32 @@ Release identity comes from `workspace.package.version` in `Cargo.toml` and
 Aurora is the 0.4.x release codename; Zenith UI is the desktop environment
 and Afterglow is its theme. See [release policy](AGENTS.md).
 
-## Download v0.4.0
+## Download v0.4.1
 
-- [BIOS ISO — x86_64](https://github.com/18zrr/ZenithOS/releases/download/v0.4.0/zenithos-v0.4.0-aurora-x86_64.iso)
-- [UEFI disk image — x86_64](https://github.com/18zrr/ZenithOS/releases/download/v0.4.0/zenithos-v0.4.0-aurora-x86_64-uefi.img)
-- [Release notes](https://github.com/18zrr/ZenithOS/releases/tag/v0.4.0)
+- [BIOS ISO — x86_64](https://github.com/18zrr/ZenithOS/releases/download/v0.4.1/zenithos-v0.4.1-aurora-x86_64.iso)
+- [UEFI disk image — x86_64](https://github.com/18zrr/ZenithOS/releases/download/v0.4.1/zenithos-v0.4.1-aurora-x86_64-uefi.img)
+- [Release notes](https://github.com/18zrr/ZenithOS/releases/tag/v0.4.1)
 
-To build the published release from source, check out tag `v0.4.0`.
+To build the published release from source, check out tag `v0.4.1`.
 Image builders use the checked-out workspace version: the release tag produces
-`zenithos-v0.4.0-aurora-x86_64.iso`, `zenithos-v0.4.0-aurora-x86_64-bios.img`,
-and `zenithos-v0.4.0-aurora-x86_64-uefi.img`; the current development branch
-produces v0.4.1 filenames. Builders also copy to the existing
+`zenithos-v0.4.1-aurora-x86_64.iso`, `zenithos-v0.4.1-aurora-x86_64-bios.img`,
+and `zenithos-v0.4.1-aurora-x86_64-uefi.img`. Builders also copy to the existing
 `zenith.iso`, `zenith.img`, and `zenith-uefi.img` compatibility paths.
 Build metadata tools require Python 3.11 or newer.
+
+`build_iso.sh` also copies the versioned ISO and latest `zenith.iso` to
+`$HOME/ZenithOS/All-iso` (locally `/home/nyx/ZenithOS/All-iso`).
+Set `ZENITH_ISO_ARCHIVE_DIR` to use another destination.
+
+## What's new in v0.4.1
+
+This maintenance release adds personalization reset, persistent Monitor
+sorting and Explorer view preferences, improved F2/F5 behavior and directory
+messages, focus restoration, a full-date clock tooltip, copying system
+information, Monitor Pause/Resume, in-app shortcut help, folder path
+navigation, lossless QOI screenshots and the monitor's advertised preferred
+refresh rate. See the [desktop guide](docs/desktop_manual.md) and
+[changelog](RELEASE_NOTES.md) for details.
 
 ## What's new in v0.4.0
 
@@ -49,15 +61,6 @@ user-mode example; the regular desktop image retains its kernel-hosted apps.
   failures show an error; opening a document does not write to disk.
 - **Storage reliability:** bounded mount-time directory validation and smaller
   journal transactions preserve the existing Zenith FS v5 format.
-
-### In development: v0.4.1
-
-The next maintenance build adds personalization reset, persistent Monitor
-sorting and Explorer view preferences, improved F2/F5 behavior and directory
-messages, focus restoration, a full-date clock tooltip, copying system
-information, and Monitor Pause/Resume. These additions are not included in
-the v0.4.0 downloads. See the [desktop guide](docs/desktop_manual.md) and
-[changelog](RELEASE_NOTES.md) for development details.
 
 ### Aurora screenshot gallery
 
