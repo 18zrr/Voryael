@@ -1,0 +1,22 @@
+--- a/style/global_style_data.rs
++++ b/style/global_style_data.rs
+@@ -24,6 +24,10 @@
+ /// Platform-specific handle to a thread.
+ #[cfg(windows)]
+ pub type PlatformThreadHandle = RawHandle;
++/// Zenith workers are native Rust threads. Retain the thread handle (not
++/// the JoinHandle, which stays with the pool for shutdown).
++#[cfg(target_os = "zenith")]
++pub type PlatformThreadHandle = thread::Thread;
+ 
+ /// A noop thread join handle for wasm
+ /// The usize field is a dummy field to make this type non-zero sized so as not to confuse FFI
+@@ -143,6 +147,8 @@
+             let handle = join_handle.as_pthread_t();
+             #[cfg(windows)]
+             let handle = join_handle.as_raw_handle();
++            #[cfg(target_os = "zenith")]
++            let handle = join_handle.thread().clone();
+             #[cfg(all(target_arch = "wasm32", not(feature = "gecko")))]
+             let handle = {
+                 let _ = join_handle;

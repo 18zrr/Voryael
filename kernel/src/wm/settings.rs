@@ -13,7 +13,7 @@ pub(super) enum Page {
     About,
 }
 
-const PAGES: [(Page, &str); 8] = [
+pub(super) const PAGES: [(Page, &str); 8] = [
     (Page::System, "System"),
     (Page::Display, "Display"),
     (Page::Appearance, "Style"),
@@ -77,7 +77,8 @@ pub(super) fn page_at(window: &Window, x: i32, y: i32) -> Option<Page> {
 // selected page (including the status line below System and Appearance).
 pub(super) fn content_height(window: &Window, page: Page) -> usize {
     let page_height = match page {
-        Page::System | Page::Appearance => 270,
+        Page::System => 270,
+        Page::Appearance => 418,
         Page::Display => DISPLAY_CARD_H,
         Page::Storage => 162,
         Page::Devices => 150,
@@ -103,9 +104,11 @@ impl Wm {
     pub(super) fn restore_defaults(&mut self) {
         self.confirm_defaults = false;
         self.prefs.accent = prefs::Prefs::DEFAULT.accent;
-        self.prefs.gradient = prefs::Prefs::DEFAULT.gradient;
+        self.prefs.wallpaper = prefs::Prefs::DEFAULT.wallpaper;
+        self.prefs.reduced_motion = prefs::Prefs::DEFAULT.reduced_motion;
+        self.prefs.preset = prefs::Prefs::DEFAULT.preset;
         self.accent = ACCENTS[self.prefs.accent as usize];
-        fill_wallpaper(&mut self.wallpaper, self.width, self.height, self.prefs.gradient);
+        fill_wallpaper(&mut self.wallpaper, self.width, self.height, self.prefs.wallpaper);
         self.save_preferences();
         invalidate();
     }
@@ -117,6 +120,22 @@ impl Wm {
         };
         self.save_preferences();
         invalidate();
+    }
+
+    pub(super) fn change_motion(&mut self, index: usize) {
+        if index == 0 { self.prefs.preset = self.prefs.preset.next(); }
+        else { self.prefs.reduced_motion = !self.prefs.reduced_motion; }
+        self.save_preferences();
+        invalidate();
+    }
+
+    pub(super) fn draw_motion_buttons(&self, frame: &mut [u32], rects: [Rect; 2], mx: i32, my: i32) {
+        let height = frame.len() / self.width;
+        let labels = [self.prefs.preset.label(),
+            if self.prefs.reduced_motion { "Motion: reduced" } else { "Motion: standard" }];
+        for (r, label) in rects.iter().zip(labels) {
+            draw_button(frame,self.width,height,r,label,false,r.contains(mx,my),self.accent);
+        }
     }
     pub(super) fn draw_settings(&self, f: &mut [u32], window: &Window, mx: i32, my: i32) {
         let height = f.len() / self.width;

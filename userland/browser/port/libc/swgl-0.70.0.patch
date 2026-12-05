@@ -1,0 +1,54 @@
+--- a/src/swgl_fns.rs
++++ b/src/swgl_fns.rs
+@@ -328,9 +328,35 @@
+ #[derive(Clone, Copy)]
+-pub struct Context(*mut c_void);
++pub struct Context<T = ()>(*mut c_void, T);
++
++// SWGL has process-global current-context and shader state. The Zenith
++// embedder shares one context between WebViews on the painter thread.
++static OWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++pub struct ContextOwner(*mut c_void);
++
++impl Drop for ContextOwner {
++    fn drop(&mut self) {
++        unsafe { DestroyContext(self.0) };
++        OWNED.store(false, std::sync::atomic::Ordering::Release);
++    }
++}
+ 
+ impl Context {
+     pub fn create() -> Self {
+-        Context(unsafe { CreateContext() })
++        Context(unsafe { CreateContext() }, ())
++    }
++
++    // Place this in an Rc: clones of the gleam Gl handle then keep the C++
++    // object alive even if the embedding surface is released first.
++    pub fn try_create_owned() -> Option<Context<ContextOwner>> {
++        use std::sync::atomic::Ordering;
++        OWNED.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()?;
++        let ptr = unsafe { CreateContext() };
++        if ptr.is_null() {
++            OWNED.store(false, Ordering::Release);
++            return None;
++        }
++        Some(Context(ptr, ContextOwner(ptr)))
+     }
+ 
+     pub fn reference(&self) {
+@@ -345,5 +371,7 @@
+         }
+     }
++}
+ 
++impl<T> Context<T> {
+     pub fn make_current(&self) {
+         unsafe {
+@@ -467 +495 @@
+-        Context(ptr)
++        Context(ptr, ())
+@@ -504 +532 @@
+-impl Gl for Context {
++impl<T> Gl for Context<T> {

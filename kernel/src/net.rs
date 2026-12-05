@@ -1,275 +1,186 @@
-//! Small IPv4 network stack: DHCP client, UDP echo and basic TCP handshake.
+//! Polled guest Ethernet stack. DHCP supplies the address, route and DNS servers.
+#[cfg(feature = "native-run")]
+pub(crate) mod streams;
+use alloc::{vec, vec::Vec};
+use crate::{e1000, sync::SpinLock, timer};
+use smoltcp::{iface::{Config, Interface, SocketHandle, SocketSet}, phy, socket::{dhcpv4,dns,tcp,udp},
+    time::Instant, wire::{DnsQueryType, EthernetAddress, IpAddress, IpCidr, Ipv4Address}};
 
-use crate::diagnostics;
-use crate::e1000;
-
-const ETH_HEADER: usize = 14;
-const IP_HEADER: usize = 20;
-const UDP_HEADER: usize = 8;
-const TCP_MIN_HEADER: usize = 20;
-
-const PROTO_UDP: u8 = 17;
-const PROTO_TCP: u8 = 6;
-
-const DHCP_CLIENT_PORT: u16 = 68;
-const DHCP_SERVER_PORT: u16 = 67;
-const DHCP_MAGIC: [u8; 4] = [0x63, 0x82, 0x53, 0x63];
-
-static mut OUR_IP: [u8; 4] = [0, 0, 0, 0];
-static mut GATEWAY: [u8; 4] = [0, 0, 0, 0];
-
-/// Start DHCP negotiation.
-pub fn init(mac: [u8; 6]) {
-    if mac == [0; 6] {
-        return;
+struct Nic([u8; 2048]);
+struct Rx<'a>(&'a [u8]);
+struct Tx;
+impl phy::RxToken for Rx<'_> {
+    fn consume<R,F: FnOnce(&[u8])->R>(self, f:F)->R { f(self.0) }
+}
+impl phy::TxToken for Tx {
+    fn consume<R,F: FnOnce(&mut [u8])->R>(self,n:usize,f:F)->R {
+        let mut frame = [0; 1514];
+        let result = f(&mut frame[..n]);
+        let _ = e1000::send_frame(&frame[..n]);
+        result
     }
-    match send_dhcp(mac, 1, [0, 0, 0, 0], 0) {
-        Ok(_) => diagnostics::debug("[net] DHCP DISCOVER sent"),
-        Err(_) => diagnostics::debug("[net] DHCP DISCOVER failed"),
+}
+impl phy::Device for Nic {
+    type RxToken<'a> = Rx<'a>;
+    type TxToken<'a> = Tx;
+    fn receive(&mut self, _:Instant)->Option<(Rx<'_>,Tx)> {
+        if !e1000::tx_ready() { return None; }
+        let n = e1000::receive(&mut self.0)?;
+        Some((Rx(&self.0[..n]),Tx))
+    }
+    fn transmit(&mut self,_:Instant)->Option<Tx> { e1000::tx_ready().then_some(Tx) }
+    fn capabilities(&self)->phy::DeviceCapabilities {
+        let mut caps = phy::DeviceCapabilities::default();
+        caps.max_transmission_unit = 1514;
+        caps.medium = phy::Medium::Ethernet;
+        caps.max_burst_size = Some(6);
+        caps
     }
 }
 
-/// Build and transmit a DHCP message (1 = DISCOVER, 3 = REQUEST).
-fn send_dhcp(mac: [u8; 6], message_type: u8, requested_ip: [u8; 4], server_id: u32) -> Result<(), &'static str> {
-    let xid = 0x1234_5678u32;
-    let mut dhcp = [0u8; 300];
-    dhcp[0] = 1; // BOOTREQUEST
-    dhcp[1] = 1; // Ethernet
-    dhcp[2] = 6; // hardware address length
-    dhcp[4..8].copy_from_slice(&xid.to_be_bytes());
-    dhcp[8..10].copy_from_slice(&0x8000u16.to_be_bytes()); // broadcast flag
-    dhcp[28..34].copy_from_slice(&mac);
-    dhcp[236..240].copy_from_slice(&DHCP_MAGIC);
-
-    let mut options = 240usize;
-    dhcp[options] = 53;
-    dhcp[options + 1] = 1;
-    dhcp[options + 2] = message_type;
-    options += 3;
-
-    dhcp[options] = 55;
-    dhcp[options + 1] = 3;
-    dhcp[options + 2] = 1;
-    dhcp[options + 3] = 3;
-    dhcp[options + 4] = 6;
-    options += 5;
-
-    if message_type == 3 {
-        dhcp[options] = 50;
-        dhcp[options + 1] = 4;
-        dhcp[options + 2..options + 6].copy_from_slice(&requested_ip);
-        options += 6;
-        dhcp[options] = 54;
-        dhcp[options + 1] = 4;
-        dhcp[options + 2..options + 6].copy_from_slice(&server_id.to_be_bytes());
-        options += 6;
-    }
-    dhcp[options] = 255;
-    let dhcp_length = options + 1;
-
-    send_udp(mac, [0, 0, 0, 0], [255, 255, 255, 255],
-             DHCP_CLIENT_PORT, DHCP_SERVER_PORT, &dhcp[..dhcp_length]).map(|_| ())
+fn tcp_socket() -> tcp::Socket<'static> {
+    tcp::Socket::new(tcp::SocketBuffer::new(vec![0; 32768]),tcp::SocketBuffer::new(vec![0; 16384]))
 }
-
-/// Build an IPv4/UDP datagram and hand it to the Ethernet driver.
-fn send_udp(mac: [u8; 6], source: [u8; 4], destination: [u8; 4],
-            source_port: u16, destination_port: u16, payload: &[u8]) -> Result<usize, &'static str> {
-    let total_length = IP_HEADER + UDP_HEADER + payload.len();
-    let mut packet = [0u8; 2048];
-
-    packet[0..6].copy_from_slice(&[0xFF; 6]);
-    packet[6..12].copy_from_slice(&mac);
-    packet[12..14].copy_from_slice(&[0x08, 0x00]);
-
-    packet[14] = 0x45;
-    packet[16..18].copy_from_slice(&(total_length as u16).to_be_bytes());
-    packet[18..20].copy_from_slice(&0x1234u16.to_be_bytes());
-    packet[20] = 64;
-    packet[21] = PROTO_UDP;
-    packet[26..30].copy_from_slice(&source);
-    packet[30..34].copy_from_slice(&destination);
-    let ip_checksum = e1000::checksum(&packet[14..34]);
-    packet[24..26].copy_from_slice(&ip_checksum.to_be_bytes());
-
-    let udp_offset = ETH_HEADER + IP_HEADER;
-    packet[udp_offset..udp_offset + 2].copy_from_slice(&source_port.to_be_bytes());
-    packet[udp_offset + 2..udp_offset + 4].copy_from_slice(&destination_port.to_be_bytes());
-    packet[udp_offset + 4..udp_offset + 6].copy_from_slice(&((UDP_HEADER + payload.len()) as u16).to_be_bytes());
-    packet[udp_offset + 8..udp_offset + 8 + payload.len()].copy_from_slice(payload);
-
-    e1000::send_frame(&packet[..ETH_HEADER + total_length])
-}
-
-/// Parse DHCP options and act on OFFER/ACK packets.
-fn handle_dhcp(mac: [u8; 6], payload: &[u8]) {
-    if payload.len() < 240 || payload[236..240] != DHCP_MAGIC {
-        return;
-    }
-    let mut message_type = 0u8;
-    let mut server_id = 0u32;
-    let mut index = 240usize;
-    while index + 2 <= payload.len() {
-        let code = payload[index];
-        if code == 255 {
-            break;
-        }
-        let length = payload[index + 1] as usize;
-        if index + 2 + length > payload.len() {
-            break;
-        }
-        let value = &payload[index + 2..index + 2 + length];
-        match code {
-            53 if length >= 1 => message_type = value[0],
-            54 if length >= 4 => {
-                server_id = u32::from_be_bytes([value[0], value[1], value[2], value[3]]);
+impl Network {
+    fn connect_tcp(&mut self, socket: SocketHandle, ip: IpAddress, port: u16) -> Result<(), ()> {
+        // After wrapping the ephemeral range, skip ports still owned by
+        // another connection (including the original document stream).
+        let local = loop {
+            let candidate = self.next_port;
+            self.next_port = candidate.checked_add(1).unwrap_or(49152);
+            if !self.sockets.iter().any(|(_, s)| matches!(s,
+                smoltcp::socket::Socket::Tcp(t) if t.local_endpoint().is_some_and(|e| e.port == candidate))) {
+                break candidate;
             }
-            _ => {}
-        }
-        index += 2 + length;
+        };
+        self.sockets.get_mut::<tcp::Socket>(socket)
+            .connect(self.iface.context(), (ip, port), local).map_err(|_| ())
     }
+}
+fn timestamp() -> Instant { Instant::from_millis((timer::ticks()*10) as i64) }
+struct Network {
+    nic: Nic,
+    iface: Interface,
+    sockets: SocketSet<'static>,
+    dhcp: SocketHandle,
+    dns: SocketHandle,
+    stream: SocketHandle,
+    echo: [(u16, SocketHandle, SocketHandle); 2],
+    gateway: [u8;4],
+    query: Option<dns::QueryHandle>,
+    connecting: bool,
+    next_port: u16,
+}
+static NETWORK: SpinLock<Option<Network>> = SpinLock::new(None);
 
-    match message_type {
-        2 => {
-            let offered = [payload[16], payload[17], payload[18], payload[19]];
-            diagnostics::puts("[net] DHCP OFFER: ");
-            for byte in offered {
-                diagnostics::put_hex(byte as u64);
-                diagnostics::putc(b' ');
+/// Initialize the interface when a supported Ethernet controller is present.
+pub fn init(mac:[u8;6]) {
+    if mac == [0;6] || mac[0] & 1 != 0 { return; }
+    let mut nic = Nic([0;2048]);
+    let mut config = Config::new(EthernetAddress(mac).into());
+    config.random_seed = unsafe { core::arch::x86_64::_rdtsc() };
+    let iface = Interface::new(config,&mut nic,timestamp());
+    let mut sockets = SocketSet::new(Vec::new());
+    let dhcp = sockets.add(dhcpv4::Socket::new());
+    let dns = sockets.add(dns::Socket::new(&[],Vec::new()));
+    let stream = sockets.add(tcp_socket());
+    let echo = [7,9999].map(|port| {
+        let buffer = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY;4], vec![0;4096]);
+        let mut datagram = udp::Socket::new(buffer(),buffer());
+        datagram.bind(port).unwrap();
+        (port,sockets.add(datagram),sockets.add(tcp_socket()))
+    });
+    *NETWORK.lock() = Some(Network {nic,iface,sockets,dhcp,dns,stream,echo,gateway:[0;4],
+        query:None,connecting:false,next_port:49152});
+    poll();
+}
+
+/// Service link traffic, DHCP leases, DNS and retransmission timers.
+pub fn poll() {
+    let mut slot = NETWORK.lock();
+    let Some(n) = slot.as_mut() else { return };
+    n.iface.poll(timestamp(),&mut n.nic,&mut n.sockets);
+    if let Some(event) = n.sockets.get_mut::<dhcpv4::Socket>(n.dhcp).poll() {
+        n.iface.update_ip_addrs(|ips|ips.clear());
+        n.iface.routes_mut().remove_default_ipv4_route();
+        n.gateway = [0;4];
+        let mut servers = Vec::new();
+        if let dhcpv4::Event::Configured(c) = event {
+            n.iface.update_ip_addrs(|ips| { let _ = ips.push(IpCidr::Ipv4(c.address)); });
+            if let Some(router) = c.router {
+                let _ = n.iface.routes_mut().add_default_ipv4_route(router);
+                n.gateway = router.octets();
             }
-            diagnostics::puts("\n");
-            let _ = send_dhcp(mac, 3, offered, server_id);
+            servers.extend(c.dns_servers.iter().copied().map(IpAddress::Ipv4));
+            crate::diagnostics::serial_puts("[net] DHCP lease acquired\n");
         }
-        5 => {
-            let address = [payload[16], payload[17], payload[18], payload[19]];
-            unsafe {
-                OUR_IP = address;
-                GATEWAY = [address[0], address[1], address[2], 1];
+        n.sockets.get_mut::<dns::Socket>(n.dns).update_servers(&servers);
+    }
+    for (port,udp,tcp) in n.echo {
+        let socket = n.sockets.get_mut::<udp::Socket>(udp);
+        let mut data = [0;1500];
+        if let Ok((len,remote)) = socket.recv_slice(&mut data) { let _ = socket.send_slice(&data[..len], remote.endpoint); }
+        let socket = n.sockets.get_mut::<tcp::Socket>(tcp);
+        if !socket.is_open() { let _ = socket.listen(port); }
+        if socket.can_recv() && socket.can_send() {
+            let room = (socket.send_capacity()-socket.send_queue()).min(data.len());
+            if let Ok(n) = socket.recv_slice(&mut data[..room]) { let _ = socket.send_slice(&data[..n]); }
+        } else if socket.state() == tcp::State::CloseWait && !socket.can_recv() { socket.close(); }
+    }
+}
+
+pub fn our_ip() -> [u8;4] { NETWORK.lock().as_ref().and_then(|n| n.iface.ipv4_addr()).map_or([0;4],|ip|ip.octets()) }
+pub fn gateway() -> [u8;4] { NETWORK.lock().as_ref().map_or([0;4], |n|n.gateway) }
+
+pub fn disconnect() {
+    if let Some(n) = NETWORK.lock().as_mut() {
+        if let Some(q) = n.query.take() { n.sockets.get_mut::<dns::Socket>(n.dns).cancel_query(q); }
+        n.sockets.get_mut::<tcp::Socket>(n.stream).abort();
+        n.connecting = false;
+    }
+}
+
+/// Poll connection establishment. -11 means the worker should yield.
+pub fn connect(host:&str, port:u16) -> i64 {
+    let mut slot = NETWORK.lock();
+    let Some(n) = slot.as_mut() else { return -19 };
+    if n.iface.ipv4_addr().is_none() { return -11; }
+    if !n.connecting {
+        let ip = if let Ok(ip) = host.parse::<Ipv4Address>() { IpAddress::Ipv4(ip) } else {
+            let dns = n.sockets.get_mut::<dns::Socket>(n.dns);
+            if n.query.is_none() {
+                let Ok(query) = dns.start_query(n.iface.context(),host,DnsQueryType::A) else { return -2 };
+                n.query = Some(query);
             }
-            diagnostics::puts("[net] DHCP ACK, IP assigned\n");
-        }
-        _ => {}
+            match dns.get_query_result(n.query.unwrap()) {
+                Ok(ips) => { n.query = None; let Some(ip) = ips.first() else { return -2 }; *ip }
+                Err(dns::GetQueryResultError::Pending) => return -11,
+                Err(_) => { n.query = None; return -2; }
+            }
+        };
+        if n.connect_tcp(n.stream, ip, port).is_err() { return -1; }
+        n.connecting = true;
+    }
+    match n.sockets.get::<tcp::Socket>(n.stream).state() {
+        tcp::State::Established => 0, tcp::State::SynSent => -11, _ => -1,
     }
 }
 
-/// Reply to UDP echo requests (port 7).
-fn handle_udp(mac: [u8; 6], frame: &[u8]) {
-    let udp = ETH_HEADER + IP_HEADER;
-    if frame.len() < udp + UDP_HEADER {
-        return;
-    }
-    let destination_port = u16::from_be_bytes([frame[udp + 2], frame[udp + 3]]);
-    let source_port = u16::from_be_bytes([frame[udp], frame[udp + 1]]);
-    if destination_port == DHCP_CLIENT_PORT {
-        handle_dhcp(mac, &frame[udp + UDP_HEADER..]);
-        return;
-    }
-    if destination_port != 7 && destination_port != 9999 {
-        return;
-    }
-
-    let udp_length = u16::from_be_bytes([frame[udp + 4], frame[udp + 5]]) as usize;
-    if udp_length < UDP_HEADER || udp + udp_length > frame.len() {
-        return;
-    }
-    let payload = &frame[udp + UDP_HEADER..udp + udp_length];
-
-    let mut response = [0u8; 2048];
-    let total_length = IP_HEADER + UDP_HEADER + payload.len();
-    response[0..6].copy_from_slice(&frame[6..12]);
-    response[6..12].copy_from_slice(&mac);
-    response[12..14].copy_from_slice(&[0x08, 0x00]);
-    response[14] = 0x45;
-    response[16..18].copy_from_slice(&(total_length as u16).to_be_bytes());
-    response[20] = 64;
-    response[21] = PROTO_UDP;
-    response[26..30].copy_from_slice(&frame[30..34]);
-    response[30..34].copy_from_slice(&frame[26..30]);
-    let ip_checksum = e1000::checksum(&response[14..34]);
-    response[24..26].copy_from_slice(&ip_checksum.to_be_bytes());
-
-    let out = ETH_HEADER + IP_HEADER;
-    response[out..out + 2].copy_from_slice(&destination_port.to_be_bytes());
-    response[out + 2..out + 4].copy_from_slice(&source_port.to_be_bytes());
-    response[out + 4..out + 6].copy_from_slice(&((UDP_HEADER + payload.len()) as u16).to_be_bytes());
-    response[out + 8..out + 8 + payload.len()].copy_from_slice(payload);
-
-    let _ = e1000::send_frame(&response[..ETH_HEADER + total_length]);
+pub fn recv(bytes:&mut [u8]) -> i64 {
+    let mut slot = NETWORK.lock();
+    let Some(n) = slot.as_mut() else { return -19 };
+    recv_from(n.sockets.get_mut::<tcp::Socket>(n.stream), bytes)
 }
-
-/// Minimal TCP handling: complete a three-way handshake for port 7 and echo.
-fn handle_tcp(mac: [u8; 6], frame: &[u8]) {
-    let tcp = ETH_HEADER + IP_HEADER;
-    if frame.len() < tcp + TCP_MIN_HEADER {
-        return;
-    }
-    let destination_port = u16::from_be_bytes([frame[tcp + 2], frame[tcp + 3]]);
-    if destination_port != 7 && destination_port != 9999 {
-        return;
-    }
-    let source_port = u16::from_be_bytes([frame[tcp], frame[tcp + 1]]);
-    let sequence = u32::from_be_bytes([frame[tcp + 4], frame[tcp + 5], frame[tcp + 6], frame[tcp + 7]]);
-    let acknowledgement = u32::from_be_bytes([frame[tcp + 8], frame[tcp + 9], frame[tcp + 10], frame[tcp + 11]]);
-    let data_offset = ((frame[tcp + 12] >> 4) as usize) * 4;
-    let flags = frame[tcp + 13];
-    const SYN: u8 = 1 << 1;
-    const ACK: u8 = 1 << 4;
-    const PSH: u8 = 1 << 3;
-
-    let payload_start = tcp + data_offset;
-    let payload = if payload_start < frame.len() { &frame[payload_start..] } else { &[] };
-    let is_syn = flags & SYN != 0;
-    let _is_ack = flags & ACK != 0;
-
-    let mut response = [0u8; 2048];
-    let total_length = IP_HEADER + TCP_MIN_HEADER + payload.len();
-    response[0..6].copy_from_slice(&frame[6..12]);
-    response[6..12].copy_from_slice(&mac);
-    response[12..14].copy_from_slice(&[0x08, 0x00]);
-    response[14] = 0x45;
-    response[16..18].copy_from_slice(&(total_length as u16).to_be_bytes());
-    response[20] = 64;
-    response[21] = PROTO_TCP;
-    response[26..30].copy_from_slice(&frame[30..34]);
-    response[30..34].copy_from_slice(&frame[26..30]);
-    let ip_checksum = e1000::checksum(&response[14..34]);
-    response[24..26].copy_from_slice(&ip_checksum.to_be_bytes());
-
-    let out = ETH_HEADER + IP_HEADER;
-    response[out..out + 2].copy_from_slice(&source_port.to_be_bytes());
-    response[out + 2..out + 4].copy_from_slice(&destination_port.to_be_bytes());
-    let reply_sequence = if is_syn { 1 } else { acknowledgement };
-    let reply_ack = if is_syn { sequence.wrapping_add(1) } else { sequence.wrapping_add(payload.len() as u32) };
-    response[out + 4..out + 8].copy_from_slice(&reply_sequence.to_be_bytes());
-    response[out + 8..out + 12].copy_from_slice(&reply_ack.to_be_bytes());
-    response[out + 12] = (TCP_MIN_HEADER / 4) as u8;
-    response[out + 13] = if is_syn { SYN | ACK } else { ACK | PSH };
-    response[out + 14..out + 16].copy_from_slice(&8192u16.to_be_bytes());
-    response[out + 16..out + 18].copy_from_slice(&[0, 0]);
-    response[out + 18..out + 20].copy_from_slice(&[0, 0]);
-    response[out + TCP_MIN_HEADER..out + TCP_MIN_HEADER + payload.len()].copy_from_slice(payload);
-
-    let _ = e1000::send_frame(&response[..ETH_HEADER + total_length]);
+fn recv_from(s: &mut tcp::Socket, bytes: &mut [u8]) -> i64 {
+    if s.can_recv() { s.recv_slice(bytes).map_or(-1,|len|len as i64) }
+    else if s.may_recv() { -11 } else { 0 }
 }
-
-/// Process an incoming Ethernet/IPv4 frame.
-pub fn process_frame(frame: &[u8]) {
-    if frame.len() < ETH_HEADER + IP_HEADER {
-        return;
-    }
-    let mac = e1000::mac();
-    match frame[ETH_HEADER + 9] {
-        PROTO_UDP => handle_udp(mac, frame),
-        PROTO_TCP => handle_tcp(mac, frame),
-        _ => {}
-    }
+pub fn send(bytes:&[u8]) -> i64 {
+    let mut slot = NETWORK.lock();
+    let Some(n) = slot.as_mut() else { return -19 };
+    send_to(n.sockets.get_mut::<tcp::Socket>(n.stream), bytes)
 }
-
-/// Assigned IP address (0.0.0.0 until DHCP completes).
-pub fn our_ip() -> [u8; 4] {
-    unsafe { OUR_IP }
-}
-
-/// Default gateway.
-pub fn gateway() -> [u8; 4] {
-    unsafe { GATEWAY }
+fn send_to(s: &mut tcp::Socket, bytes: &[u8]) -> i64 {
+    if s.can_send() { s.send_slice(bytes).map_or(-1,|len|len as i64) }
+    else if s.may_send() { -11 } else { -1 }
 }

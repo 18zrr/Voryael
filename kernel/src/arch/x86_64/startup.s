@@ -14,12 +14,12 @@ mb2_start:
     .long 0                         # architecture: i386
     .long mb2_end - mb2_start       # header length
     .long -(0xE85250D6 + (mb2_end - mb2_start))  # checksum
-    # Request a 1024x768x32 linear framebuffer (Multiboot2 tag type 8).
+    # Request a Full HD linear framebuffer (Multiboot2 tag type 8).
     .balign 8
     .long 8                         # framebuffer request tag
     .long 20                        # size
-    .long 1024                      # width
-    .long 768                       # height
+    .long 1920                      # width
+    .long 1080                      # height
     .long 32                        # bits per pixel
     .balign 8
     .short 0                        # end tag type

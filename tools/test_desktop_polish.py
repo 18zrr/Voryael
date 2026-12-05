@@ -13,6 +13,7 @@ from pathlib import Path
 
 from PIL import Image
 from test_aurora_pointer import ROOT, expect_label, glyph
+from release_metadata import metadata
 
 FG = (242, 244, 255)
 MUTED = (179, 190, 212)
@@ -85,13 +86,13 @@ class Desktop:
 
 
 @contextmanager
-def boot(iso, work, disk, extra_args=()):
+def boot(iso, work, disk, extra_args=(), nic="none", rtc="base=2026-12-31T23:59:38,clock=vm"):
     log, qmp = work / "serial", work / "qmp"
     log.write_bytes(b"")
     with subprocess.Popen(["qemu-system-x86_64", "-display", "none", "-m", "512",
-                           "-vga", "std", *extra_args, "-nic", "none", "-boot", "d", "-cdrom", str(iso),
-                           "-rtc", "base=2026-12-31T23:59:38,clock=vm",
-                           "-drive", f"id=fixture,file={disk},format=raw,if=ide,index=0",
+                           "-vga", "std", *extra_args, "-nic", nic, "-boot", "d", "-cdrom", str(iso),
+                           "-rtc", rtc,
+                           *(["-drive", f"id=fixture,file={disk},format=raw,if=ide,index=0"] if disk else []),
                            "-serial", f"file:{log}", "-qmp", f"unix:{qmp},server=on,wait=off"]) as vm:
         try:
             deadline = time.monotonic() + 45
@@ -124,7 +125,7 @@ def clock_check(d):
     before = d.shot().crop(area).tobytes()
     d.move(center, 748)
     d.label(date, left + 10, 699)
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + 75
     while True:
         try:
             d.label("2027-01-01", left + 10, 699)
@@ -152,10 +153,15 @@ def fixture_file(disk, name):
             result.extend(volume[block*512:(block+length)*512])
         return bytes(result[:size])
 
-    for entry, inode in struct.iter_unpack("<56sI4x", contents(1)):
-        if entry.rstrip(b"\0") == name.encode() and inode:
-            return contents(inode)
-    raise AssertionError(f"File missing: {name}")
+    parent = 1
+    for component in name.split("/"):
+        for entry, inode in struct.iter_unpack("<56sI4x", contents(parent)):
+            if entry.rstrip(b"\0") == component.encode() and inode:
+                parent = inode
+                break
+        else:
+            raise AssertionError(f"File missing: {name}")
+    return contents(parent)
 
 
 def view_and_sampling_checks(iso, work, disk):
@@ -163,9 +169,10 @@ def view_and_sampling_checks(iso, work, disk):
         d.label(text, center - sum(glyph(c)[0] for c in text) // 2, y)
 
     def grid_by_kind(d):
+        d.move(20, 20)  # Keep the cursor out of the sort heading.
         d.label("List", 765, 177)
-        d.label("Kind (Z-A)", 860, 301, (149, 162, 188))
-        d.label("empty", 386, 347)
+        d.label("Kind (Z-A)", 842, 301, (149, 162, 188))
+        d.label("empty", 386, 355)
 
     with boot(iso, work, disk) as d:
         d.enter("display 1280x800")
@@ -181,7 +188,8 @@ def view_and_sampling_checks(iso, work, disk):
         d.keys("n")
         d.enter("about.txt")
         d.keys("e", "ctrl-v", "ctrl-s", "esc")
-        assert b"ZenithOS v0.4.1 - Aurora\nKernel: 0.4.1\nArchitecture: x86_64" in disk.read_bytes()
+        version, codename = metadata()
+        assert f"ZenithOS v{version} - {codename}\nKernel: {version}\nArchitecture: x86_64".encode() in disk.read_bytes()
         d.keys("d")
         d.enter("empty")
         d.keys("home", "ret")
@@ -196,6 +204,13 @@ def view_and_sampling_checks(iso, work, disk):
         d.click(797, 115)
         d.keys("backspace", "ctrl-f")
         d.enter(".txt")
+        # Mark both visible rows using the checkboxes, without opening either.
+        d.click(938, 337)
+        d.click(938, 361)
+        count = "2 selected / 2 total"
+        d.label(count, 954 - sum(glyph(c)[0] for c in count), 647, MUTED)
+        d.click(938, 337)
+        d.click(938, 361)
         d.keys("ctrl-a")
         count = "2 selected / 2 total"
         d.label(count, 954 - sum(glyph(c)[0] for c in count), 647, MUTED)
@@ -214,7 +229,7 @@ def view_and_sampling_checks(iso, work, disk):
         d.keys("ctrl-x", "home", "ret", "ctrl-v")
         d.label("about.txt", 414, 327)
         d.label("counter.txt", 414, 351)
-        d.keys("ctrl-l")
+        d.click(928, 216)  # Path field uses the same navigation as Ctrl+L.
         d.enter("/missing")
         d.label("Cannot open folder:", 378, 647, MUTED)
         d.label("about.txt", 414, 327)
@@ -228,7 +243,9 @@ def view_and_sampling_checks(iso, work, disk):
         centered(d, "No results", 666, 458)
         d.keys("esc", "ctrl-g")
         d.click(890, 306)
-        d.label("about.txt", 386, 347)
+        # The generic preferences file sorts before Text in ascending Kind order.
+        d.label("desktop.prefs", 386, 355)
+        d.label("about.txt", 578, 355)
         d.click(890, 306)
         grid_by_kind(d)
         d.click(943, 115)
@@ -288,13 +305,15 @@ def view_and_sampling_checks(iso, work, disk):
         d.enter("nonexistent")
         d.hmp("drive_del fixture")
         d.keys("f5")
-        centered(d, "Cannot read directory", 666, 456)
+        centered(d, "Cannot read directory", 666, 447)
         d.keys("f10", "f3")
         d.label("Screenshot not saved:", 488, 529)
 
 
 def run(iso, work, disk):
-    with boot(iso, work, disk) as d:
+    # Leave time for the firmware to read the Browser modules from the CD
+    # before checking both sides of the midnight rollover.
+    with boot(iso, work, disk, rtc="base=2026-12-31T23:59:00,clock=vm") as d:
         d.enter("display 1280x800")
         clock_check(d)
         d.enter("touch alpha")
@@ -307,7 +326,7 @@ def run(iso, work, disk):
         custom = d.shot().crop(wallpaper_area).tobytes()
         saved = hashlib.sha256(disk.read_bytes()).digest()
         d.click(580, 347)
-        d.label("Reset accent and wallpaper?", 524, 306)
+        d.label("Reset appearance and motion?", 524, 306)
         d.click(580, 347)  # cancel
         assert hashlib.sha256(disk.read_bytes()).digest() == saved
         assert d.shot().crop(wallpaper_area).tobytes() == custom
@@ -349,6 +368,8 @@ def run(iso, work, disk):
         d.keys("esc")
         d.launch("settings")
         d.focus(3)
+        d.keys("z", "backspace", "up")
+        d.focus(3)  # Unhandled keys must leave the background Terminal alone.
         # Explorer's upper-left titlebar lies behind Settings, but its close
         # control is covered. Bring Explorer forward, then close Settings by
         # its exposed right-hand control.
@@ -358,7 +379,18 @@ def run(iso, work, disk):
         d.focus(1)
         d.click(967, 142)
         d.focus(0)
+        d.keys(*"ver")
+        d.click(490, 753)  # Minimize Terminal from its dock icon.
+        d.keys("x", "ret", "up", "pgdn")
+        d.focus(None)
+        d.click(490, 753)
+        serial = work / "serial"
+        offset = serial.stat().st_size
+        d.enter("sion")
+        version, codename = metadata()
+        assert f"ZenithOS v{version} - {codename} (x86_64, Limine)".encode() in serial.read_bytes()[offset:]
         d.click(1255, 77)
+        d.keys("spc", "down", "ret")
         d.focus(None)
 
     with boot(iso, work, disk) as d:
@@ -369,8 +401,8 @@ def run(iso, work, disk):
         d.click(924, 175)
         d.launch("settings")
         # Two seconds survived. The accent and landscape are back at defaults.
-        record = b"ZP\x04\x00\x00\x00\x05\x20\x03\x02\x01\x00\x00\x00\x00"
-        assert record in disk.read_bytes()
+        record = b"ZP\x05\x00\x02\x00\x05\x20\x03\x02\x01\x00\x00\x00\x00\x00\x00"
+        assert fixture_file(disk, "desktop.prefs") == record
         d.keys("tab", "tab")
         assert d.shot().crop(wallpaper_area).tobytes() == landscape
         d.click(580, 347)

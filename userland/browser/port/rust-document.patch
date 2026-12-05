@@ -1,0 +1,114 @@
+--- a/std/src/sys/fs/mod.rs
++++ b/std/src/sys/fs/mod.rs
+@@ -46,6 +46,12 @@
+     target_os = "vexos" => {
+         mod vexos;
+         use vexos as imp;
++    }
++    target_os = "zenith" => {
++        #[allow(dead_code)]
++        mod unsupported;
++        mod zenith;
++        use zenith as imp;
+     }
+     _ => {
+         mod unsupported;
+--- a/std/src/sys/fs/unsupported.rs
++++ b/std/src/sys/fs/unsupported.rs
+@@ -161,11 +161,11 @@
+         self.0
+     }
+ 
+-    pub fn metadata(&self) -> io::Result<FileAttr> {
+-        self.0
+-    }
+-
+-    pub fn file_type(&self) -> io::Result<FileType> {
++    pub fn metadata(&self) -> io::Result<crate::sys::fs::FileAttr> {
++        self.0
++    }
++
++    pub fn file_type(&self) -> io::Result<crate::sys::fs::FileType> {
+         self.0
+     }
+ }
+--- a/std/src/sys/path/unix.rs
++++ b/std/src/sys/path/unix.rs
+@@ -55,7 +55,7 @@
+ }
+ 
+ pub(crate) fn is_absolute(path: &Path) -> bool {
+-    if cfg!(any(unix, target_os = "hermit", target_os = "wasi", target_os = "motor")) {
++    if cfg!(any(unix, target_os = "hermit", target_os = "wasi", target_os = "motor", target_os = "zenith")) {
+         path.has_root()
+     } else {
+         path.has_root() && path.prefix().is_some()
+--- a/std/src/sys/paths/mod.rs
++++ b/std/src/sys/paths/mod.rs
+@@ -1,4 +1,15 @@
+ cfg_select! {
++    target_os = "zenith" => {
++        #[allow(dead_code)]
++        mod unsupported;
++        mod imp {
++            pub use super::unsupported::{
++                JoinPathsError, SplitPaths, chdir, current_exe, home_dir, join_paths, split_paths,
++            };
++            pub fn getcwd() -> crate::io::Result<crate::path::PathBuf> { Ok("/".into()) }
++            pub fn temp_dir() -> crate::path::PathBuf { "/tmp".into() }
++        }
++    }
+     target_os = "hermit" => {
+         mod hermit;
+         #[expect(dead_code)]
+--- a/std/src/sys/env/mod.rs
++++ b/std/src/sys/env/mod.rs
+@@ -15,6 +15,14 @@
+ mod common;
+ 
+ cfg_select! {
++    target_os = "zenith" => {
++        #[allow(dead_code)]
++        mod unsupported;
++        pub use unsupported::{getenv, setenv, unsetenv};
++        // The launcher passes no environment variables.
++        pub type Env = crate::iter::Empty<(crate::ffi::OsString, crate::ffi::OsString)>;
++        pub fn env() -> Env { crate::iter::empty() }
++    }
+     target_family = "unix" => {
+         mod unix;
+         pub use unix::*;
+--- a/std/src/sys/env_consts.rs
++++ b/std/src/sys/env_consts.rs
+@@ -423,10 +423,10 @@
+ }
+ 
+ // The fallback when none of the other gates match.
+-#[else]
+-pub mod os {
+-    pub const FAMILY: &str = "";
+-    pub const OS: &str = "";
++#[cfg(target_os = "zenith")]
++pub mod os {
++    pub const FAMILY: &str = "";
++    pub const OS: &str = "zenith";
+     pub const DLL_PREFIX: &str = "";
+     pub const DLL_SUFFIX: &str = "";
+     pub const DLL_EXTENSION: &str = "";
+@@ -434,4 +434,15 @@
+     pub const EXE_EXTENSION: &str = "";
+ }
+ 
+-}
++#[else]
++pub mod os {
++    pub const FAMILY: &str = "";
++    pub const OS: &str = "";
++    pub const DLL_PREFIX: &str = "";
++    pub const DLL_SUFFIX: &str = "";
++    pub const DLL_EXTENSION: &str = "";
++    pub const EXE_SUFFIX: &str = "";
++    pub const EXE_EXTENSION: &str = "";
++}
++
++}

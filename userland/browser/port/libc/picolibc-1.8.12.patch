@@ -1,0 +1,44 @@
+--- a/libc/stdlib/malloc-usable-size.c
++++ b/libc/stdlib/malloc-usable-size.c
+@@ -31,5 +31,5 @@
+ size_t
+ malloc_usable_size(void *ptr)
+ {
+-    return chunk_usable(ptr_to_chunk(ptr));
++    return ptr == NULL ? 0 : chunk_usable(ptr_to_chunk(ptr));
+ }
+--- a/libc/include/sys/types.h
++++ b/libc/include/sys/types.h
+@@ -248,4 +248,8 @@
+ 
+ #include <sys/features.h>
+ #include <machine/types.h>
++#ifdef __zenith__
++#include <sys/zenith_pthread_types.h>
++#endif
++
+ 
+--- a/libc/include/sys/unistd.h
++++ b/libc/include/sys/unistd.h
+@@ -534,5 +534,10 @@
+ #define _SC_LEVEL4_CACHE_LINESIZE        136
+ #define _SC_POSIX_26_VERSION             137
++#ifdef __zenith__
++#define _SC_NPROCESSORS_ONLN             138
++#define _SC_NPROCESSORS_CONF             139
++int sched_yield(void);
++#endif
+ 
+ /*
+  *  pathconf values per IEEE Std 1003.1, 2008 Edition
+--- a/libc/stdlib/exitprocs.c
++++ b/libc/stdlib/exitprocs.c
+@@ -118,6 +118,7 @@
+ }
+ 
+ #ifdef __INIT_FINI_ARRAY
+-static const void *__call_exitprocs_ref __section(".fini_array_onexit") __used = __call_exitprocs;
++/* Zenith uses the ELF linker's standard init/fini arrays. */
++static const void *__call_exitprocs_ref __section(".fini_array") __used = __call_exitprocs;
+ #endif
+ 

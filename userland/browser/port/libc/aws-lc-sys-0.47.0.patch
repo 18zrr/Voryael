@@ -1,0 +1,30 @@
+--- a/aws-lc/include/openssl/target.h
++++ b/aws-lc/include/openssl/target.h
+@@ -123,6 +123,16 @@
+ #define OPENSSL_LINUX
+ #endif
+ 
++// Zenith uses AWS-LC as a Rustls crypto provider. The embedder supplies
++// certificate bytes and the transport. Keep native pthread locking enabled.
++#if defined(__zenith__)
++#define OPENSSL_ZENITH
++#define OPENSSL_NO_FILESYSTEM
++#define OPENSSL_NO_POSIX_IO
++#define OPENSSL_NO_SOCK
++#define OPENSSL_NO_TTY
++#endif
++
+ // nanolibc is a particular minimal libc implementation. Defining this on any
+ // other platform is not supported. Other embedded platforms must introduce
+ // their own defines.
+--- a/aws-lc/crypto/rand_extra/internal.h
++++ b/aws-lc/crypto/rand_extra/internal.h
+@@ -12,7 +12,7 @@
+ #elif defined(OPENSSL_WINDOWS)
+ #define OPENSSL_RAND_WINDOWS
+ #elif defined(OPENSSL_MACOS) || defined(OPENSSL_OPENBSD) || \
+-    defined(OPENSSL_FREEBSD)  || defined(OPENSSL_NETBSD) || \
++    defined(OPENSSL_FREEBSD)  || defined(OPENSSL_NETBSD) || defined(OPENSSL_ZENITH) || \
+     defined(OPENSSL_SOLARIS) || defined(OPENSSL_WASM) || \
+     (defined(OPENSSL_LINUX) && !defined(HAVE_LINUX_RANDOM_H))
+ #define OPENSSL_RAND_GETENTROPY

@@ -51,3 +51,18 @@ pub fn now() -> Option<DateTime> {
         None
     })
 }
+
+/// UTC Unix time for certificate validity checks. Reject invalid calendar dates.
+pub fn unix_seconds() -> Option<u64> {
+    let dt = now()?;
+    let year = u64::from(dt.year);
+    if year < 1970 { return None; }
+    let leaps = |y: u64| y / 4 - y / 100 + y / 400;
+    let mut days = (year - 1970) * 365 + leaps(year-1) - leaps(1969);
+    let feb = 28 + (leaps(year) - leaps(year-1)) as u8;
+    let months = [31,feb,31,30,31,30,31,31,30,31,30,31];
+    if dt.day > months[dt.month as usize-1] { return None; }
+    days += months[..dt.month as usize-1].iter().map(|&n| u64::from(n)).sum::<u64>();
+    Some((days + u64::from(dt.day-1))*86400 + u64::from(dt.hour)*3600
+        + u64::from(dt.minute)*60 + u64::from(dt.second))
+}

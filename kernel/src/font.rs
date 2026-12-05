@@ -13,23 +13,7 @@ pub const COL_PITCH: usize = 10;
 /// Vertical advance between text rows.
 pub const ROW_PITCH: usize = 20;
 
-/// Blend `color` over `dst` using an 8-bit coverage value.
-#[inline]
-pub fn blend(dst: u32, color: u32, alpha: u8) -> u32 {
-    let a = alpha as u32;
-    if a == 0 {
-        return dst;
-    }
-    if a == 255 {
-        return color;
-    }
-    let inv = 255 - a;
-    let rb = (((color & 0x00FF_00FF) * a + (dst & 0x00FF_00FF) * inv) >> 8)
-        & 0x00FF_00FF;
-    let g = (((color & 0x0000_FF00) * a + (dst & 0x0000_FF00) * inv) >> 8)
-        & 0x0000_FF00;
-    rb | g
-}
+pub use zenith_ui::paint::blend;
 
 /// Alpha coverage for ASCII 0-127. Zero is transparent, 255 is opaque.
 pub static FONT: [[[u8; GLYPH_WIDTH]; GLYPH_HEIGHT]; 128] = [

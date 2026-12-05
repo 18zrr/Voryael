@@ -19,21 +19,8 @@ pub(super) fn describe(pc:u64) {
 }
 
 fn lookup(path: &str) -> Option<File> {
-    let tar = limine::module_bytes(2)?;
-    let mut off = 0;
-    while let Some(h) = tar.get(off..)?.get(..512) {
-        if h[0] == 0 { break; }
-        let size = core::str::from_utf8(&h[124..136]).ok()?.trim_end_matches(['\0',' ']).trim();
-        let size = usize::from_str_radix(size,8).ok()?;
-        let name = h[..100].split(|b| *b == 0).next()?;
-        let start = off.checked_add(512)?;
-        let end = start.checked_add(size)?;
-        if name == path.strip_prefix('/')?.as_bytes() && matches!(h[156],0|b'0') {
-            return Some(File {bytes: tar.get(start..end)?, name:core::str::from_utf8(name).ok()?, ino: start as u64, pos:0});
-        }
-        off = end.checked_next_multiple_of(512)?;
-    }
-    None
+    let member = super::archive::find(limine::module_bytes(2)?, path)?;
+    Some(File { bytes: member.bytes, name: member.name, ino: member.offset as u64, pos: 0 })
 }
 
 fn mmap(s: &mut Space, f: &interrupt::InterruptFrame) -> i64 {
@@ -45,7 +32,7 @@ fn mmap(s: &mut Space, f: &interrupt::InterruptFrame) -> i64 {
         let mut candidate = MAP_START;
         loop {
             let Some(stop)=candidate.checked_add(len) else {return -12};
-            if stop>STACK-PAGE as u64 {return -12;}
+            if stop>stack_address()-PAGE as u64 {return -12;}
             let start=Space::index(candidate).unwrap();
             let count=(len/PAGE as u64) as usize;
             if let Some(last)=s.ptes[start..start+count].iter().rposition(|v|*v!=0) {
@@ -54,7 +41,7 @@ fn mmap(s: &mut Space, f: &interrupt::InterruptFrame) -> i64 {
         }
     };
     let Some(end) = addr.checked_add(len) else { return -12 };
-    if addr < BASE + 0x600000 || addr % PAGE as u64 != 0 || end > STACK - PAGE as u64 { return -12; }
+    if addr < BASE + 0x600000 || addr % PAGE as u64 != 0 || end > stack_address() - PAGE as u64 { return -12; }
     let source = if f.r10 & 32 == 0 {
         let Some(file) = fd(f.r8) else { return -9 };
         if prot&4!=0 {
@@ -156,7 +143,7 @@ pub(super) fn syscall(s: &mut Space,f:&interrupt::InterruptFrame) -> i64 {
             let prot = f.rdx;
             let Some(sz) = f.rsi.checked_next_multiple_of(PAGE as u64) else {return -22};
             let Some(end) = f.rdi.checked_add(sz) else {return -22};
-            if f.rdi < BASE || f.rdi % PAGE as u64 != 0 || end > END || (f.rax==10 && (prot & !7 != 0 || prot & 6 == 6)) {return -22;}
+            if f.rdi < BASE || f.rdi % PAGE as u64 != 0 || end > end_address() || (f.rax==10 && (prot & !7 != 0 || prot & 6 == 6)) {return -22;}
             for addr in (f.rdi..end).step_by(PAGE) {
                 let i = Space::index(addr).unwrap();
                 if f.rax == 11 {s.ptes[i]=0;} else {
@@ -172,7 +159,7 @@ pub(super) fn syscall(s: &mut Space,f:&interrupt::InterruptFrame) -> i64 {
         12 => (BASE + 0x400000) as i64, // fixed break; libc can use anonymous mmap
         21 => if s.path(f.rdi).and_then(lookup).is_some() {0} else {-2},
         89 if s.path(f.rdi)==Some("/proc/self/exe") => {
-            let bytes = b"/app/firefox";
+            let bytes = b"/app/program";
             let n = bytes.len().min(f.rdx as usize);
             if s.write(f.rsi,&bytes[..n]).is_ok() {n as i64} else {-14}
         }
@@ -185,15 +172,7 @@ pub(super) fn syscall(s: &mut Space,f:&interrupt::InterruptFrame) -> i64 {
             ts[8..].copy_from_slice(&((ticks%100)*10_000_000).to_le_bytes());
             if (f.rax == 229 && f.rsi == 0) || s.write(f.rsi,&ts).is_ok() {0} else {-14}
         }
-        318 => {
-            let n = (f.rsi as usize).min(256);
-            for i in (0..n).step_by(16) {
-                let Ok(entropy) = random() else {return -5;};
-                let Some(dst) = f.rdi.checked_add(i as u64) else {return -14;};
-                if s.write(dst,&entropy[..16.min(n-i)]).is_err() {return -14;}
-            }
-            n as i64
-        }
+        318 => s.write_random(f.rdi, (f.rsi as usize).min(256)),
         _ => {
             let bit=1usize<<(f.rax%64);
             if f.rax<512 && TRACE[f.rax as usize/64].fetch_or(bit,Ordering::Relaxed)&bit==0 {

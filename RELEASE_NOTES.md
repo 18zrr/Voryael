@@ -1,3 +1,32 @@
+# ZenithOS v0.5.0 — Nebula
+
+**Fluid Experience Update**
+
+- **Terminal:** Type `keybinds` for the desktop and application shortcuts.
+
+- **Browser:** The graphical Live ISO now runs Servo in native userspace, with
+  guest HTTP/HTTPS, JavaScript, tabs, bookmarks, history, downloads and HTML
+  selection from Explorer. See the [Browser guide and limits](docs/browser-port.md).
+- **Rendering:** retained cursor-free scene, cursor-only presentation on passive
+  motion, clipped scanline damage for scene changes and shared antialiased
+  panel rasterization. `frames` reports actual compositor work.
+- **Desktop:** Meridian orbital wallpaper, animated window entry, restore,
+  maximize and snap, focus accents, dock hover and overlay entry. Balanced,
+  Economy, Fluid and reduced motion are real compositor settings.
+- **Start menu:** tap either Windows key to toggle Launchpad. It slides from
+  the dock and can reverse mid-animation. Super+Space still opens Search.
+- **Zenith Search:** Super+Space ranks apps, settings, Control Center and
+  the open Explorer listing. Exact matches precede prefixes, substrings and
+  fuzzy subsequences. Selecting a file reveals it; typing executes nothing.
+- **Control Center:** shared quick motion controls, Search, live network state,
+  notification history, and confirmation for clear-history and session actions.
+- **Compatibility:** `desktop.prefs` v5 preserves the v1–v4 layouts on read,
+  including Aurora wallpaper, Monitor and Explorer choices. New preferences
+  are written on save. The Zenith FS format is unchanged; the native app ABI
+  gains bounded document, window, storage and networking calls.
+
+See [status and measurements](STATUS.md) and the [desktop guide](docs/desktop_manual.md).
+
 # ZenithOS v0.4.1 — Aurora
 
 - **Settings:** Style → Restore defaults resets the accent and wallpaper

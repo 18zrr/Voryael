@@ -1,0 +1,38 @@
+--- a/build.rs
++++ b/build.rs
+@@ -12,7 +12,8 @@
+ }
+ 
+ fn main() {
+-    if !cfg!(feature = "bundled") {
++    let zenith = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("zenith");
++    if !zenith && !cfg!(feature = "bundled") {
+         let target = env::var("TARGET").unwrap();
+         if !target.contains("android") && !target.contains("ohos") {
+             pkg_config::Config::new()
+@@ -35,6 +36,11 @@
+ 
+     let mut build = cc::Build::new();
+ 
++    if zenith {
++        // Userland receives font bytes by grant; it has no unrestricted path API.
++        build.define("FT_CONFIG_OPTION_DISABLE_STREAM_SUPPORT", None);
++    }
++
+     build
+         .warnings(false)
+         .include(".")
+@@ -95,7 +101,12 @@
+     println!("cargo:rustc-link-lib=z");
+ 
+     let mut build = cc::Build::new();
+-    build.include("libpng").include("libz-sys/src/zlib");
++    if zenith {
++        build.include(env::var_os("DEP_Z_INCLUDE").expect("target zlib headers"));
++    } else {
++        build.include("libz-sys/src/zlib");
++    }
++    build.include("libpng");
+     build
+         .file("libpng/png.c")
+         .file("libpng/pngerror.c")

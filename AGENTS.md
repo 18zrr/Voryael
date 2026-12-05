@@ -6,7 +6,7 @@ Follow all existing instructions in `DEVELOPMENT_RULES.md`, `INTERFACES.md`,
 ## Permanent release codename policy
 
 Official format: **ZenithOS v<version> — <codename>**.
-Current development identity: **ZenithOS v0.4.1 — Aurora**.
+Current development identity: **ZenithOS v0.5.0 — Nebula**.
 
 | Version series | Codename |
 |---|---|
@@ -57,6 +57,6 @@ and metadata checks when integrating release identity changes.
 ## Local ISO copies
 
 Keep new ISOs in the project directory and also copy the versioned ISO and
-the latest `zenith.iso` alias to `/home/nyx/ZenithOS/All-iso`.
-`build_iso.sh` does this automatically using `$HOME/ZenithOS/All-iso`;
+the latest `zenith.iso` alias to `/mnt/data/ZenithOS/All-iso`.
+`build_iso.sh` does this automatically using `/mnt/data/ZenithOS/All-iso`;
 `ZENITH_ISO_ARCHIVE_DIR` can override that destination.

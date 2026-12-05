@@ -109,6 +109,37 @@ impl<'a> Image<'a> {
                 addr: qword(h, 16), size: qword(h, 40), flags: dword(h, 4),
             })
     }
+
+    /// x86-64 variant-II static TLS template for a native executable.
+    /// The native loader accepts page-aligned or smaller TLS alignments.
+    pub fn static_tls(&self) -> Result<TlsTemplate<'a>, &'static str> {
+        let mut headers = self.headers.chunks_exact(56).filter(|ph| dword(ph, 0) == 7);
+        let Some(ph) = headers.next() else { return Ok(TlsTemplate::EMPTY) };
+        let data = contents(self.file, ph).ok_or("TLS bytes outside file")?;
+        let size = qword(ph, 40);
+        let alignment = qword(ph, 48).max(1);
+        if headers.next().is_some() || !alignment.is_power_of_two() || alignment > PAGE as u64
+            || qword(ph, 16) % alignment != 0 || size < data.len() as u64 || size > 65536 {
+            return Err("unsupported static TLS layout");
+        }
+        Ok(TlsTemplate { data, alignment, size: size.next_multiple_of(alignment) })
+    }
+}
+
+/// Copied below each thread pointer, with the remaining bytes zero-initialized.
+#[derive(Clone, Copy)]
+pub struct TlsTemplate<'a> {
+    /// File-backed initializer, without the zero-filled tail.
+    pub data: &'a [u8],
+    /// Required alignment of the static block.
+    pub alignment: u64,
+    /// Total space below the thread pointer, including alignment padding.
+    pub size: u64,
+}
+
+impl TlsTemplate<'_> {
+    /// Images without a PT_TLS segment still receive a thread pointer.
+    pub const EMPTY: Self = Self { data: &[], alignment: 1, size: 0 };
 }
 
 /// One validated segment, with its ELF permission flags (R=4, W=2, X=1).
@@ -188,5 +219,31 @@ mod tests {
         s.load_page(8192, &mut page).unwrap();
         assert_eq!(page, [0; PAGE]);
         assert!(s.load_page(16384, &mut page).is_err());
+    }
+
+    #[test]
+    fn static_tls_checks_template_and_layout_before_allocating_stacks() {
+        let mut ph = [0; 56];
+        ph[0] = 7; // PT_TLS
+        ph[32] = 3;
+        ph[40] = 9;
+        ph[48] = 8;
+        fn template(ph: &[u8]) -> Result<TlsTemplate<'_>, &'static str> {
+            Image { file: b"tls", headers: ph, entry: 0x400000, interpreter: None,
+                position_independent: false }.static_tls()
+        }
+        let tls = template(&ph).unwrap();
+        assert_eq!((tls.data, tls.alignment, tls.size), (&b"tls"[..], 8, 16));
+        ph[48] = 6;
+        assert!(template(&ph).is_err());
+        ph[48] = 8;
+        ph[16] = 1;
+        assert!(template(&ph).is_err());
+        ph[16] = 0;
+        ph[32] = 4;
+        assert!(template(&ph).is_err());
+        ph[32] = 3;
+        ph[40] = 2;
+        assert!(template(&ph).is_err());
     }
 }

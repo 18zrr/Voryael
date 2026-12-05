@@ -246,7 +246,6 @@ pub struct UserFrame {
 
 #[no_mangle]
 pub extern "C" fn rust_user_interrupt_handler(frame: &mut UserFrame, _fx: &mut [u8;512]) {
-    #[cfg(feature = "native-run")]
     if crate::native::trap(frame, _fx) {
         return;
     }

@@ -9,7 +9,9 @@ use alloc::{
 use zenith_fs::FsError;
 mod navigation;
 mod transfer;
-use navigation::Tab;
+mod listing;
+use listing::Kind;
+use navigation::{Place, Tab};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -47,12 +49,15 @@ pub(super) struct Files {
     anchor: Option<usize>,
     close_window: bool,
     closed: bool,
+    #[cfg(feature = "native-run")]
+    pub(super) browser_document: Option<String>,
 }
 
 const TOOLS: [&str; 9] = [
     "Up", "Open", "+ File", "+ Folder", "Rename", "Copy", "Delete", "Edit", "Properties",
 ];
 const NOTE_LIMIT: usize = 4096;
+const KIND_COLUMN: i32 = 112;
 
 impl Files {
     pub const fn new() -> Self {
@@ -76,10 +81,24 @@ impl Files {
             anchor: None,
             close_window: false,
             closed: false,
+            #[cfg(feature = "native-run")]
+            browser_document: None,
         }
     }
 
     pub(super) fn view(&self) -> prefs::ExplorerView { self.tab.view }
+
+    pub(super) fn searchable_entries(&self) -> &[(String, bool)] {
+        if self.mode == Mode::Browse && !self.read_failed { &self.entries } else { &[] }
+    }
+
+    pub(super) fn reveal_result(&mut self, index: usize, window: &Window) {
+        if index < self.searchable_entries().len() {
+            self.selected = index;
+            self.marked.clear();
+            self.reveal_selection(&self.pane(window));
+        }
+    }
 
     pub(super) fn restore_view(&mut self, view: prefs::ExplorerView) { self.tab.view = view; }
 
@@ -217,10 +236,13 @@ impl Files {
             5 => self.status = "Select a file to copy".into(),
             6 => self.mode = Mode::Delete,
             1 | 7 if !folder => {
-                if index == 1 && name.rsplit_once('.').is_some_and(|(_, ext)| {
-                    !["txt", "md", "log", "cfg", "conf", "ini", "csv"].iter()
-                        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
-                }) {
+                #[cfg(feature = "native-run")]
+                if index == 1 && native_browser::bundled() && name.rsplit_once('.').is_some_and(|(_, ext)|
+                    ext.eq_ignore_ascii_case("htm") || ext.eq_ignore_ascii_case("html")) {
+                    self.browser_document = Some(path);
+                    return;
+                }
+                if index == 1 && name.contains('.') && matches!(Kind::of(name, false), Kind::Image | Kind::File) {
                     self.status = "No application for this file type".into();
                     return;
                 }
@@ -549,10 +571,14 @@ impl Files {
             )
         })
     }
+    fn toolbar_visible(&self, w: &Window) -> bool {
+        w.h >= 325 && Self::buttons(w)[TOOLS.len() - 1].y + 57 + self.cell_height(w) <= w.y + w.h as i32 - 30
+    }
+
     fn list_geometry(&self, w: &Window) -> (i32, usize, usize) {
-        let y = if w.h < 325 { w.y + TITLEBAR_H as i32 + 124 }
-            else { Self::buttons(w)[TOOLS.len() - 1].y + 57 };
-        let rows = ((w.y + w.h as i32 - 30 - y).max(0) / self.cell_height()) as usize;
+        let y = if self.toolbar_visible(w) { Self::buttons(w)[TOOLS.len() - 1].y + 57 }
+            else { w.y + TITLEBAR_H as i32 + 124 };
+        let rows = ((w.y + w.h as i32 - 30 - y).max(0) / self.cell_height(w)) as usize;
         let cols = self.columns(w);
         (
             y,
@@ -568,29 +594,37 @@ impl Files {
         self.tab.first_row = (first / cols).clamp((row + 1).saturating_sub(rows), row);
     }
     fn columns(&self, w: &Window) -> usize {
-        if self.tab.view.grid { ((w.w - 24) / 132).max(1) } else { 1 }
+        if self.tab.view.grid { ((w.w - 24) / 164).max(1) } else { 1 }
     }
-    fn cell_height(&self) -> i32 { if self.tab.view.grid { 44 } else { 24 } }
+    fn cell_height(&self, w: &Window) -> i32 { if self.tab.view.grid && w.h >= 252 { 58 } else { 24 } }
     pub fn click(&mut self, w: &Window, x: i32, y: i32) {
         let previous = self.last_click.take();
         if self.mode != Mode::Browse {
             return;
         }
         let mut target = None;
-        self.sidebar(w, |r, _, path| if r.contains(x,y) { target = Some(path.to_string()); });
+        self.sidebar(w, |r, _, place| if r.contains(x,y) {
+            target = match place {
+                Place::Child(name) => Some(format!("{}/{}", self.tab.dir, name)),
+                Place::Path(path) => Some(path.to_string()),
+                Place::Heading => None,
+            };
+        });
         if let Some(path) = target { self.navigate(path); return; }
         let pane = self.pane(w);
         if x < pane.x + 12 || x >= pane.x + pane.w as i32 - 12 { return; }
         let w = &pane;
         if self.navigation_click(w, x, y) { return; }
-        if let Some(i) = Self::buttons(w).iter().position(|r| w.h >= 325 && r.contains(x, y)) {
-            self.tool(i);
-            if self.mode == Mode::Browse { self.reveal_selection(w); }
-            return;
+        if self.toolbar_visible(w) {
+            if let Some(i) = Self::buttons(w).iter().position(|r| r.contains(x, y)) {
+                self.tool(i);
+                if self.mode == Mode::Browse { self.reveal_selection(w); }
+                return;
+            }
         }
         let (top, rows, first) = self.list_geometry(w);
         if y >= top - 27 && y < top - 2 {
-            let by_kind = x >= w.x + w.w as i32 - 12 - 94;
+            let by_kind = x >= w.x + w.w as i32 - 12 - KIND_COLUMN;
             self.tab.view.descending = self.tab.view.by_kind == by_kind && !self.tab.view.descending;
             self.tab.view.by_kind = by_kind;
             self.refresh();
@@ -598,12 +632,16 @@ impl Files {
         }
         let cols = self.columns(w);
         let cell_w = (w.w - 24) / cols;
-        if y >= top && y < top + (rows / cols) as i32 * self.cell_height() {
+        if y >= top && y < top + (rows / cols) as i32 * self.cell_height(w) {
             let col = (x - w.x - 12) as usize / cell_w;
             if col >= cols { return; }
-            let i = first + ((y - top) / self.cell_height()) as usize * cols + col;
+            let i = first + ((y - top) / self.cell_height(w)) as usize * cols + col;
             if i < self.entries.len() {
                 self.selected = i;
+                if self.mark_box(self.cell(w, top, i-first)).contains(x, y) {
+                    self.toggle_mark();
+                    return;
+                }
                 let now = timer::ticks();
                 if previous.is_some_and(|(entry, px, py, time)| {
                     entry == i && now.wrapping_sub(time) <= 50
@@ -661,13 +699,25 @@ impl Files {
         for b in text.bytes() { Self::advance(&mut row, &mut col, b, cols); }
         (row, col)
     }
-    pub fn draw(&self, f: &mut [u32], stride: usize, h: usize, w: &Window) {
-        self.sidebar(w, |r, name, _| {
-            rounded_rect(f,stride,h,r.x,r.y,r.w,r.h,5,CARD_BG);
-            draw_text(f,stride,h,r.x+6,r.y+4,r.right()-4,name,FG);
-        });
+    pub fn draw(&self, f: &mut [u32], stride: usize, h: usize, w: &Window, accent: u32) {
         let pane = self.pane(w);
-        if pane.x != w.x { draw_text(f,stride,h,w.x+12,w.y+TITLEBAR_H as i32+12,pane.x,"Locations",MUTED); }
+        if pane.x != w.x {
+            let rail = Rect::new(w.x+5, w.y+TITLEBAR_H as i32+5, 127, w.h-TITLEBAR_H-11);
+            zenith_ui::paint::panel(f, stride, rail, 9, CARD_LINE, SEARCH_BG);
+            draw_text(f,stride,h,w.x+16,rail.y+8,pane.x,"Locations",accent);
+        }
+        self.sidebar(w, |r, name, place| {
+            if matches!(place, Place::Heading) {
+                draw_text(f,stride,h,r.x+6,r.y+5,r.right()-4,name,MUTED);
+                return;
+            }
+            let (mx,my) = mouse::position();
+            if r.contains(mx,my) || matches!(place, Place::Path("")) {
+                rounded_rect(f,stride,h,r.x,r.y,r.w,r.h,5,MENU_TILE);
+            }
+            Kind::Folder.draw_icon(f,stride,h,r.x+5,r.y+5);
+            draw_text(f,stride,h,r.x+31,r.y+4,r.right()-4,name,FG);
+        });
         let w = &pane;
         let left = w.x + 12;
         let right = w.x + w.w as i32 - 12;
@@ -737,10 +787,11 @@ impl Files {
             draw_text(f,stride,h,left,w.y+w.h as i32-29,right,&self.status,MUTED);
             return;
         }
-        self.draw_navigation(f, stride, h, w);
+        self.draw_navigation(f, stride, h, w, accent);
+        let toolbar = self.toolbar_visible(w);
+        let (mx,my) = mouse::position();
         for (i, (r, name)) in Self::buttons(w).iter().zip(TOOLS).enumerate() {
-            if w.h < 325 { break; }
-            let (mx,my) = mouse::position();
+            if !toolbar { break; }
             let color = if r.contains(mx,my) {
                 if mouse::buttons() & mouse::BUTTON_LEFT != 0 { MENU_TILE_SELECTED } else { MENU_TILE_HOVER }
             } else { match i {
@@ -751,21 +802,27 @@ impl Files {
             rounded_rect(f, stride, h, r.x, r.y, r.w, r.h, 6, color);
             draw_text_centered(f, stride, h, r.x + r.w as i32 / 2, r.y + 3, name, MUTED);
         }
-        let (top, rows, first) = self.list_geometry(w);
+        let (top, rows, _) = self.list_geometry(w);
+        rounded_rect(f,stride,h,left,top-27,w.w-24,25,5,SEARCH_BG);
         draw_text(f, stride, h, left + 8, top - 24, right,
             if self.tab.view.by_kind { "Name" } else if self.tab.view.descending { "Name (Z-A)" } else { "Name (A-Z)" }, DIM);
         let kind = if !self.tab.view.by_kind { "Kind" } else if self.tab.view.descending { "Kind (Z-A)" } else { "Kind (A-Z)" };
-        draw_text(f, stride, h, right - 94, top - 24, right, kind, DIM);
+        draw_text(f, stride, h, right - KIND_COLUMN, top - 24, right, kind, DIM);
         fill(f, stride, h, left, top - 2, w.w - 24, 1, CARD_LINE);
         if rows > 0 && self.entries.is_empty() && self.mode == Mode::Browse {
-            let mid = top + (rows / self.columns(w)) as i32 * self.cell_height() / 2;
+            let mid = top + (rows / self.columns(w)) as i32 * self.cell_height(w) / 2;
             let (title, hint) = if self.read_failed {
                 ("Cannot read directory", "Check storage and press F5 to retry.")
             } else if self.tab.query.is_empty() {
-                ("This folder is empty", "Use + File or + Folder to get started.")
+                ("This folder is empty", "N: new file    D: new folder")
             } else {
                 ("No results", "Esc: clear search")
             };
+            if mid - top >= 62 {
+                let center = (left + right) / 2;
+                rounded_rect(f,stride,h,center-19,mid-62,38,34,10,blend(CARD_BG,accent,20));
+                Kind::Folder.draw_icon(f,stride,h,center-10,mid-55);
+            }
             draw_text_centered(
                 f,
                 stride,
@@ -785,50 +842,15 @@ impl Files {
                 MUTED,
             );
         }
-        for (j, (name, folder)) in self.entries.iter().skip(first).take(rows).enumerate() {
-            let cols = self.columns(w);
-            let width = (w.w - 24) / cols;
-            let left = left + (j % cols * width) as i32;
-            let right = left + width as i32;
-            let y = top + (j / cols) as i32 * self.cell_height();
-            if first + j == self.selected {
-                rounded_rect(f, stride, h, left, y, width, self.cell_height() as usize, 4, MENU_TILE_SELECTED);
-            } else if j % 2 == 1 {
-                rounded_rect(f, stride, h, left, y, width, self.cell_height() as usize, 4, CARD_BG);
-            }
-            if self.marked.contains(name) { fill(f,stride,h,left,y+2,3,20,ACCENTS[1]); }
-            if *folder {
-                rounded_rect(f, stride, h, left + 8, y + 5, 9, 5, 2, 0xefd099);
-                rounded_rect(f, stride, h, left + 8, y + 8, 19, 12, 2, 0xd6af73);
-            } else {
-                rounded_rect(f, stride, h, left + 10, y + 4, 13, 16, 2, 0xaec9ec);
-                fill(f, stride, h, left + 13, y + 10, 7, 1, 0x4b6987);
-                fill(f, stride, h, left + 13, y + 14, 5, 1, 0x4b6987);
-            }
-            if self.tab.view.grid {
-                draw_text(f, stride, h, left + 8, y + 22, right - 4, name, FG);
-                continue;
-            }
-            draw_text(
-                f,
-                stride,
-                h,
-                right - 76,
-                y + 2,
-                right,
-                if *folder { "Folder" } else { "File" },
-                MUTED,
-            );
-            draw_text(f, stride, h, left + 36, y + 2, right - 86, name, FG);
-        }
+        self.draw_entries(f, stride, h, w, accent);
         let prompt = match self.mode {
             Mode::Browse | Mode::Edit => self.status.as_str(),
             Mode::File => "New file:",
             Mode::Folder => "New folder:",
             Mode::Rename => "Rename to:",
             Mode::Copy => "Copy as:",
-            Mode::Search => "Find in folder:",
-            Mode::Location => "Folder path:",
+            Mode::Search => "Enter: filter this folder   Esc: cancel",
+            Mode::Location => "Enter: open folder   Esc: cancel",
             Mode::Delete => "Delete selection? Enter: delete   Esc: cancel",
             _ => self.status.as_str(),
         };
@@ -851,13 +873,13 @@ impl Files {
                 draw_text(f, stride, h, right - width, y, right, count.as_str(), MUTED);
             } else {
                 // Keep long operation errors readable in the footer.
-                if width > right - left - 196 {
+                if width > right - left - 102 - KIND_COLUMN {
                     count = TextBuffer::new();
                     count.push_dec(selected as u64);
                     count.push(b'/');
                     count.push_dec(self.entries.len() as u64);
                 }
-                draw_text(f, stride, h, left + 100, top - 24, right - 96, count.as_str(), MUTED);
+                draw_text(f, stride, h, left + 100, top - 24, right - KIND_COLUMN - 2, count.as_str(), MUTED);
             }
         }
         draw_text(
@@ -870,16 +892,8 @@ impl Files {
             prompt,
             if self.mode == Mode::Browse { MUTED } else { FG },
         );
-        if self.mode != Mode::Browse && self.mode != Mode::Delete {
+        if matches!(self.mode, Mode::File | Mode::Folder | Mode::Rename | Mode::Copy) {
             let start = left + ui_art::text_width(prompt) + 8;
-            let mut field = self.input.as_str();
-            if self.mode == Mode::Location {
-                let mut width = ui_art::text_width(field);
-                while width > right - start && !field.is_empty() {
-                    width -= ui_art::text_width(&field[..1]);
-                    field = &field[1..]; // Path input is printable ASCII.
-                }
-            }
             draw_text(
                 f,
                 stride,
@@ -887,8 +901,8 @@ impl Files {
                 start,
                 y,
                 right,
-                field,
-                ACCENTS[0],
+                &self.input,
+                accent,
             );
         }
     }

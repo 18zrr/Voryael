@@ -1,6 +1,6 @@
 use super::*;
 
-const ACTIONS: [&str; 7] = [
+const ACTIONS: [&str; 8] = [
     "Settings",
     "Display",
     "Log out",
@@ -8,6 +8,7 @@ const ACTIONS: [&str; 7] = [
     "Shut down",
     "Dismiss latest",
     "Clear history",
+    "Zenith Search",
 ];
 
 fn control_button(w: &Window, i: usize) -> Rect {
@@ -22,6 +23,12 @@ fn control_button(w: &Window, i: usize) -> Rect {
 
 impl Wm {
     pub(super) fn control_click(&mut self, w: &Window, x: i32, y: i32) -> Action {
+        for (index, r) in quick_motion(w).iter().enumerate() {
+            if r.contains(x, y) {
+                self.change_motion(index);
+                return Action::None;
+            }
+        }
         for i in 0..ACTIONS.len() {
             if !control_button(w, i).contains(x, y) {
                 continue;
@@ -30,11 +37,13 @@ impl Wm {
                 0 | 1 => {
                     self.settings_page = if i == 0 { Page::System } else { Page::Display };
                     self.display_input_active = false;
+                    self.confirm_defaults = false;
                     self.open_window(WindowKind::Settings);
                 }
                 2..=4 => return self.session_action(i - 2),
                 5 => crate::notifications::dismiss(),
-                _ => crate::notifications::clear(),
+                6 => self.confirm_action = Some(palette::Confirmation::ClearHistory),
+                _ => self.open_search(),
             }
             invalidate();
             break;
@@ -62,7 +71,7 @@ impl Wm {
                 "Link down"
             },
         );
-        self.monitor_row(frame, x + 12, y + 68, right, "Audio volume", "Unsupported");
+        self.draw_motion_buttons(frame, quick_motion(w), mx, my);
         for (i, label) in ACTIONS.iter().enumerate() {
             let r = control_button(w, i);
             draw_button(
@@ -132,4 +141,10 @@ impl Wm {
             );
         }
     }
+}
+
+fn quick_motion(w: &Window) -> [Rect; 2] {
+    let width = (w.w - 62) / 2;
+    core::array::from_fn(|i| Rect::new(w.x+28+(i*(width+6)) as i32,
+        w.y+TITLEBAR_H as i32+80, width, 28))
 }

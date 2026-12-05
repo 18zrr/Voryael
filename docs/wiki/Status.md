@@ -1,8 +1,11 @@
 # Status
 
-Current development identity: **ZenithOS v0.4.1 — Aurora**.
+Current development identity: **ZenithOS v0.5.0 — Nebula**.
 See [release identity](Release-Identity.md) and the root `STATUS.md` for
 current metadata. Verification records below describe earlier development.
+
+The Nebula graphical Live ISO includes the [native Servo Browser](../browser-port.md),
+verified in QEMU using guest networking, desktop input and saved files.
 
 This page reflects the verified state after the unreleased desktop update
 (compositing window manager and PS/2 + USB HID mouse input), on top of the

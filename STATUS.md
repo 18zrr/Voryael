@@ -1,11 +1,50 @@
 # Zenith OS - Project Status
 
-Current release: **ZenithOS v0.4.1 — Aurora**. Published baseline:
-[ZenithOS v0.4.1 — Aurora](https://github.com/18zrr/ZenithOS/releases/tag/v0.4.1). See the [milestone plan](docs/aurora-development.md)
-and `RELEASE_NOTES.md` for the implemented subset.
+Published release: [ZenithOS v0.5.0 — Nebula](https://github.com/18zrr/ZenithOS/releases/tag/v0.5.0).
 The workspace manifest and `release-codenames.txt` are authoritative.
 Canonical artifacts use lowercase codenames; the short image names below
 remain compatibility paths. Older verification records below are historical.
+
+## Nebula: Fluid Experience Update
+
+**Verified on this build:** locked workspace build and 52 passing Rust tests.
+With 512 MiB in QEMU, the BIOS ISO, BIOS disk, and OVMF UEFI disk reached
+the graphical shell; PVH reached the text shell. The ISO's safe-graphics and
+text-recovery entries also booted. The pointer suite exercised modes from
+640×480 through 3840×2160 (64 MiB virtual VGA memory for 4K), wheel input
+and Explorer activation with PS/2 and USB mice.
+
+`tools/test_nebula_desktop.py` verified fuzzy file reveal, no-match handling,
+interrupted snap/restore, cursor underlay restoration in all four orientations,
+logout confirmation/cancellation, saved motion choices and reboot. With
+`--previous zenithos-v0.4.1-aurora-x86_64.iso`, it first creates an Aurora
+v4 record and checks that Nebula preserves its existing fields. The v1–v3
+reader is retained; those older records were not separately boot-tested.
+Super+Space also opened Search in a guest with a USB keyboard attached.
+
+The desktop polish, storage and editor regressions passed, including a failed
+preference save, Explorer operations across reboot, screenshot decoding, and
+byte-for-byte preservation of an unrecognized disk.
+
+The desktop runs in the native software compositor. `tools/bench_desktop.py`
+measured the QEMU vCPU thread at 1280×800 with Settings open, a disposable
+disk and 512 MiB RAM. Each motion trial sent 180 relative pointer events on
+empty desktop over three wall-clock seconds:
+
+| Guest | Idle vCPU seconds | Pointer-motion vCPU seconds |
+|---|---:|---:|
+| v0.4.1 Aurora | 0.03 | 2.67 |
+| v0.5.0 Nebula, Balanced | 0.04 | 0.11 |
+
+A separate Nebula run with `--frames` counted 180 cursor-only presents
+during motion and zero at idle. This measures a light pointer workload;
+window redraws, dragging, higher resolutions and host scanout can behave
+differently. There is no hardware acceleration or VSync in this backend.
+
+**Scope:** Search uses bounded in-memory results from the active Explorer
+listing plus app and settings catalogs; there is no disk-wide file index.
+Audio volume and wireless management are unsupported. Physical hardware
+performance and sustained 60 FPS for full-scene animation are unverified.
 
 ## Aurora storage verification
 
@@ -48,8 +87,19 @@ storage regression also preserved an unrecognized disk byte for byte. See
     resize grip, minimise, maximise/restore, close, rounded corners, drop
     shadows and per-app title icons.
   - Built-in windows: Terminal, System Monitor, Settings, About and Browser.
-    Browser uses a host Chromium companion through `tools/run_browser.py`;
-    JavaScript interaction and HTTPS navigation were verified in QEMU.
+    The Live ISO bundles [Servo in native userspace](docs/browser-port.md).
+    A 512 MiB QEMU desktop rendered the start page, a guest HTTP page and an
+    Explorer-selected download, responded to JS mouse/keyboard events, switched
+    tabs, reloaded, maximized, closed and reopened. Downloaded bytes and SQLite
+    bookmark/history rows were checked on the guest disk. The browser reopened
+    bookmarks after reboot, supported a diskless session, and preserved existing
+    downloads on a name collision. Cancelled and failed downloads left no file.
+    Entering a URL in Zenith Search launched Browser from a cold start. A
+    scrollable page responded to both wheel directions, and a newly loaded
+    page applied its `prefers-reduced-motion` CSS after the Settings change.
+    WebView TLS tests accepted a valid chain and rejected unknown issuer, name
+    mismatch and expiry; the guest also loaded `https://example.org/` with
+    its default roots.
   - Taskbar: centred Start button, four pinned app icons with running/focused
     indicators and hover feedback, link-status indicator, and a CMOS real-time
     clock that repaints when the minute changes without input.

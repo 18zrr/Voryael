@@ -2,6 +2,12 @@
 //! before changing the active location, including when retracing history.
 use super::*;
 
+pub(super) enum Place<'a> {
+    Heading,
+    Path(&'a str),
+    Child(&'a str),
+}
+
 pub(super) struct Tab {
     pub(super) dir: String,
     pub(super) query: String,
@@ -47,7 +53,7 @@ impl Files {
         entries.sort_unstable_by(|a, b| {
             let names = a.0.cmp(&b.0);
             if self.tab.view.by_kind {
-                let kind = a.1.cmp(&b.1);
+                let kind = a.1.cmp(&b.1).then_with(|| Kind::of(&a.0, a.1).label().cmp(Kind::of(&b.0, b.1).label()));
                 (if self.tab.view.descending { kind.reverse() } else { kind }).then(names)
             } else {
                 b.1.cmp(&a.1).then(if self.tab.view.descending { names.reverse() } else { names })
@@ -55,7 +61,10 @@ impl Files {
         });
         self.entries = entries;
         self.status = if query.is_empty() {
-            format!("{} entries", self.entries.len())
+            let folders = self.entries.iter().filter(|(_, folder)| *folder).count();
+            let files = self.entries.len() - folders;
+            format!("{folders} {}  /  {files} {}", if folders == 1 { "folder" } else { "folders" },
+                if files == 1 { "file" } else { "files" })
         } else {
             format!(
                 "Find: {} | {} matches | Esc: clear",
@@ -196,12 +205,37 @@ impl Files {
         )
     }
 
+    // Pack open tabs in slot order, then leave a single add button at the end.
+    fn tab_strip(&self, w: &Window, mut visit: impl FnMut(Rect, Option<usize>, &str)) {
+        let count = 1 + self.other_tabs.iter().flatten().count();
+        let width = ((w.w - 24 - if count < 4 { 36 } else { 0 }) / count).min(164);
+        let mut x = w.x + 12;
+        let y = w.y + TITLEBAR_H as i32 + 6;
+        for i in 0..4 {
+            let tab = if i == self.slot { Some(&self.tab) } else { self.other_tabs[i].as_ref() };
+            if let Some(tab) = tab {
+                let label = tab.dir.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("Home");
+                visit(Rect::new(x, y, width-4, 26), Some(i), label);
+                x += width as i32;
+            }
+        }
+        if count < 4 {
+            visit(Rect::new(x, y, 32, 26), None, "+");
+        }
+    }
+
+    fn address(w: &Window) -> Rect {
+        Rect::new(w.x+12, w.y+TITLEBAR_H as i32+68, w.w-24, 26)
+    }
+
     // Visit visible breadcrumb targets from leaf to root. Painting and input
     // use identical clipping, including at the narrowest window size.
     fn crumbs(&self, w: &Window, mut visit: impl FnMut(Rect, &str, &str)) {
-        let root = Rect::new(w.x + 12, w.y + TITLEBAR_H as i32 + 68, 88, 26);
+        let bar = Self::address(w);
+        let root = Rect::new(bar.x, bar.y, 88, bar.h);
         visit(root, "Zenith FS", "");
-        let mut right = w.x + w.w as i32 - 12;
+        let mut right = (root.right() + self.tab.dir.split('/').filter(|s| !s.is_empty())
+            .map(|s| ui_art::text_width(s) + 22).sum::<i32>()).min(bar.right()-48);
         let mut path = self.tab.dir.as_str();
         while let Some((parent, name)) = path.rsplit_once('/') {
             let available = right - root.right() - 4;
@@ -217,15 +251,14 @@ impl Files {
     }
 
     pub(super) fn navigation_click(&mut self, w: &Window, x: i32, y: i32) -> bool {
-        for i in 0..4 {
-            if Self::nav_rect(w, 0, i, 4).contains(x, y) {
-                if i != self.slot && self.other_tabs[i].is_none() {
-                    self.open_slot(i);
-                } else {
-                    self.switch_tab(i);
-                }
-                return true;
+        let mut tab_hit = None;
+        self.tab_strip(w, |r, slot, _| if r.contains(x,y) { tab_hit = Some(slot); });
+        if let Some(slot) = tab_hit {
+            match slot {
+                Some(i) => self.switch_tab(i),
+                None => self.new_tab(),
             }
+            return true;
         }
         for i in 0..5 {
             if Self::nav_rect(w, 1, i, 5).contains(x, y) {
@@ -250,42 +283,24 @@ impl Files {
             self.navigate(path);
             return true;
         }
+        if Self::address(w).contains(x, y) {
+            self.input.clear();
+            self.mode = Mode::Location;
+            return true;
+        }
         false
     }
 
-    pub(super) fn draw_navigation(&self, f: &mut [u32], stride: usize, h: usize, w: &Window) {
+    pub(super) fn draw_navigation(&self, f: &mut [u32], stride: usize, h: usize, w: &Window, accent: u32) {
         let (mx, my) = mouse::position();
-        for i in 0..4 {
-            let tab = if self.slot == i {
-                Some(&self.tab)
-            } else {
-                self.other_tabs[i].as_ref()
-            };
-            let label = tab.map_or("+", |t| {
-                t.dir
-                    .rsplit('/')
-                    .next()
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or("Home")
-            });
-            let r = Self::nav_rect(w, 0, i, 4);
-            rounded_rect(
-                f,
-                stride,
-                h,
-                r.x,
-                r.y,
-                r.w,
-                r.h,
-                5,
-                if i == self.slot {
-                    MENU_TILE_SELECTED
-                } else {
-                    MENU_TILE
-                },
-            );
-            draw_text(f, stride, h, r.x + 6, r.y + 3, r.right() - 5, label, FG);
-        }
+        self.tab_strip(w, |r, slot, label| {
+            let current = slot == Some(self.slot);
+            let surface = if current { blend(CARD_BG, accent, 35) }
+                else if r.contains(mx,my) { MENU_TILE_HOVER } else { CARD_BG };
+            rounded_rect(f, stride, h, r.x, r.y, r.w, r.h, 7, surface);
+            if current { fill(f,stride,h,r.x+6,r.bottom()-2,r.w-12,2,accent); }
+            draw_text(f, stride, h, r.x+10, r.y+3, r.right()-5, label, if current { FG } else { MUTED });
+        });
         for (i, label) in [
             "Back",
             "Forward",
@@ -297,6 +312,16 @@ impl Files {
         .enumerate()
         {
             let r = Self::nav_rect(w, 1, i, 5);
+            let unavailable = match i {
+                0 => self.tab.back.is_empty(),
+                1 => self.tab.forward.is_empty(),
+                4 => self.other_tabs.iter().all(Option::is_none),
+                _ => false,
+            };
+            if unavailable {
+                draw_text_centered(f, stride, h, r.x+r.w as i32/2, r.y+4, label, DIM);
+                continue;
+            }
             draw_button(
                 f,
                 stride,
@@ -305,26 +330,40 @@ impl Files {
                 label,
                 i == 2 && !self.tab.query.is_empty(),
                 r.contains(mx, my),
-                ACCENTS[0],
+                accent,
             );
         }
-        self.crumbs(w, |r, label, _| {
-            rounded_rect(f, stride, h, r.x, r.y, r.w, r.h, 5, SEARCH_BG);
-            draw_text(
-                f,
-                stride,
-                h,
-                r.x + 5,
-                r.y + 3,
-                r.right() - 4,
-                label,
-                ACCENTS[1],
-            );
+        let bar = Self::address(w);
+        let editing = matches!(self.mode, Mode::Search | Mode::Location);
+        zenith_ui::paint::panel(f,stride,bar,7,if editing { accent } else { CARD_LINE }, SEARCH_BG);
+        if editing {
+            let label = if self.mode == Mode::Search { "Find:" } else { "Path:" };
+            draw_text(f,stride,h,bar.x+8,bar.y+3,bar.right(),label,accent);
+            let start = bar.x + 16 + ui_art::text_width(label);
+            let mut field = self.input.as_str();
+            let mut width = ui_art::text_width(field);
+            for c in self.input.chars() {
+                if start + width < bar.right() - 8 { break; }
+                width -= ui_art::text_width(&field[..c.len_utf8()]);
+                field = &field[c.len_utf8()..];
+            }
+            draw_text(f,stride,h,start,bar.y+3,bar.right()-5,field,FG);
+            fill(f,stride,h,start+width+1,bar.y+6,1,14,accent);
+            return;
+        }
+        self.crumbs(w, |r, label, path| {
+            let current = path == self.tab.dir;
+            if current || r.contains(mx,my) {
+                rounded_rect(f,stride,h,r.x+2,r.y+2,r.w-4,r.h-4,5,
+                    if current { blend(SEARCH_BG,accent,27) } else { MENU_TILE_HOVER });
+            }
+            draw_text(f,stride,h,r.x+7,r.y+3,r.right()-4,label,if current { FG } else { MUTED });
         });
+        draw_text(f,stride,h,bar.right()-40,bar.y+3,bar.right()-4,"Path",accent);
     }
 
     pub(super) fn pane(&self, w: &Window) -> Window {
-        if w.w >= 700 && self.mode == Mode::Browse {
+        if w.w >= 700 && matches!(self.mode, Mode::Browse | Mode::Search | Mode::Location) {
             Window {
                 x: w.x + 132,
                 w: w.w - 132,
@@ -335,7 +374,7 @@ impl Files {
         }
     }
 
-    pub(super) fn sidebar(&self, w: &Window, mut visit: impl FnMut(Rect, &str, &str)) {
+    pub(super) fn sidebar(&self, w: &Window, mut visit: impl FnMut(Rect, &str, Place<'_>)) {
         if self.pane(w).x == w.x {
             return;
         }
@@ -347,18 +386,30 @@ impl Files {
                 28,
             )
         };
-        visit(rect(0), "Zenith FS  /", "");
+        visit(rect(0), "Zenith FS", Place::Path(""));
         let max_rows = w.h.saturating_sub(TITLEBAR_H + 96) / 32;
-        for (i, path) in self
-            .tab
-            .back
-            .iter()
-            .rev()
-            .filter(|p| !p.is_empty())
-            .take(max_rows.min(6))
-            .enumerate()
-        {
-            visit(rect(i + 1), path.rsplit('/').next().unwrap_or(""), path);
+        let mut row = 1;
+        if max_rows >= 2 && self.entries.iter().any(|(_, folder)| *folder) {
+            visit(rect(row), "Folders", Place::Heading);
+            row += 1;
+            for (name, _) in self.entries.iter().filter(|(_, folder)| *folder).take(6) {
+                if row > max_rows { break; }
+                visit(rect(row), name, Place::Child(name));
+                row += 1;
+            }
+        }
+        let recent = self.tab.back.iter().enumerate().rev().filter(|(i, path)| {
+            !path.is_empty() && *path != &self.tab.dir && !self.tab.back[i+1..].contains(path)
+        });
+        for (i, (_, path)) in recent.take(6).enumerate() {
+            if i == 0 {
+                if row >= max_rows { break; }
+                visit(rect(row), "Recent", Place::Heading);
+                row += 1;
+            }
+            if row > max_rows { break; }
+            visit(rect(row), path.rsplit('/').next().unwrap_or(path), Place::Path(path));
+            row += 1;
         }
     }
 }

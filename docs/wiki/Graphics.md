@@ -1,7 +1,7 @@
 # Graphics
 
 See [Display settings](Display-Settings.md) for live resolution switching in
-QEMU/VirtualBox, boot-resolution presets, custom modes and monitor
+QEMU/VirtualBox, the Full HD boot default, custom modes and monitor
 refresh-rate limitations.
 
 Zenith OS graphics come from a **Limine-provided linear framebuffer** (VBE on

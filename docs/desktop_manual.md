@@ -1,14 +1,33 @@
-# ZenithOS v0.4.1 — Aurora desktop guide
+# ZenithOS v0.5.0 — Nebula desktop guide
+
+**Start menu (Launchpad):** tap either **Windows key** (Super) to open the
+menu. Type an app name and press Enter to launch it. Tap the key again or
+press Esc to dismiss. The menu responds on key release so you can still use
+**Super+Space** for Search.
+
+**Zenith Search:** press **Super+Space**, or open **F3 → Zenith Search**.
+Type to rank apps, Settings pages, Control Center and up to 64 cached entries
+from the current Explorer tab. File results are available while Explorer is open
+in browse mode. Arrows or the wheel select; Enter or a click opens a result.
+Choosing a file reveals it in Explorer. Esc or an outside click dismisses Search.
+Queries never run shell commands or scan the disk.
 
 **Zenith Settings:** choose a page in the sidebar (tabs on narrow windows), or
 use Tab/Shift+Tab. On System, click the interval button or press Enter to
 cycle Monitor's sampling interval. Settings persist on writable Zenith FS.
 Display changes require a supported guest adapter. On **Style**, **Restore
-defaults** asks before restoring the lilac accent and landscape wallpaper.
+defaults** asks before restoring the lilac accent, Meridian wallpaper,
+Balanced preset and standard motion.
 Choose **Restore** (Enter) or **Cancel** (Esc). Resolution and Monitor
 preferences are unaffected. A failed save is reported as session-only.
 On **About**, **Copy system information** copies the OS release, kernel
 version, and architecture as plain text. The button reads **Copied** for two seconds.
+
+In **Style**, **P** cycles Balanced, Economy and Fluid, and **M** toggles
+reduced motion. The controls below the appearance card and the quick controls
+in Control Center edit the same saved preferences. Economy uses immediate
+transitions, suppresses shadows and caps scheduling at 30 frames/s. The other
+presets target up to 60. Safe graphics overrides visual effects for that boot.
 
 The desktop's upper-right badge and **Settings → Display** show the monitor's
 preferred refresh rate in Hz, or **Not reported** if unavailable.
@@ -38,7 +57,9 @@ previous bounds.
 
 **Control Center:** press F3 or click the dock clock. Open Settings or Display,
 use session power actions, or inspect the last eight notifications. Dismiss
-latest or clear history. Volume control is unavailable. Logout clears both
+latest or clear history. Clearing history, logging out, restarting and shutting
+down open a confirmation panel. Click Confirm or press Y; Esc cancels.
+Volume control is unavailable. Logout clears both
 notification history and the clipboard.
 
 **Screenshot:** press **F10** to save the desktop, including the pointer, to
@@ -68,16 +89,19 @@ boot mode, memory and available display/pointer information.
 
 ## Zenith Explorer
 
-The launcher still accepts `file`. Ctrl+T opens a directory tab, Ctrl+Tab /
+![Explorer in grid view, with folder navigation, file-type labels and a marked file](nebula-explorer.png)
+
+The launcher still accepts `file`. Click **+** or press Ctrl+T to open a directory tab. Ctrl+Tab /
 Ctrl+Shift+Tab switches, and Ctrl+W closes one (up to four). Click a breadcrumb
 or use Alt+Left/Right for per-tab back/forward history. Wide browse windows
-show a Locations sidebar. Ctrl+F filters the current folder by name on Enter;
+show a Locations sidebar with the volume root, subfolders from the listing, and
+recent folders from the active tab. Ctrl+F filters the current folder by name on Enter;
 Esc or the highlighted **Clear** button clears the filter. Click **Name** or **Kind** to sort; click the active
 header again to reverse direction. Grid/List or Ctrl+G changes the view.
 The active tab's view, sort column, and direction are remembered on writable
 Zenith FS, including after reboot.
 
-**Ctrl+L** accepts a folder path: `/` starts at the volume root, while a
+Click **Path** in the breadcrumb bar or press **Ctrl+L** to enter a folder path: `/` starts at the volume root, while a
 relative path starts in the current tab's folder. `.` and `..` are supported.
 Press **Enter** to navigate or **Esc** to cancel. A failed lookup leaves the
 current listing in place; **Alt+Left** goes back after a successful jump.
@@ -90,7 +114,13 @@ and skips folders. Use Ctrl+C or Ctrl+X, then Ctrl+V in the destination.
 **Ctrl+Shift+A** clears all marks. The current row remains available for a
 single-file operation.
 
-Space marks or unmarks entries for transfer. Ctrl+C copies the marked files
+In list view, the **Kind** column identifies folders and file types such as
+Markdown, images, and configuration files. Grid cards show the same labels.
+Long names are shortened to fit; Explorer keeps the extension visible when it fits.
+
+Click the checkbox on a row or card, or press **Space**, to mark or unmark it
+for transfer. The accent outline indicates the current entry; checkmarks stay
+visible when you move to another entry. Ctrl+C copies the marked files
 (or the current file); Ctrl+X prepares files or directories for moving.
 Navigate to another directory and press Ctrl+V. Copy accepts files up to
 256 KiB; moving preserves the inode, including directory contents. Each item
@@ -103,7 +133,8 @@ Use arrows, Home/End and Page Up/Down to move the selection. Single-click
 selects; double-click, Enter and **Open** all activate the selected entry.
 Folders open in the current tab. The built-in editor opens extensionless
 notes and `.txt`, `.md`, `.log`, `.cfg`, `.conf`, `.ini` and `.csv` as plain
-text (case-insensitive). It checks the contents before opening. Other
+text (case-insensitive). It checks the contents before opening. On the Live
+ISO, `.htm` and `.html` open in Browser. Other
 extensions show a status message. Backspace goes up; **F5** refreshes the
 current directory and keeps the current and marked entries that still exist.
 
@@ -119,6 +150,14 @@ current directory and keeps the current and marked entries that still exist.
 
 Names must be single non-empty components; existing destinations are never
 overwritten by Copy or Save As. Errors are shown in the status area.
+
+## Browser
+
+Open Browser from Launchpad, enter a web address in Zenith Search, or open
+an `.html` or `.htm` file in Explorer. Ctrl+L edits the address; Ctrl+T opens
+a tab and Ctrl+Tab switches tabs. Bookmarks, History and Download are in the
+toolbar. [Browser controls and storage limits](browser-port.md) describes the
+remaining shortcuts and the optional data disk.
 
 ## Editor
 

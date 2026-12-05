@@ -149,7 +149,7 @@ def exercise(io, work, disk, log, usb):
     wheel("up", 8)
     expect_label(shot(), "work", x + 36, top + 2, fg)
     key("ctrl-g")
-    grid_label = (x + 8, top + 22)
+    grid_label = (x + 8, top + 30)
     expect_label(shot(), "work", *grid_label, fg)
     wheel("down", 4)
     grid_bottom = shot().crop((x, top, x + 120, top + 86)).tobytes()

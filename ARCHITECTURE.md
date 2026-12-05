@@ -18,7 +18,7 @@ Zenith OS is a custom operating system built from the ground up with a monolithi
 
 ### Graphical Environment  
 - **Name**: Zenith UI
-- **Design**: Combination of macOS and Windows concepts with dark theme
+- **Design**: [Zenith Design Language](docs/DESIGN_LANGUAGE.md), Afterglow dark theme
 - **Rendering**: Framebuffer graphics initially, Vulkan support planned
 
 ### Applications
@@ -79,6 +79,12 @@ Syscalls copy bounded buffers via the runner's mapping checks. Notification
 history is a fixed-size kernel service shared with the later Control Center;
 it does not require a framebuffer during posting. See the
 [application ABI](docs/native-app-abi.md) for the supported interface.
+
+On the graphical Live ISO, the desktop can launch the bundled Servo ELF at
+CPL3. The window manager owns navigation controls and brokers input, framebuffer
+copies, explicitly selected local documents and profile/download access. The
+guest process owns DOM, script, layout and painting. Closing it returns its
+physical reservation to the kernel; see [Browser](docs/browser-port.md).
 
 ### Memory Management 
 The kernel implements basic memory management including:

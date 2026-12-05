@@ -1,0 +1,280 @@
+--- a/src/io_source.rs
++++ b/src/io_source.rs
+@@ -7,7 +7,7 @@
+ use std::os::hermit::io::AsRawFd;
+ #[cfg(windows)]
+ use std::os::windows::io::AsRawSocket;
+-#[cfg(debug_assertions)]
++#[cfg(all(debug_assertions, not(target_os = "zenith")))]
+ use std::sync::atomic::{AtomicUsize, Ordering};
+ use std::{fmt, io};
+ 
+@@ -37,7 +37,7 @@
+ pub struct IoSource<T> {
+     state: IoSourceState,
+     inner: T,
+-    #[cfg(debug_assertions)]
++    #[cfg(all(debug_assertions, not(target_os = "zenith")))]
+     selector_id: SelectorId,
+ }
+ 
+@@ -47,7 +47,7 @@
+         IoSource {
+             state: IoSourceState::new(),
+             inner: io,
+-            #[cfg(debug_assertions)]
++            #[cfg(all(debug_assertions, not(target_os = "zenith")))]
+             selector_id: SelectorId::new(),
+         }
+     }
+@@ -119,7 +119,7 @@
+         token: Token,
+         interests: Interest,
+     ) -> io::Result<()> {
+-        #[cfg(debug_assertions)]
++        #[cfg(all(debug_assertions, not(target_os = "zenith")))]
+         self.selector_id.associate(registry)?;
+         self.state
+             .register(registry, token, interests, self.inner.as_raw_fd())
+@@ -131,16 +131,31 @@
+         token: Token,
+         interests: Interest,
+     ) -> io::Result<()> {
+-        #[cfg(debug_assertions)]
++        #[cfg(all(debug_assertions, not(target_os = "zenith")))]
+         self.selector_id.check_association(registry)?;
+         self.state
+             .reregister(registry, token, interests, self.inner.as_raw_fd())
+     }
+ 
+     fn deregister(&mut self, registry: &Registry) -> io::Result<()> {
+-        #[cfg(debug_assertions)]
++        #[cfg(all(debug_assertions, not(target_os = "zenith")))]
+         self.selector_id.remove_association(registry)?;
+         self.state.deregister(registry, self.inner.as_raw_fd())
++    }
++}
++
++#[cfg(target_os = "zenith")]
++impl<T: crate::sys::Descriptor> event::Source for IoSource<T> {
++    fn register(&mut self, r: &Registry, token: Token, interest: Interest) -> io::Result<()> {
++        self.state.register(r, token, interest, self.inner.number()?)
++    }
++
++    fn reregister(&mut self, r: &Registry, token: Token, interest: Interest) -> io::Result<()> {
++        self.state.reregister(r, token, interest)
++    }
++
++    fn deregister(&mut self, r: &Registry) -> io::Result<()> {
++        self.state.deregister(r)
+     }
+ }
+ 
+@@ -155,7 +170,7 @@
+         token: Token,
+         interests: Interest,
+     ) -> io::Result<()> {
+-        #[cfg(debug_assertions)]
++        #[cfg(all(debug_assertions, not(target_os = "zenith")))]
+         self.selector_id.associate(registry)?;
+         self.state
+             .register(registry, token, interests, self.inner.as_raw_socket())
+@@ -167,13 +182,13 @@
+         token: Token,
+         interests: Interest,
+     ) -> io::Result<()> {
+-        #[cfg(debug_assertions)]
++        #[cfg(all(debug_assertions, not(target_os = "zenith")))]
+         self.selector_id.check_association(registry)?;
+         self.state.reregister(registry, token, interests)
+     }
+ 
+     fn deregister(&mut self, _registry: &Registry) -> io::Result<()> {
+-        #[cfg(debug_assertions)]
++        #[cfg(all(debug_assertions, not(target_os = "zenith")))]
+         self.selector_id.remove_association(_registry)?;
+         self.state.deregister()
+     }
+@@ -190,7 +205,7 @@
+         token: Token,
+         interests: Interest,
+     ) -> io::Result<()> {
+-        #[cfg(debug_assertions)]
++        #[cfg(all(debug_assertions, not(target_os = "zenith")))]
+         self.selector_id.associate(registry)?;
+         registry
+             .selector()
+@@ -203,7 +218,7 @@
+         token: Token,
+         interests: Interest,
+     ) -> io::Result<()> {
+-        #[cfg(debug_assertions)]
++        #[cfg(all(debug_assertions, not(target_os = "zenith")))]
+         self.selector_id.check_association(registry)?;
+         registry
+             .selector()
+@@ -211,7 +226,7 @@
+     }
+ 
+     fn deregister(&mut self, registry: &Registry) -> io::Result<()> {
+-        #[cfg(debug_assertions)]
++        #[cfg(all(debug_assertions, not(target_os = "zenith")))]
+         self.selector_id.remove_association(registry)?;
+         registry.selector().deregister(self.inner.as_raw_fd() as _)
+     }
+@@ -227,13 +242,13 @@
+ }
+ 
+ /// Used to associate an `IoSource` with a `sys::Selector`.
+-#[cfg(debug_assertions)]
++#[cfg(all(debug_assertions, not(target_os = "zenith")))]
+ #[derive(Debug)]
+ struct SelectorId {
+     id: AtomicUsize,
+ }
+ 
+-#[cfg(debug_assertions)]
++#[cfg(all(debug_assertions, not(target_os = "zenith")))]
+ impl SelectorId {
+     /// Value of `id` if `SelectorId` is not associated with any
+     /// `sys::Selector`. Valid selector ids start at 1.
+@@ -301,7 +316,7 @@
+     }
+ }
+ 
+-#[cfg(debug_assertions)]
++#[cfg(all(debug_assertions, not(target_os = "zenith")))]
+ impl Clone for SelectorId {
+     fn clone(&self) -> SelectorId {
+         SelectorId {
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -6,6 +6,7 @@
+     dead_code
+ )]
+ #![cfg_attr(docsrs, feature(doc_cfg))]
++#![cfg_attr(target_os = "zenith", feature(zenith_net))]
+ // Disallow warnings when running tests.
+ #![cfg_attr(test, deny(warnings))]
+ // Disallow warnings in examples.
+--- a/src/net/tcp/listener.rs
++++ b/src/net/tcp/listener.rs
+@@ -19,7 +19,7 @@
+     all(target_os = "wasi", not(target_env = "p1"))
+ ))]
+ use crate::sys::tcp::set_reuseaddr;
+-#[cfg(not(all(target_os = "wasi", target_env = "p1")))]
++#[cfg(not(any(target_os = "zenith", all(target_os = "wasi", target_env = "p1"))))]
+ use crate::sys::tcp::{bind, listen, new_for_addr};
+ use crate::{event, sys, Interest, Registry, Token};
+ 
+@@ -63,7 +63,7 @@
+     /// 2. Set the `SO_REUSEADDR` option on the socket on Unix.
+     /// 3. Bind the socket to the specified address.
+     /// 4. Calls `listen` on the socket to prepare it to receive new connections.
+-    #[cfg(not(all(target_os = "wasi", target_env = "p1")))]
++    #[cfg(not(any(target_os = "zenith", all(target_os = "wasi", target_env = "p1"))))]
+     pub fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
+         let socket = new_for_addr(addr)?;
+         #[cfg(any(unix, target_os = "hermit", target_os = "wasi"))]
+@@ -95,6 +95,12 @@
+         Ok(listener)
+     }
+ 
++    /// Bind a listener if supported by the process network grant.
++    #[cfg(target_os = "zenith")]
++    pub fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
++        net::TcpListener::bind(addr).map(Self::from_std)
++    }
++
+     /// Creates a new `TcpListener` from a standard `net::TcpListener`.
+     ///
+     /// This function is intended to be used to wrap a TCP listener from the
+@@ -293,6 +299,9 @@
+ 
+ impl From<TcpListener> for net::TcpListener {
+     fn from(listener: TcpListener) -> Self {
++        #[cfg(target_os = "zenith")]
++        { listener.inner.into_inner() }
++        #[cfg(not(target_os = "zenith"))]
+         // Safety: This is safe since we are extracting the raw fd from a well-constructed
+         // mio::net::TcpListener which ensures that we actually pass in a valid file
+         // descriptor/socket
+--- a/src/net/tcp/stream.rs
++++ b/src/net/tcp/stream.rs
+@@ -13,7 +13,7 @@
+ };
+ 
+ use crate::io_source::IoSource;
+-#[cfg(not(all(target_os = "wasi", target_env = "p1")))]
++#[cfg(not(any(target_os = "zenith", all(target_os = "wasi", target_env = "p1"))))]
+ use crate::sys::tcp::{connect, new_for_addr};
+ use crate::{event, Interest, Registry, Token};
+ 
+@@ -87,7 +87,7 @@
+     /// entries in the routing cache.
+     ///
+     /// [write interest]: Interest::WRITABLE
+-    #[cfg(not(all(target_os = "wasi", target_env = "p1")))]
++    #[cfg(not(any(target_os = "zenith", all(target_os = "wasi", target_env = "p1"))))]
+     pub fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
+         let socket = new_for_addr(addr)?;
+         #[cfg(any(unix, target_os = "hermit", target_os = "wasi"))]
+@@ -96,6 +96,12 @@
+         let stream = unsafe { TcpStream::from_raw_socket(socket as _) };
+         connect(&stream.inner, addr)?;
+         Ok(stream)
++    }
++
++    /// Begin an outbound, nonblocking IPv4 connection.
++    #[cfg(target_os = "zenith")]
++    pub fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
++        std::os::zenith::start_connect(&addr).map(Self::from_std)
+     }
+ 
+     /// Creates a new `TcpStream` from a standard `net::TcpStream`.
+@@ -464,6 +470,9 @@
+ 
+ impl From<TcpStream> for net::TcpStream {
+     fn from(stream: TcpStream) -> Self {
++        #[cfg(target_os = "zenith")]
++        { stream.inner.into_inner() }
++        #[cfg(not(target_os = "zenith"))]
+         // Safety: This is safe since we are extracting the raw fd from a well-constructed
+         // mio::net::TcpStream which ensures that we actually pass in a valid file
+         // descriptor/socket
+--- a/src/net/udp.rs
++++ b/src/net/udp.rs
+@@ -763,6 +763,9 @@
+ 
+ impl From<UdpSocket> for net::UdpSocket {
+     fn from(socket: UdpSocket) -> Self {
++        #[cfg(target_os = "zenith")]
++        { socket.inner.into_inner() }
++        #[cfg(not(target_os = "zenith"))]
+         // Safety: This is safe since we are extracting the raw fd from a well-constructed
+         // mio::net::UdpSocket which ensures that we actually pass in a valid file
+         // descriptor/socket
+--- a/src/sys/mod.rs
++++ b/src/sys/mod.rs
+@@ -13,6 +13,7 @@
+ //! * `tcp` and `udp` modules: see the [`crate::net`] module.
+ //! * `Waker`: see [`crate::Waker`].
+ 
++#[cfg(not(target_os = "zenith"))]
+ cfg_os_poll! {
+     macro_rules! debug_detail {
+         (
+@@ -73,6 +74,12 @@
+     pub(crate) use self::wasip1::*;
+ }
+ 
++#[cfg(target_os = "zenith")]
++mod zenith;
++#[cfg(target_os = "zenith")]
++pub(crate) use self::zenith::*;
++
++#[cfg(not(target_os = "zenith"))]
+ cfg_not_os_poll! {
+     mod shell;
+     pub(crate) use self::shell::*;

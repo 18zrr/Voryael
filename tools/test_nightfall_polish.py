@@ -150,7 +150,7 @@ def run(iso):
                     if vm.poll() is None:
                         vm.terminate()
             seconds = 5 if second else 2
-            assert bytes([ord("Z"), ord("P"), 4, 0, 0, 0, 0, 0, 0, seconds, 0, 0, 0, 0, 0]) in disk.read_bytes()
+            assert bytes([ord("Z"), ord("P"), 5, 0, 2, 0, 0, 0, 0, seconds, 0, 0, 0, 0, 0, 0, 0]) in disk.read_bytes()
         assert b"replacementdraftdiscard" not in disk.read_bytes()
     print("PASS: shell create/read, selection, Save As, rename, properties navigation, "
           "delete confirmation, unsaved cancel/discard, reboot persistence, date/version, "

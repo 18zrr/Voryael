@@ -153,6 +153,20 @@ pub fn memory_summary() -> (u64, u64) {
     (response.entry_count, usable)
 }
 
+/// Find the largest page-aligned usable span above the bootstrap allocations.
+pub(crate) fn page_pool() -> Option<(usize, usize)> {
+    let response: &LimineMemmapResponse = unsafe { response(&limine_memmap_request) }?;
+    let table = response.entries as *const u64;
+    (0..response.entry_count).filter_map(|index| {
+        let pointer = unsafe { read_unaligned(table.add(index as usize)) };
+        let entry = unsafe { &*(pointer as *const LimineMemmapEntry) };
+        if entry.entry_type != 0 { return None; }
+        let start = entry.base.max(4 << 20).div_ceil(4096);
+        let end = entry.base.checked_add(entry.length)? / 4096;
+        (end > start).then_some((start as usize, end as usize))
+    }).max_by_key(|(start, end)| end - start)
+}
+
 /// Report the memory map over the serial console.
 pub fn report_memory_map() {
     let response: &LimineMemmapResponse = match unsafe { response(&limine_memmap_request) } {

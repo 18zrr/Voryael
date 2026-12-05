@@ -1,0 +1,288 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -285,7 +285,7 @@
+ walkdir = "2.5"
+ warp = "0.4.2"
+ web_atoms = "0.3.0"
+-webdriver = "0.54.0"
++webdriver = { version = "0.54.0", default-features = false }
+ webpki-roots = "1.0"
+ webrender = { version = "0.70.1", features = ["serde"] }
+ webrender_api = "0.70"
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -8731,6 +8731,7 @@
+ dependencies = [
+  "atomic_refcell",
+  "dwrote",
++ "fontsan",
+  "harfrust",
+  "log",
+  "malloc_size_of_derive",
+--- a/components/webdriver_server/Cargo.toml
++++ b/components/webdriver_server/Cargo.toml
+@@ -33,7 +33,7 @@
+ stylo_traits = { workspace = true }
+ time = { workspace = true }
+ uuid = { workspace = true }
+-webdriver = { workspace = true }
++webdriver = { workspace = true, features = ["server"] }
+ 
+ [lints]
+ workspace = true
+--- a/components/shared/base/Cargo.toml
++++ b/components/shared/base/Cargo.toml
+@@ -40,7 +40,7 @@
+ [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+ mach2 = { workspace = true }
+ 
+-[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))'.dependencies]
++[target.'cfg(any(target_os = "zenith", all(unix, not(any(target_os = "macos", target_os = "ios")))))'.dependencies]
+ libc = { workspace = true }
+ 
+ [target.'cfg(target_os = "windows")'.dependencies]
+--- a/components/shared/base/cross_process_instant.rs
++++ b/components/shared/base/cross_process_instant.rs
+@@ -71,7 +71,7 @@
+     }
+ }
+ 
+-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
++#[cfg(any(target_os = "zenith", all(unix, not(any(target_os = "macos", target_os = "ios")))))]
+ mod platform {
+     use libc::timespec;
+ 
+--- a/components/shared/fonts/font_identifier.rs
++++ b/components/shared/fonts/font_identifier.rs
+@@ -3,7 +3,13 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use malloc_size_of_derive::MallocSizeOf;
++#[cfg(not(target_os = "zenith"))]
+ pub use platform::LocalFontIdentifier;
++#[cfg(target_os = "zenith")]
++#[path = "zenith_fonts.rs"]
++pub mod zenith_fonts;
++#[cfg(target_os = "zenith")]
++pub use zenith_fonts::LocalFontIdentifier;
+ use serde::{Deserialize, Serialize};
+ use servo_url::ServoUrl;
+ use uuid::Uuid;
+--- a/components/shared/fonts/Cargo.toml
++++ b/components/shared/fonts/Cargo.toml
+@@ -40,5 +40,8 @@
+ [target.'cfg(target_os = "windows")'.dependencies]
+ dwrote = { workspace = true }
+ 
++[target.'cfg(target_os = "zenith")'.dependencies]
++fontsan = { workspace = true }
++
+ [lints]
+ workspace = true
+--- a/components/fonts/Cargo.toml
++++ b/components/fonts/Cargo.toml
+@@ -79,7 +79,7 @@
+ objc2-core-graphics = { workspace = true }
+ objc2-core-text = { workspace = true }
+ 
+-[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))'.dependencies]
++[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "zenith"))'.dependencies]
+ freetype-sys = { workspace = true }
+ harfbuzz-sys = { workspace = true, optional = true, features = ["freetype"] }
+ servo-allocator = { workspace = true }
+--- a/components/fonts/platform/mod.rs
++++ b/components/fonts/platform/mod.rs
+@@ -21,14 +21,14 @@
+     not(target_env = "ohos")
+ ))]
+ use crate::FallbackFontSelectionOptions;
+-#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
++#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "zenith"))]
+ pub use crate::platform::freetype::{font, font_list};
+ #[cfg(target_os = "macos")]
+ pub use crate::platform::macos::{font, font_list};
+ #[cfg(target_os = "windows")]
+ pub use crate::platform::windows::{font, font_list};
+ 
+-#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
++#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "zenith"))]
+ pub mod freetype;
+ 
+ #[cfg(target_os = "macos")]
+--- a/components/fonts/platform/freetype/mod.rs
++++ b/components/fonts/platform/freetype/mod.rs
+@@ -4,6 +4,10 @@
+ 
+ pub mod font;
+ mod freetype_face;
++
++#[cfg(target_os = "zenith")]
++#[path = "font_list_zenith.rs"]
++pub mod font_list;
+ 
+ #[cfg(any(
+     all(target_os = "linux", not(target_env = "ohos"), not(ohos_mock)),
+--- a/components/fonts/platform/freetype/font.rs
++++ b/components/fonts/platform/freetype/font.rs
+@@ -2,6 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++#[cfg(not(target_os = "zenith"))]
+ use std::fs::File;
+ use std::sync::Arc;
+ 
+@@ -13,6 +14,7 @@
+     FT_Load_Glyph, FT_Size_Metrics, FT_SizeRec, FT_UInt, FT_ULong,
+ };
+ use log::debug;
++#[cfg(not(target_os = "zenith"))]
+ use memmap2::Mmap;
+ use parking_lot::ReentrantMutex;
+ use read_fonts::TableProvider;
+@@ -89,6 +91,16 @@
+         })
+     }
+ 
++    #[cfg(target_os = "zenith")]
++    fn new_from_local_font_identifier(
++        identifier: LocalFontIdentifier,
++        requested_size: Option<Au>,
++    ) -> Result<PlatformFont, &'static str> {
++        let face = identifier.font_data_and_index().ok_or("unknown granted face")?;
++        Self::new_from_data(FontIdentifier::Local(identifier), &face.data, requested_size)
++    }
++
++    #[cfg(not(target_os = "zenith"))]
+     fn new_from_local_font_identifier(
+         font_identifier: LocalFontIdentifier,
+         requested_size: Option<Au>,
+--- a/components/fonts/system_font_service.rs
++++ b/components/fonts/system_font_service.rs
+@@ -286,7 +286,14 @@
+                 let FontIdentifier::Local(local_font_identifier) = identifier else {
+                     unreachable!("Should never have a web font in the system font service");
+                 };
++                #[cfg(not(target_os = "zenith"))]
+                 paint_api.add_system_font(font_key, local_font_identifier.native_font_handle());
++                #[cfg(target_os = "zenith")]
++                {
++                    // This identifier was enumerated from the immutable grant.
++                    let face = local_font_identifier.font_data_and_index().expect("registered face");
++                    paint_api.add_font(font_key, face.data.as_ipc_shared_memory(), face.index);
++                }
+                 font_key
+             });
+ 
+--- a/components/script/dom/navigator/navigatorinfo.rs
++++ b/components/script/dom/navigator/navigatorinfo.rs
+@@ -40,6 +40,12 @@
+ }
+ 
+ #[expect(non_snake_case)]
++#[cfg(target_os = "zenith")]
++pub(crate) fn Platform() -> DOMString {
++    DOMString::from_static("ZenithOS")
++}
++
++#[expect(non_snake_case)]
+ #[cfg(target_os = "windows")]
+ pub(crate) fn Platform() -> DOMString {
+     DOMString::from_static("Win32")
+--- a/components/storage/client_storage.rs
++++ b/components/storage/client_storage.rs
+@@ -669,9 +669,16 @@
+     fn new(config_dir: Option<PathBuf>, temporary_storage: bool) -> Self;
+ }
+ 
+-impl ClientStorageThreadFactory for ClientStorageThreadHandle {
+-    fn new(config_dir: Option<PathBuf>, temporary_storage: bool) -> ClientStorageThreadHandle {
+-        let (generic_sender, generic_receiver) = generic_channel::channel().unwrap();
++impl SqliteEngine {
++    #[cfg(target_os = "zenith")]
++    fn for_registry(_: Option<PathBuf>, _: bool) -> (Self, Option<tempfile::TempDir>) {
++        // The profile broker is separate from origin storage. Each storage
++        // group owns its own SQLite connection; there is no ambient tempdir.
++        (Self::memory(PathBuf::new()).expect("open in-memory origin registry"), None)
++    }
++
++    #[cfg(not(target_os = "zenith"))]
++    fn for_registry(config_dir: Option<PathBuf>, temporary_storage: bool) -> (Self, Option<tempfile::TempDir>) {
+         let mut temp_dir: Option<tempfile::TempDir> = None;
+         let has_config_dir = config_dir.is_some();
+         let base_dir = config_dir
+@@ -699,16 +706,22 @@
+         };
+         std::fs::create_dir_all(&storage_dir)
+             .expect("Failed to create ClientStorage storage directory");
++        let engine = Self::new(storage_dir.clone()).unwrap_or_else(|error| {
++            warn!("Failed to initialize ClientStorage engine into storage dir: {error:?}");
++            Self::memory(storage_dir).unwrap()
++        });
++        (engine, temp_dir)
++    }
++}
++
++impl ClientStorageThreadFactory for ClientStorageThreadHandle {
++    fn new(config_dir: Option<PathBuf>, temporary_storage: bool) -> ClientStorageThreadHandle {
++        let (generic_sender, generic_receiver) = generic_channel::channel().unwrap();
+         let sender_clone = generic_sender.clone();
+         thread::Builder::new()
+             .name("ClientStorageThread".to_owned())
+             .spawn(move || {
+-                // Keep temp_dir alive while the thread runs.
+-                let _ = temp_dir;
+-                let engine = SqliteEngine::new(storage_dir.clone()).unwrap_or_else(|error| {
+-                    warn!("Failed to initialize ClientStorage engine into storage dir: {error:?}");
+-                    SqliteEngine::memory(storage_dir).unwrap()
+-                });
++                let (engine, _temp_dir) = SqliteEngine::for_registry(config_dir, temporary_storage);
+                 ClientStorageThread::new(sender_clone, generic_receiver, engine).start();
+             })
+             .expect("Thread spawning failed");
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -729,6 +729,9 @@
+                     "Mozilla/5.0 (Windows NT 10.0; Win64; {ARCH}; rv:153.0) Servo/{SERVO_VERSION} Firefox/153.0"
+                 )
+             },
++            UserAgentPlatform::Desktop if cfg!(target_os = "zenith") => {
++                format!("Mozilla/5.0 (ZenithOS; {ARCH}; rv:153.0) Servo/{SERVO_VERSION} Firefox/153.0")
++            },
+             UserAgentPlatform::Desktop if cfg!(target_os = "macos") => {
+                 format!(
+                     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:153.0) Servo/{SERVO_VERSION} Firefox/153.0"
+--- a/components/layout/layout_impl.rs
++++ b/components/layout/layout_impl.rs
+@@ -897,7 +897,11 @@
+                 all_pointer_capabilities: PointerCapabilities::default(),
+                 // TODO: Obtain these from the embedder via a delegate or preferences.
+                 prefers_contrast: PrefersContrast::NoPreference,
+-                prefers_reduced_motion: PrefersReducedMotion::NoPreference,
++                prefers_reduced_motion: if pref!(layout_prefers_reduced_motion) {
++                    PrefersReducedMotion::Reduce
++                } else {
++                    PrefersReducedMotion::NoPreference
++                },
+                 prefers_reduced_transparency: PrefersReducedTransparency::NoPreference,
+             },
+         );
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -358,6 +358,8 @@
+     // feature: CSS writing modes | #2560 | Web/CSS/Guides/Writing_modes
+     pub layout_css_writing_mode_enabled: bool,
+     pub layout_style_sharing_cache_enabled: bool,
++    /// System motion preference for newly created layout devices.
++    pub layout_prefers_reduced_motion: bool,
+     pub layout_threads: u64,
+     /// The minimum number of parallelizable jobs required before turning on parallelism
+     /// for a set of jobs.
+@@ -619,6 +621,7 @@
+             layout_css_webkit_text_fill_color_enabled: false,
+             layout_css_writing_mode_enabled: false,
+             layout_style_sharing_cache_enabled: true,
++            layout_prefers_reduced_motion: false,
+             // TODO(mrobinson): This should likely be based on the number of processors.
+             layout_threads: 3,
+             layout_parallelism_job_count_minimum: 4,

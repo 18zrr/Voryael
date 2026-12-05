@@ -1,0 +1,25 @@
+[package]
+name = "zenith-webview-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "zenith-webview-probe"
+path = "main.rs"
+
+[dependencies]
+dpi = { workspace = true }
+fonts_traits = { workspace = true }
+getrandom = "=0.4.1"
+ipc-channel = { workspace = true, features = ["force-inprocess"] }
+servo = { workspace = true, features = ["bundled", "aws-lc-rs", "harfrust"] }
+url = { workspace = true }
+rusqlite = { workspace = true }
+bytes = { workspace = true }
+http-body-util = { workspace = true }
+hyper-rustls = { workspace = true, features = ["aws-lc-rs"] }
+hyper-util = { workspace = true, features = ["http1"] }
+rustls = { workspace = true, features = ["aws_lc_rs"] }
+rustls-platform-verifier = { workspace = true }
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros"] }

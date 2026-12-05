@@ -1,0 +1,16 @@
+--- a/components/servo/Cargo.toml
++++ b/components/servo/Cargo.toml
+@@ -94,1 +94,1 @@
+-multiprocess = ["servo-base/multiprocess", "servo-constellation/multiprocess"]
++multiprocess = ["dep:gaol", "servo-base/multiprocess", "servo-constellation/multiprocess"]
+@@ -221,1 +221,1 @@
+-gaol = { workspace = true }
++gaol = { workspace = true, optional = true }
+--- a/components/constellation/Cargo.toml
++++ b/components/constellation/Cargo.toml
+@@ -22,1 +22,1 @@
+-multiprocess = []
++multiprocess = ["dep:gaol"]
+@@ -72,1 +72,1 @@
+-gaol = { workspace = true }
++gaol = { workspace = true, optional = true }

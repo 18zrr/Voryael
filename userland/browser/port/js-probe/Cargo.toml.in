@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "zenith-js-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "zenith-js-probe"
+path = "main.rs"
+
+[dependencies]
+mozjs = { version = "=0.28.0", default-features = false, features = ["intl", "libz-sys"] }
+
+[patch.crates-io]
+mozjs_sys = { path = "../mozjs_sys-153.8.0-0" }
+libc = { path = "../libc-0.2.191" }
+bindgen = { path = "../bindgen-0.72.1" }

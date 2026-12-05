@@ -1,33 +1,62 @@
 <!doctype html>
+<html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Welcome to Zenith Browser</title>
+<title>Browser</title>
 <style>
-  :root { color-scheme: dark; font: 16px/1.55 system-ui, sans-serif; color: #f2f4ff; background: #121829 }
-  body { margin: 0; min-height: 100vh; display: grid; place-items: center;
-         background: radial-gradient(ellipse at 85% 95%, #41395f, transparent 60%) }
-  main { max-width: 33rem; margin: 1.5rem; padding: clamp(1.5rem, 6vw, 3rem);
-         background: #192033; border: 1px solid #444963; border-radius: 1.25rem }
-  small { color: #baaaff; letter-spacing: .13em; font-weight: 650 }
-  h1 { margin: .6rem 0; font-size: clamp(2rem, 5vw, 3rem); line-height: 1.1 }
-  p { color: #b3bed4 }
-  kbd { padding: .1em .4em; background: #252d45; border-radius: .25em; color: #f2f4ff }
-  button { margin: .5rem .6rem .5rem 0; padding: .55em 1em; font: inherit; font-weight: 600;
-           border: 0; border-radius: .55em; color: #121829; background: #baaaff; cursor: pointer }
-  button:focus-visible { outline: 2px solid #f2f4ff; outline-offset: 3px }
-  output { color: #85ddd0 }
+  :root { color-scheme: dark; font: 16px/1.5 system-ui, sans-serif; color: #f2f4ff; background: #121829 }
+  * { box-sizing: border-box }
+  body { min-height: 100vh; margin: 0; display: grid; place-items: center; padding: 1.25rem;
+    background: radial-gradient(ellipse at 12% 0%, #272941 0, transparent 62%) }
+  main { width: 100%; max-width: 37rem; padding: clamp(1.25rem, 5vw, 3rem);
+    border: 1px solid #444963; border-radius: 1.25rem; background: #192033 }
+  header { display: flex; align-items: center; gap: .75rem }
+  .mark { width: 2rem; height: 2rem; display: grid; place-items: center; border-radius: 50%;
+    background: #baaaff; color: #192033; font-weight: bold }
+  h1 { font-size: 1.25rem; margin: 0 }
+  label { display: block; margin: 2rem 0 .65rem; font-size: 1.65rem; font-weight: 600 }
+  .address { display: flex; flex-wrap: wrap; gap: .5rem }
+  input, button { font: inherit; border: 1px solid #58617c; border-radius: .65rem; padding: .6rem .8rem }
+  input { flex: 1 1 14rem; min-width: 0; background: #111726; color: inherit }
+  button { background: #baaaff; color: #171728; border-color: transparent; font-weight: 650; cursor: pointer }
+  button:hover { background: #d3c8ff }
+  :focus-visible { outline: 2px solid #85ddd0; outline-offset: 3px }
+  p { color: #b6c1d9; margin: 1rem 0 0 }
+  kbd { font: inherit; font-size: .85em; padding: .08rem .3rem; border: 1px solid #48516a; border-radius: .3rem }
+  @media (prefers-reduced-motion: no-preference) {
+    main { animation: enter 160ms ease-out }
+    @keyframes enter { from { opacity: 0; transform: translateY(5px) } }
+    button { transition: background-color 120ms }
+  }
 </style>
 <main>
-  <small>ZENITH &nbsp;/&nbsp; WORKSPACE</small>
-  <h1>Zenith Browser</h1>
-  <p>Press <kbd>Ctrl+L</kbd> to enter a web address. Chromium runs on your Linux
-  host and uses its network connection. This browser profile lasts for this VM session.</p>
-  <button id="check">Test JavaScript</button>
-  <output id="result" aria-live="polite"></output>
+  <header><span class="mark" aria-hidden="true">B</span><h1>Browser</h1></header>
+  <form>
+    <label for="address">Open a website</label>
+    <div class="address">
+      <input id="address" type="text" inputmode="url" autocomplete="off" spellcheck="false"
+             autocapitalize="off" placeholder="example.org" required>
+      <button>Open</button>
+    </div>
+  </form>
+  <p>Use <kbd>Ctrl</kbd> + <kbd>L</kbd> to focus the address bar from any page.</p>
 </main>
 <script>
-  let clicks = 0;
-  document.querySelector('#check').onclick = () => {
-    document.querySelector('#result').textContent = `JavaScript works: ${++clicks}`;
-  };
+  const field = document.getElementById("address");
+  field.addEventListener("input", () => field.setCustomValidity(""));
+  field.form.addEventListener("submit", event => {
+    event.preventDefault();
+    const text = field.value.trim();
+    try {
+      // Recognize a bare host:port as well as an explicit web URL.
+      const bare = !/^[a-z][a-z0-9+.-]*:/i.test(text) || /^[\w.-]+:\d+(?:[/?#]|$)/.test(text);
+      const url = new URL(bare ? "https://" + text : text);
+      if (!["http:", "https:"].includes(url.protocol)) throw new Error();
+      location.assign(url.href);
+    } catch {
+      field.setCustomValidity("Enter an HTTP or HTTPS web address.");
+      field.reportValidity();
+    }
+  });
 </script>
+</html>

@@ -1,0 +1,179 @@
+--- a/mozjs/build/autoconf/config.sub
++++ b/mozjs/build/autoconf/config.sub
+@@ -2148,6 +2148,7 @@
+ 	| winnt* \
+ 	| xenix* \
+ 	| xray* \
++	| zenith \
+ 	| zephyr* \
+ 	| zvmoe* )
+ 		;;
+--- a/mozjs/build/moz.configure/init.configure
++++ b/mozjs/build/moz.configure/init.configure
+@@ -529,6 +529,8 @@
+         canonical_os = canonical_kernel = "SunOS"
+     elif os.startswith("wasi") and allow_wasi:
+         canonical_os = canonical_kernel = "WASI"
++    elif os == "zenith":
++        canonical_os = canonical_kernel = "Zenith"
+     else:
+         raise ValueError("Unknown OS: %s" % os)
+ 
+--- a/mozjs/python/mozbuild/mozbuild/configure/constants.py
++++ b/mozjs/python/mozbuild/mozbuild/configure/constants.py
+@@ -43,6 +43,7 @@
+         "SunOS",
+         "WINNT",
+         "WASI",
++        "Zenith",
+     )
+ 
+ 
+@@ -58,6 +59,7 @@
+         "SunOS",
+         "WINNT",
+         "WASI",
++        "Zenith",
+     )
+ 
+ 
+@@ -147,6 +149,7 @@
+     "SunOS": "__sun__",
+     "WINNT": "_WIN32 || __CYGWIN__",
+     "WASI": "__wasi__",
++    "Zenith": "__zenith__",
+ }
+ 
+ assert sorted(kernel_preprocessor_checks.keys()) == sorted(Kernel.POSSIBLE_VALUES)
+--- a/mozjs/build/moz.configure/toolchain.configure
++++ b/mozjs/build/moz.configure/toolchain.configure
+@@ -711,6 +711,15 @@
+             if "--target=arm64-apple-darwin" not in compiler:
+                 flags.append("--target=arm64-apple-darwin")
+             has_target = True
++        elif target.kernel == "Zenith":
++            # The LLVM toolchain targets bare ELF; Picolibc and the Zenith
++            # process ABI supply the OS. Configure probes omit user CFLAGS.
++            if target.cpu != "x86_64":
++                raise FatalCheckError("Zenith currently supports x86_64 only")
++            for flag in ("--target=x86_64-unknown-none-elf", "-D__zenith__=1"):
++                if flag not in compiler:
++                    flags.append(flag)
++            has_target = True
+         elif target.os == "iOS":
+             target_flag = "--target=%s" % toolchain
+             if target_flag not in compiler:
+--- a/mozjs/mozglue/misc/TimeStamp_posix.cpp
++++ b/mozjs/mozglue/misc/TimeStamp_posix.cpp
+@@ -11,7 +11,9 @@
+ // obtained with this API; see TimeDuration::Resolution;
+ //
+ 
+-#include <sys/syscall.h>
++#if !defined(__zenith__)
++#  include <sys/syscall.h>
++#endif
+ #include <time.h>
+ #include <unistd.h>
+ #include <string.h>
+--- a/build.rs
++++ b/build.rs
+@@ -489,7 +489,7 @@
+     }
+     if let Some(cxxstdlib) = env::var("CXXSTDLIB").ok() {
+         println!("cargo:rustc-link-lib={cxxstdlib}");
+-    } else if target.contains("apple") || target.contains("freebsd") || target.contains("ohos") {
++    } else if target.contains("apple") || target.contains("freebsd") || target.contains("ohos") || target.ends_with("-zenith") {
+         println!("cargo:rustc-link-lib=c++");
+     } else if target.contains("windows") && target.contains("gnu") {
+         println!("cargo:rustc-link-lib=stdc++");
+--- a/makefile.cargo
++++ b/makefile.cargo
+@@ -69,6 +69,12 @@
+ 
+ ifneq ($(HOST),$(TARGET))
+ 
++    ifeq (x86_64-zenith,$(TARGET))
++        # Build-time executables like nsinstall run outside the guest sysroot.
++        HOST_CC ?= clang
++        HOST_CXX ?= clang++
++    endif
++
+ 	ifeq (armv7-linux-androideabi,$(TARGET))
+ 		# Reset TARGET variable because armv7 target name used by Rust is not
+ 		# the same as the target name needed for the CXX toolchain.
+--- a/mozjs/intl/icu/source/common/putilimp.h
++++ b/mozjs/intl/icu/source/common/putilimp.h
+@@ -115,7 +115,7 @@
+ 
+ #if defined(U_TIMEZONE) || defined(U_HAVE_TIMEZONE)
+     /* Use the predefined value. */
+-#elif U_PLATFORM == U_PF_ANDROID
++#elif U_PLATFORM == U_PF_ANDROID || defined(__zenith__)
+ #   define U_TIMEZONE timezone
+ #elif defined(__UCLIBC__)
+     // uClibc does not have __timezone or _timezone.
+--- a/mozjs/js/src/gc/Memory.cpp
++++ b/mozjs/js/src/gc/Memory.cpp
+@@ -1067,7 +1067,8 @@
+     return 0;
+   }
+   return pmc.PageFaultCount;
+-#elif defined(__wasi__)
++#elif defined(__wasi__) || defined(__zenith__)
++  // The Zenith app arena is backed by RAM; there is no disk-backed paging.
+   return 0;
+ #else
+   struct rusage usage;
+--- a/mozjs/js/src/threading/posix/PosixThread.cpp
++++ b/mozjs/js/src/threading/posix/PosixThread.cpp
+@@ -84,2 +84,7 @@
++#ifdef __zenith__
++// Zenith has static ELF TLS but no system thread-name registry.
++static thread_local char currentThreadName[16];
++#endif
++
+ void ThisThread::SetName(const char* name) {
+   MOZ_RELEASE_ASSERT(name);
+@@ -109,2 +114,6 @@
+-#ifdef XP_DARWIN
++#ifdef __zenith__
++  strncpy(currentThreadName, name, sizeof(currentThreadName) - 1);
++  currentThreadName[sizeof(currentThreadName) - 1] = '\0';
++  rv = 0;
++#elif defined(XP_DARWIN)
+   rv = pthread_setname_np(name);
+@@ -126,2 +135,5 @@
+-#ifdef HAVE_PTHREAD_GETNAME_NP
++#ifdef __zenith__
++  memcpy(nameBuffer, currentThreadName, sizeof(currentThreadName));
++  rv = 0;
++#elif defined(HAVE_PTHREAD_GETNAME_NP)
+   rv = pthread_getname_np(pthread_self(), nameBuffer, len);
+--- a/mozjs/mfbt/RandomNum.cpp
++++ b/mozjs/mfbt/RandomNum.cpp
+@@ -91,4 +91,14 @@
+   return !!RtlGenRandom(aBuffer, aLength);
+ 
++#elif defined(__zenith__)
++  auto* bytes = static_cast<unsigned char*>(aBuffer);
++  while (aLength) {
++    size_t chunk = aLength > 256 ? 256 : aLength;
++    if (getentropy(bytes, chunk) != 0) return false;
++    bytes += chunk;
++    aLength -= chunk;
++  }
++  return true;
++
+ #elif defined(USE_ARC4RANDOM)  // defined(XP_WIN)
+ 
+--- a/src/jsglue.cpp
++++ b/src/jsglue.cpp
+@@ -997,2 +997,2 @@
+-#if defined(__linux__) || defined(__wasi__)
++#if defined(__linux__) || defined(__wasi__) || defined(__zenith__)
+ #  include <malloc.h>
+@@ -1019,2 +1019,2 @@
+-#if defined(__linux__) || defined(__wasi__) || defined(__FreeBSD__)
++#if defined(__linux__) || defined(__wasi__) || defined(__FreeBSD__) || defined(__zenith__)
+   return malloc_usable_size((void*)aPtr);

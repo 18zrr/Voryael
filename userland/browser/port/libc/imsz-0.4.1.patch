@@ -1,0 +1,10 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -633,6 +633,7 @@
+     }
+ }
+ 
++#[cfg(any(target_family="unix", target_family="windows"))]
+ impl Imsz for std::io::Stdin {
+     #[inline]
+     fn imsz(self) -> ImResult<ImInfo> {

@@ -1,7 +1,22 @@
 use crate::{display, fs::volume};
 use zenith_fs::FsError;
+use zenith_ui::motion::Preset;
 
 const NAME: &str = "desktop.prefs";
+
+#[derive(Clone, Copy, PartialEq)]
+#[repr(u8)]
+pub(super) enum Wallpaper { Landscape, Gradient, Meridian }
+
+impl Wallpaper {
+    pub fn next(self) -> Self {
+        match self { Self::Meridian => Self::Landscape, Self::Landscape => Self::Gradient, Self::Gradient => Self::Meridian }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self { Self::Meridian => "Meridian", Self::Landscape => "Landscape", Self::Gradient => "Gradient" }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct ExplorerView {
@@ -19,7 +34,9 @@ pub struct Prefs {
     pub width: u16,
     pub height: u16,
     pub accent: u8,
-    pub gradient: bool,
+    pub(super) wallpaper: Wallpaper,
+    pub reduced_motion: bool,
+    pub preset: Preset,
     pub sample_seconds: u8,
     pub sort_cpu: bool,
     pub sort_desc: bool,
@@ -31,7 +48,9 @@ impl Prefs {
         width: 0,
         height: 0,
         accent: 0,
-        gradient: false,
+        wallpaper: Wallpaper::Meridian,
+        reduced_motion: false,
+        preset: Preset::Balanced,
         sample_seconds: 1,
         sort_cpu: false,
         sort_desc: false,
@@ -40,10 +59,23 @@ impl Prefs {
     pub fn load() -> Self {
         volume(|fs| {
             let id = fs.resolve(NAME)?;
-            let data = fs.read_range(id, 0, 16)?;
+            let data = fs.read_range(id, 0, 18)?;
             let [b'Z', b'P', version, accent, wall, wl, wh, hl, hh, ref tail @ ..] = data[..]
             else {
                 return Err(FsError::InvalidPath);
+            };
+            let wallpaper = match (version, wall) {
+                (_, 0) => Wallpaper::Landscape,
+                (_, 1) => Wallpaper::Gradient,
+                (5, 2) => Wallpaper::Meridian,
+                _ => return Err(FsError::InvalidPath),
+            };
+            let (version, tail, reduced_motion, preset) = match (version, tail) {
+                (5, [previous @ .., reduced, preset]) if previous.len() == 6 => (
+                    4, previous, *reduced == 1, match preset {
+                        1 => Preset::Economy, 2 => Preset::Fluid, _ => Preset::Balanced,
+                    }),
+                _ => (version, tail, false, Preset::Balanced),
             };
             let (monitor_version, monitor, explorer) = match (version, tail) {
                 (4, [monitor @ .., grid, kind, desc]) if monitor.len() == 3 => (
@@ -66,7 +98,6 @@ impl Prefs {
             };
             let (width, height) = (u16::from_le_bytes([wl, wh]), u16::from_le_bytes([hl, hh]));
             if accent as usize >= super::ACCENTS.len()
-                || wall > 1
                 || ((width, height) != (0, 0)
                     && display::validate(width as usize, height as usize).is_err())
             {
@@ -76,7 +107,9 @@ impl Prefs {
                 width,
                 height,
                 accent,
-                gradient: wall == 1,
+                wallpaper,
+                reduced_motion,
+                preset,
                 sample_seconds,
                 sort_cpu,
                 sort_desc,
@@ -92,9 +125,9 @@ impl Prefs {
             let bytes = [
                 b'Z',
                 b'P',
-                4,
+                5,
                 self.accent,
-                self.gradient as u8,
+                self.wallpaper as u8,
                 wl,
                 wh,
                 hl,
@@ -105,6 +138,8 @@ impl Prefs {
                 self.explorer.grid as u8,
                 self.explorer.by_kind as u8,
                 self.explorer.descending as u8,
+                self.reduced_motion as u8,
+                self.preset as u8,
             ];
             match fs.resolve(NAME) {
                 Ok(id) => fs.write(id, &bytes),

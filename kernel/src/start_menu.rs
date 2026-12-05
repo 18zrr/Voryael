@@ -59,9 +59,9 @@ pub fn close() {
 /// Toggle the menu. Returns the new open state.
 pub fn toggle() -> bool {
     let mut state = STATE.lock();
-    state.session = None;
     state.open = !state.open;
     if state.open {
+        state.session = None;
         state.selection = 0;
         state.first_row = 0;
         state.search = [0; SEARCH_CAPACITY];
@@ -70,50 +70,25 @@ pub fn toggle() -> bool {
     state.open
 }
 
-fn lowercase(byte: u8) -> u8 {
-    if byte.is_ascii_uppercase() {
-        byte + 32
-    } else {
-        byte
-    }
-}
-
-fn matches(name: &str, query: &[u8]) -> bool {
-    if query.is_empty() {
-        return true;
-    }
-    let name = name.as_bytes();
-    if query.len() > name.len() {
-        return false;
-    }
-    for start in 0..=name.len() - query.len() {
-        let mut equal = true;
-        for offset in 0..query.len() {
-            if lowercase(name[start + offset]) != lowercase(query[offset]) {
-                equal = false;
-                break;
-            }
-        }
-        if equal {
-            return true;
+fn ranked(state: &State, out: &mut [usize; APP_COUNT]) -> usize {
+    let query = &state.search[..state.search_len];
+    let mut scores = [0; APP_COUNT];
+    let mut count = 0;
+    for (index, (name, _)) in APPS.iter().enumerate() {
+        if let Some(score) = zenith_ui::search::score(name, query) {
+            scores[index] = score;
+            out[count] = index;
+            count += 1;
         }
     }
-    false
+    out[..count].sort_unstable_by_key(|&i| (scores[i], i));
+    count
 }
 
 /// Fill `out` with the applications matching the current search, returning how
 /// many entries were written.
 pub fn visible(out: &mut [usize; APP_COUNT]) -> usize {
-    let state = STATE.lock();
-    let query = &state.search[..state.search_len];
-    let mut count = 0;
-    for (index, (name, _)) in APPS.iter().enumerate() {
-        if matches(name, query) {
-            out[count] = index;
-            count += 1;
-        }
-    }
-    count
+    ranked(&STATE.lock(), out)
 }
 
 /// Selection index within the filtered list.
@@ -133,11 +108,7 @@ pub fn search_text() -> ([u8; SEARCH_CAPACITY], usize) {
 /// Move the selection by `delta`, clamped to the filtered list.
 pub fn move_selection(delta: isize, cols: usize, rows: usize) {
     let mut state = STATE.lock();
-    let query = &state.search[..state.search_len];
-    let count = APPS
-        .iter()
-        .filter(|(name, _)| matches(name, query))
-        .count();
+    let count = ranked(&state, &mut [0; APP_COUNT]);
     if count == 0 {
         state.selection = 0;
         return;
@@ -167,11 +138,7 @@ pub fn scroll(lines: i32, cols: usize, rows: usize, count: usize) -> bool {
 /// Select a filtered-list entry by index (used by mouse clicks).
 pub fn set_selection(index: usize) {
     let mut state = STATE.lock();
-    let query = &state.search[..state.search_len];
-    let count = APPS
-        .iter()
-        .filter(|(name, _)| matches(name, query))
-        .count();
+    let count = ranked(&state, &mut [0; APP_COUNT]);
     if count > 0 {
         state.selection = index.min(count - 1);
     }
@@ -180,16 +147,10 @@ pub fn set_selection(index: usize) {
 /// Select an application by its entry in [`APPS`] (used by mouse clicks).
 pub fn select_app(app: usize) {
     let mut state = STATE.lock();
-    let query = &state.search[..state.search_len];
-    let mut position = 0;
-    for (index, (name, _)) in APPS.iter().enumerate() {
-        if matches(name, query) {
-            if index == app {
-                state.selection = position;
-                return;
-            }
-            position += 1;
-        }
+    let mut list = [0; APP_COUNT];
+    let count = ranked(&state, &mut list);
+    if let Some(i) = list[..count].iter().position(|&id| id == app) {
+        state.selection = i;
     }
 }
 
@@ -228,15 +189,8 @@ pub fn backspace() -> bool {
 /// The highlighted application index, if the filtered list is not empty.
 pub fn selected_app() -> Option<usize> {
     let state = STATE.lock();
-    let query = &state.search[..state.search_len];
     let mut visible = [0usize; APP_COUNT];
-    let mut count = 0;
-    for (index, (name, _)) in APPS.iter().enumerate() {
-        if matches(name, query) {
-            visible[count] = index;
-            count += 1;
-        }
-    }
+    let count = ranked(&state, &mut visible);
     if state.selection < count {
         Some(visible[state.selection])
     } else {

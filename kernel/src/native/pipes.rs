@@ -1,4 +1,4 @@
-//! Bounded in-process pipes for Firefox worker threads.
+//! Bounded in-process pipes for the experimental ELF compatibility dispatcher.
 use super::*;
 use crate::interrupt::UserFrame;
 

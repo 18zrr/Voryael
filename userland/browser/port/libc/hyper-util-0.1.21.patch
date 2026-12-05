@@ -1,0 +1,86 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -205,7 +205,7 @@
+ [dependencies.pin-project-lite]
+ version = "0.2.4"
+ 
+-[dependencies.socket2]
++[target.'cfg(not(target_os = "zenith"))'.dependencies.socket2]
+ version = "0.6"
+ features = ["all"]
+ optional = true
+--- a/src/client/legacy/connect/http.rs
++++ b/src/client/legacy/connect/http.rs
+@@ -11,8 +11,11 @@
+ use futures_util::future::Either;
+ use http::uri::{Scheme, Uri};
+ use pin_project_lite::pin_project;
++#[cfg(not(target_os = "zenith"))]
+ use socket2::TcpKeepalive;
+-use tokio::net::{TcpSocket, TcpStream};
++#[cfg(not(target_os = "zenith"))]
++use tokio::net::TcpSocket;
++use tokio::net::TcpStream;
+ use tokio::time::Sleep;
+ use tracing::{debug, trace, warn};
+ 
+@@ -100,6 +103,7 @@
+     retries: Option<u32>,
+ }
+ 
++#[cfg(not(target_os = "zenith"))]
+ impl TcpKeepaliveConfig {
+     /// Converts into a `socket2::TcpKeealive` if there is any keep alive configuration.
+     fn into_tcpkeepalive(self) -> Option<TcpKeepalive> {
+@@ -810,6 +814,7 @@
+     }
+ }
+ 
++#[cfg(not(target_os = "zenith"))]
+ fn bind_local_address(
+     socket: &socket2::Socket,
+     dst_addr: &SocketAddr,
+@@ -838,11 +843,8 @@
+     Ok(())
+ }
+ 
+-fn connect(
+-    addr: &SocketAddr,
+-    config: &Config,
+-    connect_timeout: Option<Duration>,
+-) -> Result<impl Future<Output = Result<TcpStream, ConnectError>>, ConnectError> {
++#[cfg(not(target_os = "zenith"))]
++fn configure_socket(addr: &SocketAddr, config: &Config) -> Result<TcpSocket, ConnectError> {
+     // TODO(eliza): if Tokio's `TcpSocket` gains support for setting the
+     // keepalive timeout, it would be nice to use that instead of socket2,
+     // and avoid the unsafe `into_raw_fd`/`from_raw_fd` dance...
+@@ -961,7 +963,28 @@
+         }
+     }
+ 
+-    let connect = socket.connect(*addr);
++    Ok(socket)
++}
++
++fn connect(
++    addr: &SocketAddr,
++    config: &Config,
++    connect_timeout: Option<Duration>,
++) -> Result<impl Future<Output = Result<TcpStream, ConnectError>>, ConnectError> {
++    #[cfg(not(target_os = "zenith"))]
++    let connect = configure_socket(addr, config)?.connect(*addr);
++    #[cfg(target_os = "zenith")]
++    let connect = {
++        // The guest grant opens outbound TCP connections with an ephemeral
++        // local port and fixed buffers. Do not silently drop requested options.
++        let ka = &config.tcp_keepalive_config;
++        if ka.time.is_some() || ka.interval.is_some() || ka.retries.is_some() ||
++            config.local_address_ipv4.is_some() || config.local_address_ipv6.is_some() ||
++            config.reuse_address || config.send_buffer_size.is_some() || config.recv_buffer_size.is_some() {
++            return Err(ConnectError::new("unsupported Zenith socket option", io::Error::from(io::ErrorKind::Unsupported)));
++        }
++        TcpStream::connect(*addr)
++    };
+     Ok(async move {
+         match connect_timeout {
+             Some(dur) => match tokio::time::timeout(dur, connect).await {

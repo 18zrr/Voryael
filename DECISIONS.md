@@ -151,3 +151,40 @@ This document records key architectural and implementation decisions made during
 - **Alternatives Considered**: Static decision making (rigid)
 - **Implementation**: Periodic review of all major design decisions
 - **Status**: Active
+
+### Decision 19: Retain the software scene and share pixel-space UI components
+- **Status**: Implemented in Nebula.
+- **Decision**: Keep the native compositor and its existing three RAM surfaces.
+  Compose wallpaper and windows without the pointer, presenting changed spans
+  for scene updates and just the old/new cursor rectangles for passive motion.
+  Keep the presented image cursor-inclusive for F10 captures. Mode changes and
+  display flips invalidate the full presentation.
+- **Rationale**: Aurora's 1280×800 pointer benchmark spent most of a vCPU moving
+  only a cursor. The retained-scene path avoids a full desktop traversal there.
+  Shared integer drawing and motion in `zenith_ui` need no GPU, scheduler change,
+   filesystem format change or additional full-size buffer.
+
+### Decision 20: Port Servo at the native userspace boundary
+- **Status**: The Live ISO launches the native WebView. QEMU verified
+  desktop input, guest HTTP, TLS success and certificate failures, tab
+  switching, resize, reopening, saved files and SQLite bookmark/history rows.
+- **Decision**: Target the static `zenapp` ABI first. Keep document parsing
+  outside the kernel and separate from the Linux ABI experiments. Require
+  a native WebView before replacing the working companion or registering
+   default handlers. See the [audit and acceptance gates](docs/browser-port.md).
+- **C runtime**: Cross-build Picolibc for the guest. Route the mixed-language
+  `std::alloc::System` and C allocations through one allocator so Servo's
+  memory profiler and native libraries can query either kind of pointer.
+- **Fonts and TLS**: Use statically linked LLVM libc++ for Servo's font
+  sanitizer and FreeType for WebRender's glyph masks. Keep parsing and
+  rasterization in userspace. Use AWS-LC with the guest entropy source and
+  a bundled WebPKI trust store. Hyper uses Tokio `TcpStream` and Mio over
+  native outbound descriptors. Park on socket interests and a wake counter;
+  DNS queries use independently cancellable handles.
+- **Graphics**: Use statically linked SWGL rather than a host rendering
+  service. Share one context among WebViews in a painter process because
+  SWGL keeps the current context and shader state process-wide.
+- **Profile and GC memory**: Give SQLite positional access to bounded files
+  under a separate `BrowserData` grant, with exclusive handles and rollback
+  journals. Give the JS interpreter private, non-executable anonymous pages;
+  its protection calls cannot modify code, heap or stack mappings.

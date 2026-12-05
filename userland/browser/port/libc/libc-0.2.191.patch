@@ -1,0 +1,41 @@
+--- a/build.rs
++++ b/build.rs
+@@ -127,3 +127,3 @@
+             "switch", "aix", "ohos", "hurd", "rtems", "visionos", "nuttx", "cygwin", "qurt", "qnx",
+-            "helenos",
++            "helenos", "zenith",
+         ],
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -299,6 +299,31 @@
+         pub use crate::unix::*;
+ 
+         prelude!();
++    } else if #[cfg(target_os = "zenith")] {
++        mod primitives;
++        pub use crate::primitives::*;
++        pub type size_t = usize;
++        pub type uintptr_t = usize;
++        pub const ENOSPC: c_int = 28;
++        pub type off_t = i64;
++        pub type clockid_t = c_ulong;
++        pub const CLOCK_MONOTONIC: clockid_t = 4;
++        #[repr(C)]
++        pub struct timespec {
++            pub tv_sec: i64,
++            pub tv_nsec: c_long,
++        }
++        // Opaque Picolibc stream; only `FILE *` crosses the foreign ABI.
++        pub enum FILE {}
++
++        extern "C" {
++            pub fn clock_gettime(clock: clockid_t, time: *mut timespec) -> c_int;
++            pub fn malloc(size: size_t) -> *mut c_void;
++            pub fn realloc(ptr: *mut c_void, size: size_t) -> *mut c_void;
++            pub fn free(ptr: *mut c_void);
++            pub fn malloc_usable_size(ptr: *mut c_void) -> size_t;
++        }
++
+     } else if #[cfg(target_os = "helenos")] {
+         mod primitives;
+         pub use primitives::*;

@@ -8,12 +8,17 @@
 
 extern crate alloc;
 pub mod chart;
+pub mod geometry;
+pub mod design;
+pub mod motion;
+pub mod paint;
+pub mod search;
 
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// Windows 11-inspired dark palette shared by the UI model.
+/// Afterglow dark palette shared by Zenith UI and the native compositor.
 #[derive(Clone, Copy)]
 pub struct Theme {
     pub wallpaper_top: u32,
@@ -445,7 +450,8 @@ impl ZenithUIManager {
         let w = width.saturating_sub(x * 2);
         let h = height.saturating_sub(y + self.taskbar.height as usize + 24);
         self.surface.fill_rect(x + 4, y + 6, w, h, 0x00081220);
-        self.surface.fill_rect(x, y, w, h, self.theme.title_bar);
+        paint::panel(&mut self.surface.pixels, width, geometry::Rect::new(x as i32,y as i32,w,h),
+            design::PANEL_RADIUS,design::LINE,self.theme.title_bar);
         self.surface.fill_rect(x + 1, y + 40, w.saturating_sub(2), h.saturating_sub(41), self.theme.window);
         self.surface.fill_rect(x + 14, y + 12, 16, 16, self.theme.accent);
         self.surface.fill_rect(x + 40, y + 16, 96, 8, self.theme.text);

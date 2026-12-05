@@ -1,0 +1,155 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -978,7 +978,7 @@
+ [target.'cfg(any(not(target_family = "wasm"), target_os = "emscripten"))'.dev-dependencies.tempfile]
+ version = "3.1.0"
+ 
+-[target.'cfg(any(not(target_family = "wasm"), target_os = "emscripten", all(target_os = "wasi", not(target_env = "p1"))))'.dependencies.socket2]
++[target.'cfg(all(not(target_os = "zenith"), any(not(target_family = "wasm"), target_os = "emscripten", all(target_os = "wasi", not(target_env = "p1")))))'.dependencies.socket2]
+ version = "0.6.3"
+ features = ["all"]
+ optional = true
+--- a/src/net/mod.rs
++++ b/src/net/mod.rs
+@@ -43,6 +43,7 @@
+     pub use tcp::listener::TcpListener;
+     pub use tcp::stream::TcpStream;
+     cfg_not_wasip1! {
++        #[cfg(not(target_os = "zenith"))]
+         pub use tcp::socket::TcpSocket;
+ 
+         mod udp;
+--- a/src/net/tcp/listener.rs
++++ b/src/net/tcp/listener.rs
+@@ -271,6 +271,8 @@
+     /// [`std::net::TcpListener`]: std::net::TcpListener
+     /// [`set_nonblocking`]: fn@std::net::TcpListener::set_nonblocking
+     pub fn into_std(self) -> io::Result<std::net::TcpListener> {
++        #[cfg(target_os = "zenith")]
++        { self.io.into_inner().map(Into::into) }
+         #[cfg(unix)]
+         {
+             use std::os::unix::io::{FromRawFd, IntoRawFd};
+--- a/src/net/tcp/mod.rs
++++ b/src/net/tcp/mod.rs
+@@ -3,6 +3,7 @@
+ pub(crate) mod listener;
+ 
+ cfg_not_wasip1! {
++    #[cfg(not(target_os = "zenith"))]
+     pub(crate) mod socket;
+ }
+ 
+--- a/src/net/tcp/stream.rs
++++ b/src/net/tcp/stream.rs
+@@ -1,4 +1,5 @@
+ cfg_not_wasi! {
++    #[cfg(not(target_os = "zenith"))]
+     use std::time::Duration;
+ }
+ 
+@@ -269,6 +270,8 @@
+     /// [`std::net::TcpStream`]: std::net::TcpStream
+     /// [`set_nonblocking`]: fn@std::net::TcpStream::set_nonblocking
+     pub fn into_std(self) -> io::Result<std::net::TcpStream> {
++        #[cfg(target_os = "zenith")]
++        { self.io.into_inner().map(Into::into) }
+         #[cfg(unix)]
+         {
+             use std::os::unix::io::{FromRawFd, IntoRawFd};
+@@ -1269,6 +1272,7 @@
+         socket2::SockRef::from(self).set_tcp_quickack(quickack)
+     }
+ 
++    #[cfg(not(target_os = "zenith"))]
+     cfg_not_wasi! {
+         /// Reads the linger duration for this socket by getting the `SO_LINGER`
+         /// option.
+--- a/src/net/udp.rs
++++ b/src/net/udp.rs
+@@ -254,7 +254,9 @@
+     /// [`std::net::UdpSocket`]: std::net::UdpSocket
+     /// [`set_nonblocking`]: fn@std::net::UdpSocket::set_nonblocking
+     pub fn into_std(self) -> io::Result<std::net::UdpSocket> {
+-        #[cfg(not(windows))]
++        #[cfg(target_os = "zenith")]
++        { self.io.into_inner().map(Into::into) }
++        #[cfg(not(any(windows, target_os = "zenith")))]
+         {
+             use std::os::fd::{FromRawFd, IntoRawFd};
+             self.io
+@@ -273,6 +275,7 @@
+         }
+     }
+ 
++    #[cfg(not(target_os = "zenith"))]
+     fn as_socket(&self) -> socket2::SockRef<'_> {
+         socket2::SockRef::from(self)
+     }
+@@ -1882,6 +1885,9 @@
+ 
+     #[inline]
+     fn peek_sender_inner(&self) -> io::Result<SocketAddr> {
++        #[cfg(target_os = "zenith")]
++        { Err(io::ErrorKind::Unsupported.into()) }
++        #[cfg(not(target_os = "zenith"))]
+         self.io.try_io(|| {
+             self.as_socket()
+                 .peek_sender()?
+@@ -2097,6 +2103,7 @@
+     /// [`set_tos_v4`]: Self::set_tos_v4
+     // https://docs.rs/socket2/0.6.1/src/socket2/socket.rs.html#1585
+     #[cfg(not(any(
++        target_os = "zenith",
+         target_os = "fuchsia",
+         target_os = "redox",
+         target_os = "solaris",
+@@ -2127,6 +2134,7 @@
+     )]
+     #[doc(hidden)]
+     #[cfg(not(any(
++        target_os = "zenith",
+         target_os = "fuchsia",
+         target_os = "redox",
+         target_os = "solaris",
+@@ -2161,6 +2169,7 @@
+     ///   Windows Server 2012+.](https://docs.microsoft.com/en-us/windows/win32/winsock/ipproto-ip-socket-options)
+     // https://docs.rs/socket2/0.6.1/src/socket2/socket.rs.html#1566
+     #[cfg(not(any(
++        target_os = "zenith",
+         target_os = "fuchsia",
+         target_os = "redox",
+         target_os = "solaris",
+@@ -2191,6 +2200,7 @@
+     )]
+     #[doc(hidden)]
+     #[cfg(not(any(
++        target_os = "zenith",
+         target_os = "fuchsia",
+         target_os = "redox",
+         target_os = "solaris",
+@@ -2322,7 +2332,7 @@
+     }
+ }
+ 
+-#[cfg(not(windows))]
++#[cfg(not(any(windows, target_os = "zenith")))]
+ mod sys {
+     use super::UdpSocket;
+     use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
+--- a/src/signal/ctrl_c.rs
++++ b/src/signal/ctrl_c.rs
+@@ -57,6 +57,11 @@
+ /// });
+ /// ```
+ pub async fn ctrl_c() -> io::Result<()> {
+-    os_impl::ctrl_c()?.recv().await;
+-    Ok(())
++    #[cfg(target_os = "zenith")]
++    { Err(io::ErrorKind::Unsupported.into()) }
++    #[cfg(not(target_os = "zenith"))]
++    {
++        os_impl::ctrl_c()?.recv().await;
++        Ok(())
++    }
+ }

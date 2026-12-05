@@ -1,0 +1,30 @@
+--- a/build.rs
++++ b/build.rs
+@@ -144,6 +144,16 @@
+             .flag("-D_POSIX_THREAD_SAFE_FUNCTIONS") // cross compile with MinGW
+             .warnings(false);
+ 
++        if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("zenith") {
++            println!("cargo:rerun-if-changed=sqlite3/zenith-vfs.c");
++            cfg.file("sqlite3/zenith-vfs.c")
++                .flag("-DSQLITE_OS_OTHER=1")
++                .flag("-DSQLITE_OMIT_LOAD_EXTENSION")
++                .flag("-DSQLITE_TEMP_STORE=3")
++                .flag("-DSQLITE_MAX_MMAP_SIZE=0")
++                .flag("-DSQLITE_DEFAULT_PAGE_SIZE=4096");
++        }
++
+         if cfg!(feature = "bundled-sqlcipher") {
+             cfg.flag("-DSQLITE_HAS_CODEC")
+                 .flag("-DSQLITE_TEMP_STORE=2")
+--- a/sqlite3/sqlite3.c
++++ b/sqlite3/sqlite3.c
+@@ -17979,7 +17979,7 @@
+ # define SQLITE_MUTEX_OMIT
+ #endif
+ #if SQLITE_THREADSAFE && !defined(SQLITE_MUTEX_NOOP)
+-#  if SQLITE_OS_UNIX
++#  if SQLITE_OS_UNIX || defined(__zenith__)
+ #    define SQLITE_MUTEX_PTHREADS
+ #  elif SQLITE_OS_WIN
+ #    define SQLITE_MUTEX_W32

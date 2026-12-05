@@ -44,9 +44,9 @@ struct TxDescriptor {
     css: u8,
 }
 
-#[repr(C, align(16))]
+#[repr(C, align(128))]
 struct RxRing([RxDescriptor; RX_COUNT]);
-#[repr(C, align(16))]
+#[repr(C, align(128))]
 struct TxRing([TxDescriptor; TX_COUNT]);
 #[repr(C, align(2048))]
 struct RxBuffers([[u8; FRAME_SIZE]; RX_COUNT]);
@@ -78,7 +78,7 @@ impl Controller {
     unsafe fn eeprom_read(&self, address: u8) -> u16 {
         self.write(EERD, ((address as u32) << 8) | 1);
         for _ in 0..100_000 {
-            if self.read(EERD) & 1 == 0 {
+            if self.read(EERD) & (1 << 4) != 0 {
                 break;
             }
             core::hint::spin_loop();
@@ -116,7 +116,10 @@ impl Controller {
         self.write(RDLEN, (RX_COUNT * 16) as u32);
         self.write(RDH, 0);
         self.write(RDT, (RX_COUNT - 1) as u32);
-        self.write(RXCTRL, 1);
+        self.write(CTRL, self.read(CTRL) | (1 << 6)); // Set link up
+        self.write(0x5400, u32::from_le_bytes(self.mac[..4].try_into().unwrap()));
+        self.write(0x5404, (1 << 31) | u16::from_le_bytes([self.mac[4], self.mac[5]]) as u32);
+        self.write(RXCTRL, (1 << 1) | (1 << 15) | (1 << 26)); // EN, broadcast, strip CRC
 
         // Transmit ring.
         for index in 0..TX_COUNT {
@@ -130,7 +133,8 @@ impl Controller {
         self.write(TDLEN, (TX_COUNT * 16) as u32);
         self.write(TDH, 0);
         self.write(TDT, 0);
-        self.write(TXCTRL, 1);
+        self.write(0x410, 10 | (8 << 10) | (6 << 20)); // TIPG
+        self.write(TXCTRL, (1 << 1) | (1 << 3) | (15 << 4) | (64 << 12));
     }
 
     /// Transmit one Ethernet frame. Returns the ring index used.
@@ -166,91 +170,35 @@ impl Controller {
         descriptor_index
     }
 
-    /// Return the first received frame, if any descriptor has completed.
-    #[allow(dead_code)]
-    unsafe fn receive(&self) -> Option<&'static [u8]> {
-        let head = self.read(RDH) as usize;
-        let descriptor = core::ptr::addr_of!(RX_RING.0[head]);
-        if (*descriptor).status & 1 == 0 {
-            return None;
-        }
-        let length = (*descriptor).length as usize;
-        let data = RX_DATA.0[head].as_ptr();
-        let frame = core::slice::from_raw_parts(data as *const u8, length.min(FRAME_SIZE));
-        self.write(RDH, ((head + 1) % RX_COUNT) as u32);
-        Some(frame)
+    // RX head belongs to hardware. Software consumes the descriptor after
+    // its last returned tail, copying before handing ownership back to DMA.
+    unsafe fn receive(&self, out: &mut [u8]) -> Option<usize> {
+        let index = (self.read(RDT) as usize + 1) % RX_COUNT;
+        let p = core::ptr::addr_of_mut!(RX_RING.0[index]);
+        let status = core::ptr::read_volatile(core::ptr::addr_of!((*p).status));
+        if status & 1 == 0 { return None; }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        let desc = core::ptr::read_volatile(p);
+        let n = desc.length as usize;
+        let valid = status & 2 != 0 && desc.errors == 0 && n <= FRAME_SIZE && n <= out.len();
+        if valid { core::ptr::copy_nonoverlapping(RX_DATA.0[index].as_ptr(), out.as_mut_ptr(), n); }
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*p).status), 0);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        self.write(RDT, index as u32);
+        valid.then_some(n)
     }
-}
-
-/// Reply to ICMP echo requests (ping).
-fn handle_ipv4(controller: &Controller, frame: &[u8]) {
-    let ip = &frame[14..];
-    if ip[0] >> 4 != 4 || ip[9] != 1 {
-        return; // not IPv4 ICMP
-    }
-    if ip[12..16] != OUR_IP {
-        return; // not addressed to us
-    }
-
-    let total_length = u16::from_be_bytes([ip[2], ip[3]]) as usize;
-    if total_length < 28 || total_length > frame.len() - 14 {
-        return;
-    }
-    let icmp = &ip[20..total_length];
-    if icmp[0] != 8 {
-        return; // only echo requests
-    }
-
-    let mut reply = [0u8; 128];
-    let reply_len = 14 + total_length;
-    if reply_len > reply.len() {
-        return;
-    }
-
-    // Ethernet: swap MAC addresses.
-    reply[0..6].copy_from_slice(&frame[6..12]);
-    reply[6..12].copy_from_slice(&controller.mac);
-    reply[12..14].copy_from_slice(&[0x08, 0x00]);
-
-    // IPv4 header: swap addresses, reset TTL, recompute checksum.
-    reply[14..14 + total_length].copy_from_slice(&ip[..total_length]);
-    reply[14 + 12..14 + 16].copy_from_slice(&OUR_IP);
-    reply[14 + 16..14 + 20].copy_from_slice(&ip[12..16]);
-    reply[14 + 8] = 64; // TTL
-    reply[14 + 10..14 + 12].copy_from_slice(&[0, 0]);
-    let ip_checksum = checksum(&reply[14..14 + 20]);
-    reply[14 + 10..14 + 12].copy_from_slice(&ip_checksum.to_be_bytes());
-
-    // ICMP: echo reply (type 0), recompute checksum.
-    let icmp_offset = 14 + 20;
-    reply[icmp_offset] = 0;
-    reply[icmp_offset + 2..icmp_offset + 4].copy_from_slice(&[0, 0]);
-    let icmp_length = total_length - 20;
-    let icmp_checksum = checksum(&reply[icmp_offset..icmp_offset + icmp_length]);
-    reply[icmp_offset + 2..icmp_offset + 4].copy_from_slice(&icmp_checksum.to_be_bytes());
-
-    unsafe { controller.transmit(&reply[..reply_len], controller.mac) };
-    diagnostics::debug("[e1000] ICMP echo reply sent");
 }
 
 static mut CONTROLLER: Option<Controller> = None;
 
-pub const OUR_IP: [u8; 4] = [10, 0, 2, 15];
+#[allow(static_mut_refs)]
+pub fn receive(buf: &mut [u8]) -> Option<usize> {
+    unsafe { CONTROLLER.as_ref()?.receive(buf) }
+}
 
-/// Internet checksum (RFC 1071).
-pub fn checksum(data: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    let mut chunks = data.chunks_exact(2);
-    for pair in &mut chunks {
-        sum += u16::from_be_bytes([pair[0], pair[1]]) as u32;
-    }
-    if let [last] = chunks.remainder() {
-        sum += (*last as u32) << 8;
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    !(sum as u16)
+#[allow(static_mut_refs)]
+pub fn tx_ready() -> bool {
+    unsafe { CONTROLLER.as_ref().is_some_and(|c| (c.read(TDT) as usize + 1) % TX_COUNT != c.read(TDH) as usize) }
 }
 
 /// Return this controller's MAC address.
@@ -275,54 +223,6 @@ pub fn send_frame(frame: &[u8]) -> Result<usize, &'static str> {
     Ok(unsafe { controller.transmit(frame, controller.mac) })
 }
 
-/// Poll the receive ring. Called periodically by the scheduler.
-#[allow(static_mut_refs)]
-pub fn poll() {
-    let controller = unsafe { CONTROLLER.as_ref() };
-    let controller = match controller {
-        Some(controller) => controller,
-        None => return,
-    };
-
-    if let Some(frame) = unsafe { controller.receive() } {
-        if frame.len() >= 42 && frame[12] == 0x08 && frame[13] == 0x06 {
-            handle_arp(controller, frame);
-        } else if frame.len() >= 34 && frame[12] == 0x08 && frame[13] == 0x00 {
-            handle_ipv4(controller, frame);
-            crate::net::process_frame(frame);
-        }
-    }
-}
-
-/// Answer ARP requests for our configured address.
-fn handle_arp(controller: &Controller, frame: &[u8]) {
-    // ARP operation is at Ethernet (14) + 6.
-    if frame[20] != 0 || frame[21] != 1 {
-        return; // not a request
-    }
-    if frame[38..42] != OUR_IP {
-        return; // not for us
-    }
-
-    let mut reply = [0u8; 42];
-    reply[0..6].copy_from_slice(&frame[6..12]);       // destination = requester
-    reply[6..12].copy_from_slice(&controller.mac);    // source = us
-    reply[12..14].copy_from_slice(&[0x08, 0x06]);
-
-    reply[14..16].copy_from_slice(&[0x00, 0x01]);     // Ethernet
-    reply[16..18].copy_from_slice(&[0x08, 0x00]);     // IPv4
-    reply[18] = 6;                                    // hardware address length
-    reply[19] = 4;                                    // protocol address length
-    reply[20..22].copy_from_slice(&[0x00, 0x02]);     // ARP reply
-    reply[22..28].copy_from_slice(&controller.mac);   // sender hardware
-    reply[28..32].copy_from_slice(&OUR_IP);           // sender protocol
-    reply[32..38].copy_from_slice(&frame[22..28]);    // target hardware
-    reply[38..42].copy_from_slice(&frame[28..32]);    // target protocol
-
-    unsafe { controller.transmit(&reply, controller.mac) };
-    diagnostics::debug("[e1000] ARP reply sent");
-}
-
 /// Find, initialise and test the first e1000 controller.
 pub fn init() {
     for slot in 0..32u8 {
@@ -339,7 +239,7 @@ pub fn init() {
             return;
         }
 
-        let controller = Controller {
+        let mut controller = Controller {
             mmio: bar0 as usize,
             mac: [0; 6],
         };
@@ -355,16 +255,8 @@ pub fn init() {
             mac[4] = high as u8;
             mac[5] = (high >> 8) as u8;
             let status = controller.read(STATUS);
+            controller.mac = mac;
             controller.setup();
-
-            // Send a gratuitous ARP request to verify the TX path.
-            let mut arp = [0u8; 28];
-            arp[0..2].copy_from_slice(&[0x00, 0x01]); // Ethernet
-            arp[2..4].copy_from_slice(&[0x08, 0x00]); // IPv4
-            arp[6..10].copy_from_slice(&[0x00, 0x01, 0x08, 0x00]); // ARP request
-            arp[10..16].copy_from_slice(&mac);
-            arp[18..24].copy_from_slice(&[0, 0, 0, 0, 0, 0]);
-            let index = controller.transmit(&arp, mac);
 
             diagnostics::puts("[e1000] mmio=");
             diagnostics::put_hex(bar0 as u64);
@@ -375,8 +267,6 @@ pub fn init() {
             }
             diagnostics::puts(" link=");
             diagnostics::puts(if status & 0x2 != 0 { "up" } else { "down" });
-            diagnostics::puts(" tx_index=");
-            diagnostics::put_hex(index as u64);
             diagnostics::puts(" tdt=");
             diagnostics::put_hex(controller.read(TDT) as u64);
             diagnostics::puts("\n");

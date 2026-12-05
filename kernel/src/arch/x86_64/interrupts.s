@@ -121,6 +121,8 @@ isr_common:
     movq %rbx, %rsp
 
 .Lrestore_interrupt:
+.global isr_restore
+isr_restore:
     popq %rax
     popq %rbx
     popq %rcx

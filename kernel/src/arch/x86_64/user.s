@@ -72,6 +72,17 @@ native_enter:                       # (rip, rsp, cr3); kernel has IF masked
     mov %cr3, %rax
     mov %rax, .Lsaved_cr3(%rip)
     fxsave64 .Lkernel_fx(%rip)
+    test %rcx, %rcx
+    jz .Lfirst_entry
+    mov %rdx, %cr3
+    mov %rcx, %rsp
+    mov $0x1b, %eax
+    mov %eax, %ds
+    mov %eax, %es
+    fxrstor64 (%rsp)
+    addq $512, %rsp
+    jmp isr_restore
+.Lfirst_entry:
     fxrstor64 .Lclean_fx(%rip)
     pushq $0x1b
     push %rsi

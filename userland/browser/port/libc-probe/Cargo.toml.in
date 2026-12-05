@@ -1,0 +1,51 @@
+[workspace]
+
+[package]
+name = "servo-runtime-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "servo-runtime-probe"
+path = "main.rs"
+
+[dependencies]
+servo-allocator = { path = "../servo/components/allocator" }
+ipc-channel = { version = "=0.23.1", features = ["force-inprocess"] }
+flate2 = { version = "=1.1.9", default-features = false, features = ["zlib"] }
+zstd = { version = "=0.14.5", default-features = false }
+getrandom = "=0.4.1"
+fontsan = { version = "=0.7.0", default-features = false, features = ["libz-sys", "wuff"] }
+read-fonts = "=0.46.0"
+wr_glyph_rasterizer = "=0.70.1"
+webrender_api = "=0.70.0"
+webrender = "=0.70.1"
+swgl = "=0.70.0"
+gleam = "=0.15.1"
+rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+url = "=2.5.9"
+rustls-platform-verifier = "=0.7.1"
+rusqlite = { version = "=0.38.0", features = ["bundled"] }
+tokio = { version = "=1.54.1", features = ["rt", "net", "time"] }
+hyper-util = { version = "=0.1.21", features = ["tokio", "client-legacy", "http1"] }
+hyper-rustls = { version = "=0.27.10", default-features = false, features = ["aws-lc-rs", "http1", "tls12"] }
+http-body-util = "=0.1.5"
+bytes = "=1.12.2"
+mio = { version = "=1.2.5", features = ["os-poll", "net"] }
+
+[patch.crates-io]
+mio = { path = "../mio-1.2.5" }
+tokio = { path = "../tokio-1.54.1" }
+hyper-util = { path = "../hyper-util-0.1.21" }
+swgl = { path = "../swgl-0.70.0" }
+libc = { path = "../libc-0.2.191" }
+wr_glyph_rasterizer = { path = "../wr_glyph_rasterizer-0.70.1" }
+freetype-sys = { path = "../freetype-sys-0.23.0" }
+aws-lc-sys = { path = "../aws-lc-sys-0.47.0" }
+rustls-platform-verifier = { path = "../rustls-platform-verifier-0.7.1" }
+libsqlite3-sys = { path = "../libsqlite3-sys-0.36.0" }
+
+[profile.release]
+opt-level = 1
+panic = "abort"

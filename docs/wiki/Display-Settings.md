@@ -50,21 +50,18 @@ driver, EDID/mode validation and display-link programming. The Settings card
 reports `Firmware only`, and attempting a preset returns an error rather than
 pretending to switch.
 
-The boot menu still offers resolution presets as a boot-time fallback:
+The boot menu offers three startup modes:
 
 | Entry | Requested framebuffer mode |
 | --- | --- |
 | Zenith OS | 1920×1080 (Full HD), or your configured custom default |
 | Safe graphics | 800×600 |
 | Text recovery console | 1024×768 |
-| 720p | 1280×720 |
-| Full HD | 1920×1080 |
-| 1440p | 2560×1440 |
-| 4K UHD | 3840×2160 |
 
 BIOS VBE or UEFI GOP must expose the requested mode; Limine may use a fallback
 when it is unavailable. Settings always shows the actual framebuffer
-dimensions.
+dimensions. On supported adapters, the normal desktop restores a resolution
+previously saved in Settings after boot.
 
 For a custom boot default, run on the build host:
 
@@ -75,7 +72,7 @@ python3 tools/configure_display.py 1920x1080
 
 Use `./build_image.sh` or `./build_uefi_image.sh` instead if distributing a
 disk image. These scripts recreate their output images. The tool changes only
-the normal entry and preserves the safe/recovery and preset entries.
+the normal entry and preserves the safe graphics and text recovery entries.
 
 ### Shell fallback
 

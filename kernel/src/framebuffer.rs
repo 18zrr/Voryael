@@ -610,6 +610,14 @@ pub fn present(frame: &[u32]) {
 /// Copy only a range of source rows. The window manager uses this to present
 /// damage runs instead of repainting unchanged scanlines.
 pub fn present_rows(frame: &[u32], y_start: usize, y_end: usize) {
+    use zenith_ui::geometry::Rect;
+    if y_start > i32::MAX as usize { return; }
+    present_rect(frame, Rect::new(0, y_start as i32, i32::MAX as usize, y_end.saturating_sub(y_start)));
+}
+
+/// Blit a clipped logical rectangle, including for mirrored or padded framebuffers.
+pub fn present_rect(frame: &[u32], rect: zenith_ui::geometry::Rect) {
+    use zenith_ui::geometry::Rect;
     let framebuffer = FRAMEBUFFER.lock();
     let Some(fb) = framebuffer.as_ref() else {
         return;
@@ -619,44 +627,37 @@ pub fn present_rows(frame: &[u32], y_start: usize, y_end: usize) {
     }
     let flip_x = FLIP_X.load(Ordering::Relaxed);
     let flip_y = FLIP_Y.load(Ordering::Relaxed);
-    let y_end = y_end.min(fb.height);
-    let y_start = y_start.min(y_end);
-
-    if flip_y {
-        for y in 0..fb.height {
-            let source_y = fb.height - 1 - y;
-            if source_y < y_start || source_y >= y_end {
-                continue;
-            }
-            let source = &frame[source_y * fb.width..(source_y + 1) * fb.width];
-            copy_row(fb, source, y, flip_x);
-        }
-    } else {
-        for y in y_start..y_end {
-            let source = &frame[y * fb.width..(y + 1) * fb.width];
-            copy_row(fb, source, y, flip_x);
-        }
+    let Some(r) = rect.intersection(Rect::new(0, 0, fb.width, fb.height)) else { return };
+    let x = if flip_x { fb.width - r.right() as usize } else { r.x as usize };
+    for row in r.y as usize..r.bottom() as usize {
+        let y = if flip_y { fb.height - 1 - row } else { row };
+        let start = row * fb.width + r.x as usize;
+        copy_row(fb, &frame[start..start + r.w], x, y, flip_x);
     }
 }
 
-fn copy_row(fb: &Framebuffer, source: &[u32], y: usize, flip_x: bool) {
-    let destination = (fb.address + y * fb.pitch) as *mut u32;
+fn copy_row(fb: &Framebuffer, source: &[u32], left: usize, y: usize, flip_x: bool) {
+    let destination = (fb.address + y * fb.pitch + left * 4) as *mut u32;
     if flip_x {
-        for x in 0..fb.width {
+        for (x, &pixel) in source.iter().rev().enumerate() {
             unsafe {
-                core::ptr::write_volatile(destination.add(x), source[fb.width - 1 - x]);
+                core::ptr::write_volatile(destination.add(x), pixel);
             }
         }
     } else {
         let mut x = 0;
-        while x + 2 <= fb.width {
+        if destination as usize % 8 != 0 && !source.is_empty() {
+            unsafe { core::ptr::write_volatile(destination, source[0]); }
+            x = 1;
+        }
+        while x + 2 <= source.len() {
             let word = (source[x] as u64) | ((source[x + 1] as u64) << 32);
             unsafe {
                 core::ptr::write_volatile(destination.add(x) as *mut u64, word);
             }
             x += 2;
         }
-        while x < fb.width {
+        while x < source.len() {
             unsafe { core::ptr::write_volatile(destination.add(x), source[x]) };
             x += 1;
         }

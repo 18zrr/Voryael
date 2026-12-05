@@ -1,0 +1,222 @@
+--- a/std/build.rs
++++ b/std/build.rs
+@@ -57,6 +57,7 @@
+         || target_os == "rtems"
+         || target_os == "nuttx"
+         || target_os == "cygwin"
++        || target_os == "zenith"
+         || target_os == "vexos"
+ 
+         // See src/bootstrap/src/core/build_steps/synthetic_targets.rs
+--- a/std/src/sys/alloc/mod.rs
++++ b/std/src/sys/alloc/mod.rs
+@@ -68,6 +68,10 @@
+         mod unix;
+         use unix as imp;
+     }
++    target_os = "zenith" => {
++        mod zenith;
++        use zenith as imp;
++    }
+     target_os = "windows" => {
+         mod windows;
+         use windows as imp;
+@@ -113,7 +117,7 @@
+ pub use imp::{alloc, dealloc, realloc};
+ 
+ cfg_select! {
+-    any(target_os = "hermit", target_os = "solid_asp3", target_os = "uefi", target_os = "zkvm") => {
++    any(target_os = "zenith", target_os = "hermit", target_os = "solid_asp3", target_os = "uefi", target_os = "zkvm") => {
+         #[inline]
+         pub unsafe fn alloc_zeroed(layout: Layout) -> *mut u8 {
+             let ptr = unsafe { alloc(layout) };
+--- /dev/null
++++ b/std/src/sys/alloc/zenith.rs
+@@ -0,0 +1,8 @@
++use crate::alloc::Layout;
++unsafe extern "C" {
++    fn zen_alloc(size: usize, align: usize) -> *mut u8;
++    fn zen_dealloc(ptr: *mut u8, size: usize, align: usize);
++}
++pub unsafe fn alloc(layout: Layout) -> *mut u8 { unsafe { zen_alloc(layout.size(), layout.align()) } }
++pub unsafe fn dealloc(ptr: *mut u8, layout: Layout) { unsafe { zen_dealloc(ptr, layout.size(), layout.align()) } }
++pub unsafe fn realloc(ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 { unsafe { super::realloc_fallback(ptr, layout, size) } }
+--- a/std/src/sys/io/error/mod.rs
++++ b/std/src/sys/io/error/mod.rs
+@@ -31,7 +31,7 @@
+         mod xous;
+         pub use xous::*;
+     }
+-    any(target_os = "vexos", target_family = "wasm", target_os = "zkvm", target_os = "trusty") => {
++    any(target_os = "zenith", target_os = "vexos", target_family = "wasm", target_os = "zkvm", target_os = "trusty") => {
+         mod generic;
+         pub use generic::*;
+     }
+--- a/std/src/sys/pal/mod.rs
++++ b/std/src/sys/pal/mod.rs
+@@ -2,6 +2,9 @@
+ //! for implementing the features in the other submodules, such as e.g. bindings.
+ 
+ #![allow(missing_debug_implementations)]
++
++#[cfg(target_os = "zenith")]
++pub(crate) mod zenith;
+ 
+ cfg_select! {
+     unix => {
+--- a/std/src/sys/random/mod.rs
++++ b/std/src/sys/random/mod.rs
+@@ -93,6 +93,12 @@
+         mod wasi;
+         pub use wasi::{fill_bytes, hashmap_random_keys};
+     }
++    target_os = "zenith" => {
++        pub fn fill_bytes(bytes: &mut [u8]) {
++            unsafe extern "C" { fn zen_fill_random(p: *mut u8, len: usize); }
++            unsafe { zen_fill_random(bytes.as_mut_ptr(), bytes.len()) };
++        }
++    }
+     target_os = "zkvm" => {
+         mod zkvm;
+         pub use zkvm::fill_bytes;
+--- a/std/src/sys/sync/condvar/mod.rs
++++ b/std/src/sys/sync/condvar/mod.rs
+@@ -10,6 +10,7 @@
+         target_os = "fuchsia",
+         all(target_family = "wasm", target_feature = "atomics"),
+         target_os = "hermit",
++        target_os = "zenith",
+         all(target_os = "wasi", target_env = "p3"),
+     ) => {
+         mod futex;
+--- a/std/src/sys/sync/futex/mod.rs
++++ b/std/src/sys/sync/futex/mod.rs
+@@ -1,4 +1,7 @@
+ cfg_select! {
++    target_os = "zenith" => {
++        pub use crate::sys::pal::zenith::futex::*;
++    }
+     any(
+         target_os = "linux",
+         target_os = "android",
+--- a/std/src/sys/sync/mutex/mod.rs
++++ b/std/src/sys/sync/mutex/mod.rs
+@@ -9,6 +9,7 @@
+         target_os = "dragonfly",
+         all(target_family = "wasm", target_feature = "atomics"),
+         target_os = "hermit",
++        target_os = "zenith",
+         all(target_os = "wasi", target_env = "p3"),
+     ) => {
+         mod futex;
+--- a/std/src/sys/sync/once/mod.rs
++++ b/std/src/sys/sync/once/mod.rs
+@@ -19,6 +19,7 @@
+         target_os = "dragonfly",
+         target_os = "fuchsia",
+         target_os = "hermit",
++        target_os = "zenith",
+         all(target_os = "wasi", target_env = "p3"),
+     ) => {
+         mod futex;
+--- a/std/src/sys/sync/rwlock/mod.rs
++++ b/std/src/sys/sync/rwlock/mod.rs
+@@ -9,6 +9,7 @@
+         target_os = "fuchsia",
+         all(target_family = "wasm", target_feature = "atomics"),
+         target_os = "hermit",
++        target_os = "zenith",
+         target_os = "motor",
+         all(target_os = "wasi", target_env = "p3"),
+     ) => {
+--- a/std/src/sys/sync/thread_parking/mod.rs
++++ b/std/src/sys/sync/thread_parking/mod.rs
+@@ -10,6 +10,7 @@
+         target_os = "fuchsia",
+         target_os = "motor",
+         target_os = "hermit",
++        target_os = "zenith",
+         all(target_os = "wasi", target_env = "p3"),
+     ) => {
+         mod futex;
+--- a/std/src/sys/thread/mod.rs
++++ b/std/src/sys/thread/mod.rs
+@@ -1,4 +1,7 @@
+ cfg_select! {
++    target_os = "zenith" => {
++        pub use crate::sys::pal::zenith::thread::*;
++    }
+     target_os = "hermit" => {
+         mod hermit;
+         pub use hermit::{DEFAULT_MIN_STACK_SIZE, Thread, available_parallelism, sleep, yield_now};
+--- a/std/src/sys/thread_local/mod.rs
++++ b/std/src/sys/thread_local/mod.rs
+@@ -126,7 +126,7 @@
+                 use crate::rt::thread_cleanup;
+             }
+         }
+-        any(target_os = "hermit", target_os = "xous") => {
++        any(target_os = "hermit", target_os = "xous", target_os = "zenith") => {
+             // `std` is the only runtime, so it just calls the destructor functions
+             // itself when the time comes.
+             pub(crate) fn enable() {}
+--- a/std/src/sys/time/unsupported.rs
++++ b/std/src/sys/time/unsupported.rs
+@@ -10,6 +10,9 @@
+ 
+ impl Instant {
+     pub fn now() -> Instant {
++        #[cfg(target_os = "zenith")]
++        return Instant(crate::sys::pal::zenith::uptime());
++        #[cfg(not(target_os = "zenith"))]
+         panic!("time not implemented on this platform")
+     }
+ 
+@@ -32,6 +35,9 @@
+     pub const MIN: SystemTime = SystemTime(Duration::ZERO);
+ 
+     pub fn now() -> SystemTime {
++        #[cfg(target_os = "zenith")]
++        return SystemTime(crate::sys::pal::zenith::realtime());
++        #[cfg(not(target_os = "zenith"))]
+         panic!("time not implemented on this platform")
+     }
+ 
+--- a/std/src/sys/net/connection/mod.rs
++++ b/std/src/sys/net/connection/mod.rs
+@@ -32,2 +32,10 @@
++    target_os = "zenith" => {
++        mod zenith;
++        #[allow(dead_code)]
++        mod unsupported;
++        pub use unsupported::{TcpListener, UdpSocket};
++        pub use zenith::{lookup_host, TcpStream};
++        pub(crate) use zenith::network_result;
++    }
+     _ => {
+         mod unsupported;
+--- a/std/src/sys/net/connection/unsupported.rs
++++ b/std/src/sys/net/connection/unsupported.rs
+@@ -7,4 +7,9 @@
++#[cfg(target_os = "zenith")]
++use super::zenith::TcpStream;
++
++#[cfg(not(target_os = "zenith"))]
+ pub struct TcpStream(!);
+ 
++#[cfg(not(target_os = "zenith"))]
+ impl TcpStream {
+     pub fn connect<A: ToSocketAddrs>(_: A) -> io::Result<TcpStream> {
+@@ -123,2 +128,3 @@
++#[cfg(not(target_os = "zenith"))]
+ impl fmt::Debug for TcpStream {
+     fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+--- a/std/src/os/mod.rs
++++ b/std/src/os/mod.rs
+@@ -7,3 +7,6 @@
+ pub mod raw;
++
++#[cfg(target_os = "zenith")]
++pub mod zenith;
+ 
+ // # Important platforms

@@ -11,7 +11,6 @@ extern crate alloc;
 pub mod acpi;
 pub mod allocator;
 pub mod ata;
-pub mod browser_bridge;
 mod clipboard;
 mod notifications;
 pub mod diagnostics;
@@ -27,7 +26,6 @@ pub mod keyboard;
 pub mod limine;
 pub mod logo;
 pub mod memory;
-#[cfg(feature = "native-run")]
 mod native;
 pub mod net;
 pub mod nvidia;
@@ -128,8 +126,7 @@ pub extern "C" fn kernel_main() -> ! {
     #[cfg(feature = "native-run")]
     let native_run = limine::is_active() && limine::cmdline().split_ascii_whitespace()
         .any(|s| matches!(s, "runelf" | "zenapp"));
-    #[cfg(feature = "native-run")]
-    if native_run {
+    if limine::is_active() {
         native::init_segments();
     }
     interrupt::init();
@@ -175,7 +172,8 @@ pub extern "C" fn kernel_main() -> ! {
     }
 
     wm::set_safe_mode(mode == limine::BootMode::Safe);
-    browser_bridge::init();
+    #[cfg(feature = "native-run")]
+    native::desktop::init();
     wm::init();
     framebuffer::splash_step("Starting desktop...", 100);
     // Hold the finished splash briefly so the boot screen is actually seen.

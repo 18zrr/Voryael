@@ -55,7 +55,8 @@ const PID_SETUP: u32 = 0x2D;
 
 const MAX_TDS: usize = 40;
 const MAX_DATA: usize = 256;
-const MAX_DEVICES: usize = 4;
+/// Number of interrupt endpoint slots tracked by the UHCI driver.
+pub(crate) const MAX_DEVICES: usize = 4;
 const MAX_INTERFACES: usize = 4;
 
 #[repr(C, align(16))]
@@ -766,6 +767,9 @@ fn remove_devices_on_port(base: u16, port: usize) {
         for index in 0..MAX_DEVICES {
             let device = &mut *device(index);
             if device.used && device.base == base && device.port as usize == port {
+                if device.kind == DeviceKind::Keyboard {
+                    crate::keyboard::usb_disconnected(index);
+                }
                 device.used = false;
                 removed = true;
             }
@@ -1216,7 +1220,7 @@ fn poll_device(index: usize) {
             let report = &*core::ptr::addr_of!(CONTROLLER.reports[index].0);
             match device.kind {
                 DeviceKind::Keyboard => {
-                    crate::keyboard::usb_report(report, report_len);
+                    crate::keyboard::usb_report(index, report, report_len);
                 }
                 DeviceKind::Mouse if device.report_protocol => {
                     if let Some(decoded) = zenith_hid::decode_mouse(&device.layout, &report[..report_len]) {

@@ -1,0 +1,11 @@
+--- a/ir/comp.rs
++++ b/ir/comp.rs
+@@ -1105,5 +1105,7 @@
+         // We can't do better than clang here, sorry.
+-        if self.kind == CompKind::Struct {
++        // An uninstantiated union template has no concrete layout. In
++        // libc++ aligned_union its dependent tail refers back to the template.
++        if self.kind == CompKind::Struct || !self.template_params.is_empty() {
+             return None;
+         }
+ 

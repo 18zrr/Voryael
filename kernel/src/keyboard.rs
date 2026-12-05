@@ -16,6 +16,7 @@ const STATUS_PORT: u16 = 0x64;
 
 const STATUS_OUTPUT_FULL: u8 = 0x01;
 const STATUS_INPUT_FULL: u8 = 0x02;
+const STATUS_AUX_DATA: u8 = 0x20;
 
 const CMD_DISABLE_KEYBOARD: u8 = 0xAD;
 const CMD_ENABLE_KEYBOARD: u8 = 0xAE;
@@ -46,6 +47,8 @@ pub enum Key {
     Insert,
     Delete,
     F(u8),
+    /// Completed press and release of either Super key without another key.
+    SuperTap,
 }
 
 /// One key transition. `pressed` is false for releases; `repeat` marks a
@@ -58,17 +61,13 @@ pub struct KeyEvent {
     pub shift: bool,
     pub ctrl: bool,
     pub alt: bool,
+    pub super_key: bool,
     pub caps: bool,
 }
 
 #[derive(Clone, Copy, Default)]
 struct Modifiers {
-    left_shift: bool,
-    right_shift: bool,
-    left_ctrl: bool,
-    right_ctrl: bool,
-    left_alt: bool,
-    right_alt: bool,
+    held: u8, // HID modifier bits, combined across both input paths
     caps: bool,
     num: bool,
     scroll: bool,
@@ -76,15 +75,15 @@ struct Modifiers {
 
 impl Modifiers {
     fn shift(&self) -> bool {
-        self.left_shift || self.right_shift
+        self.held & 0x22 != 0
     }
 
     fn ctrl(&self) -> bool {
-        self.left_ctrl || self.right_ctrl
+        self.held & 0x11 != 0
     }
 
     fn alt(&self) -> bool {
-        self.left_alt || self.right_alt
+        self.held & 0x44 != 0
     }
 
     fn leds(&self) -> u8 {
@@ -105,6 +104,7 @@ const EMPTY_EVENT: KeyEvent = KeyEvent {
     shift: false,
     ctrl: false,
     alt: false,
+    super_key: false,
     caps: false,
 };
 
@@ -126,37 +126,74 @@ static CHARS: SpinLock<CharBuffer> = SpinLock::new(CharBuffer {
     tail: 0,
 });
 
+#[derive(Clone, Copy)]
+struct UsbKeys {
+    modifiers: u8,
+    keys: [u8; 6],
+    repeating: Option<(Key, u8)>,
+    repeat_at: u64,
+}
+
+impl UsbKeys {
+    const EMPTY: Self = Self { modifiers: 0, keys: [0; 6], repeating: None, repeat_at: 0 };
+}
+
 struct Input {
     modifiers: Modifiers,
+    ps2_modifiers: u8,
+    usb: [UsbKeys; crate::usb::MAX_DEVICES],
+    ps2_keys: [u64; 4], // normal and E0-prefixed set-1 keys, excluding modifiers
+    super_tap: bool,
     extended: bool,
     skip: u8,
     num_pad: bool,
-    usb_keys: [u8; 6],
-    usb_held: Option<(Key, u8)>, // logical key and HID usage
-    usb_repeat_at: u64,
     usb_keyboard: bool,
     ps2_leds: u8,
     leds_pending: bool,
 }
 
+const SUPER: u8 = 0x88;
+
+impl Input {
+    fn update_modifiers(&mut self) {
+        let previous = self.modifiers.held & SUPER;
+        let mut held = self.ps2_modifiers;
+        let mut super_count = (held & SUPER).count_ones();
+        let mut keys_up = self.ps2_keys == [0; 4];
+        for keyboard in &self.usb {
+            held |= keyboard.modifiers;
+            super_count += (keyboard.modifiers & SUPER).count_ones();
+            keys_up &= keyboard.keys == [0; 6];
+        }
+        self.modifiers.held = held;
+
+        if super_count == 0 {
+            if core::mem::take(&mut self.super_tap) && keys_up && held == 0 {
+                emit(Key::SuperTap, true, false, self.modifiers);
+            }
+        } else if super_count != 1 || held & !SUPER != 0 || !keys_up {
+            self.super_tap = false;
+        } else if previous != held {
+            // A repeated make/report must never re-arm a consumed chord.
+            self.super_tap = previous == 0;
+        }
+    }
+}
+
 static INPUT: SpinLock<Input> = SpinLock::new(Input {
     modifiers: Modifiers {
-        left_shift: false,
-        right_shift: false,
-        left_ctrl: false,
-        right_ctrl: false,
-        left_alt: false,
-        right_alt: false,
+        held: 0,
         caps: false,
         num: false,
         scroll: false,
     },
+    ps2_modifiers: 0,
+    usb: [UsbKeys::EMPTY; crate::usb::MAX_DEVICES],
+    ps2_keys: [0; 4],
+    super_tap: false,
     extended: false,
     skip: 0,
     num_pad: false,
-    usb_keys: [0; 6],
-    usb_held: None,
-    usb_repeat_at: 0,
     usb_keyboard: false,
     ps2_leds: 0,
     leds_pending: false,
@@ -205,6 +242,7 @@ fn emit(key: Key, pressed: bool, repeat: bool, modifiers: Modifiers) {
         shift: modifiers.shift(),
         ctrl: modifiers.ctrl(),
         alt: modifiers.alt(),
+        super_key: modifiers.held & SUPER != 0,
         caps: modifiers.caps,
     };
     push_event(event);
@@ -399,18 +437,23 @@ fn scancode_key(code: u8, extended: bool, modifiers: Modifiers, num: bool) -> Op
 fn handle_scancode(code: u8) {
     let mut input = INPUT.lock();
 
+    if input.skip > 0 {
+        input.skip -= 1;
+        return;
+    }
     if code == 0xE0 {
         input.extended = true;
         return;
     }
     if code == 0xE1 {
         // Pause sends a long fixed sequence; ignore its remaining bytes.
+        input.super_tap = false;
         input.skip = 5;
         input.extended = false;
         return;
     }
-    if input.skip > 0 {
-        input.skip -= 1;
+    if code == 0 { // keyboard overrun; no matching break
+        input.extended = false;
         return;
     }
 
@@ -419,32 +462,38 @@ fn handle_scancode(code: u8) {
     let extended = input.extended;
     input.extended = false;
 
-    // Track modifier keys first; they do not generate key events of their own.
+    // Use the HID bit assignments so an idle report from the other keyboard
+    // cannot release a modifier still physically held on this one.
+    let modifier = match (extended, code) {
+        (false, 0x1D) => 0x01,
+        (false, 0x2A) => 0x02,
+        (false, 0x38) => 0x04,
+        (true, 0x5B) => 0x08,
+        (true, 0x1D) => 0x10,
+        (false, 0x36) => 0x20,
+        (true, 0x38) => 0x40,
+        (true, 0x5C) => 0x80,
+        _ => 0,
+    };
+    if modifier != 0 {
+        if released {
+            input.ps2_modifiers &= !modifier;
+        } else {
+            input.ps2_modifiers |= modifier;
+        }
+        input.update_modifiers();
+        return;
+    }
+
+    let index = usize::from(code) + usize::from(extended) * 128;
+    let bit = 1u64 << (index % 64);
+    if released {
+        input.ps2_keys[index / 64] &= !bit;
+    } else {
+        input.ps2_keys[index / 64] |= bit;
+        input.super_tap = false;
+    }
     match (extended, code) {
-        (false, 0x2A) => {
-            input.modifiers.left_shift = !released;
-            return;
-        }
-        (false, 0x36) => {
-            input.modifiers.right_shift = !released;
-            return;
-        }
-        (false, 0x1D) => {
-            input.modifiers.left_ctrl = !released;
-            return;
-        }
-        (true, 0x1D) => {
-            input.modifiers.right_ctrl = !released;
-            return;
-        }
-        (false, 0x38) => {
-            input.modifiers.left_alt = !released;
-            return;
-        }
-        (true, 0x38) => {
-            input.modifiers.right_alt = !released;
-            return;
-        }
         (_, 0x3A) if !released => {
             input.modifiers.caps = !input.modifiers.caps;
             input.leds_pending = true;
@@ -478,6 +527,14 @@ fn handle_scancode(code: u8) {
 
 /// IRQ1 handler: read the scancode and feed the shared state machine.
 pub fn irq() {
+    let status = unsafe { inb(STATUS_PORT) };
+    if status & STATUS_OUTPUT_FULL == 0 {
+        return;
+    }
+    if status & STATUS_AUX_DATA != 0 {
+        crate::mouse::irq();
+        return;
+    }
     let code = unsafe { inb(DATA_PORT) };
     handle_scancode(code);
 }
@@ -565,24 +622,12 @@ fn usb_usage_key(usage: u8, modifiers: Modifiers) -> Option<Key> {
     Some(key)
 }
 
-fn usb_modifiers(byte: u8) -> Modifiers {
-    Modifiers {
-        left_shift: byte & 0x02 != 0,
-        right_shift: byte & 0x20 != 0,
-        left_ctrl: byte & 0x01 != 0,
-        right_ctrl: byte & 0x10 != 0,
-        left_alt: byte & 0x04 != 0,
-        right_alt: byte & 0x40 != 0,
-        ..Modifiers::default()
-    }
-}
-
 /// Feed a HID boot-keyboard report (`modifiers`, reserved, six usages).
-pub fn usb_report(report: &[u8], length: usize) {
-    crate::interrupt::without_interrupts(|| usb_report_inner(report, length));
+pub fn usb_report(index: usize, report: &[u8], length: usize) {
+    crate::interrupt::without_interrupts(|| usb_report_inner(index, report, length));
 }
 
-fn usb_report_inner(report: &[u8], length: usize) {
+fn usb_report_inner(index: usize, report: &[u8], length: usize) {
     if length < 8 || report.len() < 8 {
         return;
     }
@@ -590,49 +635,27 @@ fn usb_report_inner(report: &[u8], length: usize) {
     input.usb_keyboard = true;
     INITIALIZED.store(true, Ordering::Release);
 
-    let mut modifiers = usb_modifiers(report[0]);
-    modifiers.caps = input.modifiers.caps;
-    modifiers.num = input.modifiers.num;
-    modifiers.scroll = input.modifiers.scroll;
-    input.modifiers = modifiers;
+    let keyboard = &mut input.usb[index];
+    let previous = keyboard.keys;
+    keyboard.keys.copy_from_slice(&report[2..8]);
+    keyboard.modifiers = report[0];
+    let keys = keyboard.keys;
+    input.update_modifiers();
 
-    // Lock keys are edge-triggered from the usage array, then removed so they
-    // do not generate character events.
-    let mut keys = [0u8; 6];
-    for &usage in report[2..8].iter() {
-        if usage == 0x39 {
-            if !input.usb_keys.contains(&0x39) {
-                input.modifiers.caps = !input.modifiers.caps;
-                input.leds_pending = true;
+    for usage in [0x39, 0x53, 0x47] {
+        if keys.contains(&usage) && !previous.contains(&usage) {
+            match usage {
+                0x39 => input.modifiers.caps = !input.modifiers.caps,
+                0x53 => input.modifiers.num = !input.modifiers.num,
+                _ => input.modifiers.scroll = !input.modifiers.scroll,
             }
-            continue;
-        }
-        if usage == 0x53 {
-            if !input.usb_keys.contains(&0x53) {
-                input.modifiers.num = !input.modifiers.num;
-                input.leds_pending = true;
-            }
-            continue;
-        }
-        if usage == 0x47 {
-            if !input.usb_keys.contains(&0x47) {
-                input.modifiers.scroll = !input.modifiers.scroll;
-                input.leds_pending = true;
-            }
-            continue;
-        }
-        if usage != 0 && !keys.contains(&usage) {
-            if let Some(slot) = keys.iter().position(|value| *value == 0) {
-                keys[slot] = usage;
-            }
+            input.leds_pending = true;
         }
     }
-
-    let previous = input.usb_keys;
     let modifiers = input.modifiers;
     let mut held: Option<(Key, u8)> = None;
-    for &usage in keys.iter() {
-        if usage == 0 {
+    for (i, &usage) in keys.iter().enumerate() {
+        if usage == 0 || keys[..i].contains(&usage) {
             continue;
         }
         if !previous.contains(&usage) {
@@ -649,16 +672,27 @@ fn usb_report_inner(report: &[u8], length: usize) {
         }
     }
 
+    let keyboard = &mut input.usb[index];
     if let Some((key, usage)) = held {
-        if input.usb_held.map(|(_, held_usage)| held_usage) != Some(usage) {
-            input.usb_held = Some((key, usage));
-            input.usb_repeat_at = timer::ticks().saturating_add(REPEAT_DELAY);
+        if keyboard.repeating.map(|(_, held_usage)| held_usage) != Some(usage) {
+            keyboard.repeating = Some((key, usage));
+            keyboard.repeat_at = timer::ticks().saturating_add(REPEAT_DELAY);
         }
     } else {
-        input.usb_held = None;
+        keyboard.repeating = None;
     }
+}
 
-    input.usb_keys = keys;
+/// Forget held keys on detach without synthesizing a standalone key tap.
+pub fn usb_disconnected(index: usize) {
+    crate::interrupt::without_interrupts(|| {
+        let mut input = INPUT.lock();
+        if input.usb[index].modifiers & SUPER != 0 {
+            input.super_tap = false;
+        }
+        input.usb[index] = UsbKeys::EMPTY;
+        input.update_modifiers();
+    });
 }
 
 /// Periodic work: USB software autorepeat and PS/2 lock LEDs.
@@ -668,14 +702,14 @@ pub fn poll() {
 
 fn poll_inner() {
     let mut input = INPUT.lock();
-    if let Some((key, _)) = input.usb_held {
-        let now = timer::ticks();
-        if now >= input.usb_repeat_at {
-            input.usb_repeat_at = now.saturating_add(REPEAT_INTERVAL);
-            let modifiers = input.modifiers;
-            drop(input);
-            emit(key, true, true, modifiers);
-            input = INPUT.lock();
+    let now = timer::ticks();
+    let modifiers = input.modifiers;
+    for keyboard in &mut input.usb {
+        if let Some((key, _)) = keyboard.repeating {
+            if now >= keyboard.repeat_at {
+                keyboard.repeat_at = now.saturating_add(REPEAT_INTERVAL);
+                emit(key, true, true, modifiers);
+            }
         }
     }
 
@@ -703,6 +737,10 @@ fn wait_output() -> Option<u8> {
     for _ in 0..100_000 {
         let status = unsafe { inb(STATUS_PORT) };
         if status & STATUS_OUTPUT_FULL != 0 {
+            if status & STATUS_AUX_DATA != 0 {
+                crate::mouse::irq();
+                continue;
+            }
             return Some(unsafe { inb(DATA_PORT) });
         }
     }
@@ -714,7 +752,7 @@ fn drain_ack() -> bool {
         match wait_output() {
             Some(0xFA) => return true,
             Some(0xFE) => return false,
-            Some(_) => continue,
+            Some(code) => handle_scancode(code),
             None => return false,
         }
     }

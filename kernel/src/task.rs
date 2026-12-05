@@ -220,7 +220,8 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
         "help" => {
             diagnostics::println("Available commands:");
             diagnostics::println("  help      show this list");
-            diagnostics::println("  browser   open the Chromium companion");
+            diagnostics::println("  keybinds  list keyboard shortcuts by app");
+            diagnostics::println("  browser   open the native web browser");
             diagnostics::println("  sysinfo   system overview");
             diagnostics::println("  pci       list PCI devices");
             diagnostics::println("  mem       memory summary");
@@ -237,14 +238,26 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             diagnostics::println("  display   show or set WIDTHxHEIGHT");
             diagnostics::println("  pointer   mouse cursor position");
             diagnostics::println("  install   graphical installation wizard");
+            diagnostics::println("  shutdown  power off ZenithOS");
+            diagnostics::println("  restart   reboot ZenithOS");
             diagnostics::println("  date      firmware wall-clock date and time");
             diagnostics::println("  meminfo   memory summary (alias of mem)");
             diagnostics::println("  tasks     kernel task IDs and cumulative TSC time");
+            diagnostics::println("  frames    compositor ticks, frames, cursor-only frames and pixels sent");
             diagnostics::println("  pwd       current directory (/)");
             diagnostics::println("  ls [path] list a Zenith FS directory");
             diagnostics::println("  mkdir path / touch path   create folder / file");
             diagnostics::println("  cat path  print a file (up to 64 KiB)");
             diagnostics::println("F1 opens the Start menu; F12 changes display orientation.");
+        }
+        "keybinds" => diagnostics::puts(include_str!("../../docs/keybinds.txt")),
+        "frames" => {
+            let (ticks, frames, cursor, pixels) = crate::wm::frame_stats();
+            for (key, value) in [("ticks=", ticks), (" frames=", frames), (" cursor=", cursor), (" pixels=", pixels)] {
+                diagnostics::puts(key);
+                diagnostics::put_dec(value);
+            }
+            diagnostics::puts("\n");
         }
         "browser" => crate::wm::open_browser(),
         "sysinfo" => {
@@ -381,6 +394,17 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             diagnostics::println(" s");
         }
         "clear" => diagnostics::clear_screen(),
+        "shutdown" | "restart" => {
+            if args.is_some() {
+                diagnostics::puts("usage: ");
+                diagnostics::println(command);
+            } else if !crate::wm::prompt_for_unsaved_draft() {
+                match command {
+                    "shutdown" => crate::acpi::shutdown(),
+                    _ => crate::acpi::restart(),
+                }
+            }
+        }
         "date" => {
             if let Some(t) = crate::rtc::now() {
                 diagnostics::println(&alloc::format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02} (firmware clock)",
@@ -529,11 +553,16 @@ fn shell_task() {
 
         while let Some(event) = keyboard::take_event() {
             if !event.pressed {
+                crate::wm::browser_key(event);
                 continue;
             }
             if crate::wm::welcome_key(event) { continue; }
             if event.key == keyboard::Key::F(10) {
                 if !event.repeat { crate::wm::capture_screenshot(); }
+                continue;
+            }
+            if let Some(action) = crate::wm::overlay_key(event) {
+                dispatch!(action);
                 continue;
             }
             if crate::wm::context_key(event) { continue; }
@@ -583,23 +612,6 @@ fn shell_task() {
                     }
                 }
                 continue;
-            }
-
-            // Typing anywhere on the desktop brings the terminal forward,
-            // instead of silently disappearing when Settings or another
-            // window has focus.
-            let edits_terminal = matches!(
-                event.key,
-                keyboard::Key::Char(_)
-                    | keyboard::Key::Backspace
-                    | keyboard::Key::Enter
-                    | keyboard::Key::Up
-                    | keyboard::Key::Down
-                    | keyboard::Key::PageUp
-                    | keyboard::Key::PageDown
-            );
-            if edits_terminal && !crate::wm::terminal_focused() {
-                crate::wm::focus_terminal();
             }
 
             // Typing belongs to the terminal only while it has focus.
@@ -714,9 +726,9 @@ fn run_installer() {
 fn heartbeat_task() {
     let mut next = timer::ticks() + 100;
     loop {
+        crate::net::poll();
         if timer::ticks() >= next {
             next = timer::ticks() + 100;
-            crate::e1000::poll();
             diagnostics::serial_puts("[sched] tick=");
             diagnostics::serial_put_hex(timer::ticks());
             diagnostics::serial_puts("\n");

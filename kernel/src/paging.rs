@@ -86,9 +86,9 @@ static mut PAGE_ALLOCATOR: PageAllocator = PageAllocator::new(0, 0);
 /// Initialize paging system  
 pub fn init_paging() {
     unsafe {
-        // Set up basic page allocation range (this would be determined by memory map)
-        let first_page = 0x100;   // Start at page 256
-        let last_page = 0x10000;  // Up to page 65536
+        let (first_page, last_page) = if crate::limine::is_active() {
+            crate::limine::page_pool().unwrap_or((0, 0))
+        } else { (0x100, 0x10000) };
         
         PAGE_ALLOCATOR = PageAllocator::new(first_page, last_page);
     }
@@ -96,6 +96,25 @@ pub fn init_paging() {
     debug("Paging initialized");
 }
 
+/// Reserve contiguous physical frames for the single native address space.
+/// Take them from the high end so ordinary page allocations stay disjoint.
+pub(crate) fn reserve_native_pages(max: usize) -> Option<(usize, usize)> {
+    if !crate::limine::is_active() { return None; }
+    crate::interrupt::without_interrupts(|| unsafe {
+        let count = max.min(PAGE_ALLOCATOR.last_page - PAGE_ALLOCATOR.next_free_page);
+        if count < 0x600 { return None; }
+        PAGE_ALLOCATOR.last_page -= count;
+        Some((PAGE_ALLOCATOR.last_page * PAGE_SIZE, count * PAGE_SIZE))
+    })
+}
+
+/// Return the unique high-end reservation after its process has stopped.
+pub(crate) fn release_native_pages(base: usize, len: usize) {
+    crate::interrupt::without_interrupts(|| unsafe {
+        assert!(PAGE_ALLOCATOR.last_page == base / PAGE_SIZE);
+        PAGE_ALLOCATOR.last_page += len / PAGE_SIZE;
+    });
+}
 /// Get a reference to the page allocator
 #[allow(static_mut_refs)]
 pub unsafe fn get_page_allocator() -> &'static mut PageAllocator {

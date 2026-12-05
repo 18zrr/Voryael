@@ -28,10 +28,32 @@ const LBA_HIGH: u16 = 0x1F5;
 const DRIVE_HEAD: u16 = 0x1F6;
 const STATUS: u16 = 0x1F7;
 const COMMAND: u16 = 0x1F7;
+const ALT_STATUS: u16 = 0x3F6;
 
 const STATUS_BSY: u8 = 1 << 7;
 const STATUS_DRQ: u8 = 1 << 3;
 const STATUS_ERR: u8 = 1 << 0;
+const STATUS_DF: u8 = 1 << 5;
+
+unsafe fn settle_bus() {
+    for _ in 0..4 { inb(ALT_STATUS); }
+}
+
+/// Poll for the requested PIO phase. A device may clear BSY before DRQ
+/// asserts; transferring a sector in that interval can lose a journal write.
+unsafe fn wait_phase(data: bool) -> Result<(), &'static str> {
+    settle_bus();
+    for _ in 0..1_000_000 {
+        let status = inb(STATUS);
+        if status == 0 || status == 0xff { return Err("ATA device unavailable"); }
+        if status & STATUS_BSY == 0 {
+            if status & (STATUS_ERR | STATUS_DF) != 0 { return Err("ATA device error"); }
+            if (status & STATUS_DRQ != 0) == data { return Ok(()); }
+        }
+        core::hint::spin_loop();
+    }
+    Err("ATA PIO timeout")
+}
 
 /// Wait until BSY clears, with a bounded loop.
 unsafe fn wait_not_busy() -> bool {
@@ -61,25 +83,21 @@ pub fn read_sector(lba: u32, buffer: &mut [u8; 512]) -> Result<(), &'static str>
 
         // Select master drive with LBA addressing.
         outb(DRIVE_HEAD, 0xE0 | (((lba >> 24) & 0x0F) as u8));
+        settle_bus();
         outb(SECTOR_COUNT, 1);
         outb(LBA_LOW, lba as u8);
         outb(LBA_MID, (lba >> 8) as u8);
         outb(LBA_HIGH, (lba >> 16) as u8);
         outb(COMMAND, 0x20); // READ SECTORS
 
-        if !wait_not_busy() {
-            return Err("ATA read timeout");
-        }
-        let status = inb(STATUS);
-        if status & STATUS_ERR != 0 || status & STATUS_DRQ == 0 {
-            return Err("ATA read error");
-        }
+        wait_phase(true)?;
 
         for word in 0..256 {
             let value = inw(DATA);
             buffer[word * 2] = value as u8;
             buffer[word * 2 + 1] = (value >> 8) as u8;
         }
+        wait_phase(false)?;
     }
     SECTORS_READ.fetch_add(1, Ordering::Relaxed);
     Ok(())
@@ -92,30 +110,21 @@ pub fn write_sector(lba: u32, data: &[u8; 512]) -> Result<(), &'static str> {
             return Err("ATA busy timeout");
         }
         outb(DRIVE_HEAD, 0xE0 | (((lba >> 24) & 0x0F) as u8));
+        settle_bus();
         outb(SECTOR_COUNT, 1);
         outb(LBA_LOW, lba as u8);
         outb(LBA_MID, (lba >> 8) as u8);
         outb(LBA_HIGH, (lba >> 16) as u8);
         outb(COMMAND, 0x30); // WRITE SECTORS
 
-        if !wait_not_busy() {
-            return Err("ATA write timeout");
-        }
-        if inb(STATUS) & STATUS_ERR != 0 {
-            return Err("ATA write error");
-        }
+        wait_phase(true)?;
 
         for word in 0..256 {
             let value = u16::from_le_bytes([data[word * 2], data[word * 2 + 1]]);
             outw(DATA, value);
         }
 
-        if !wait_not_busy() {
-            return Err("ATA write completion timeout");
-        }
-        if inb(STATUS) & STATUS_ERR != 0 {
-            return Err("ATA write failed");
-        }
+        wait_phase(false)?;
     }
     SECTORS_WRITTEN.fetch_add(1, Ordering::Relaxed);
     Ok(())
@@ -131,11 +140,9 @@ pub fn flush_cache() -> Result<(), &'static str> {
     unsafe {
         if !wait_not_busy() { return Err("ATA busy timeout"); }
         outb(DRIVE_HEAD, 0xE0);
+        settle_bus();
         outb(COMMAND, 0xE7); // FLUSH CACHE
-        for _ in 0..4 { inb(0x3F6); } // 400 ns before reading command status
-        if !wait_not_busy() || inb(STATUS) & (STATUS_ERR | 0x20) != 0 {
-            return Err("ATA cache flush failed");
-        }
+        wait_phase(false)?;
     }
     Ok(())
 }

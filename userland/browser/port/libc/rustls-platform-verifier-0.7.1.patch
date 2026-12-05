@@ -1,0 +1,45 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -131,10 +131,10 @@
+-[target.'cfg(target_arch = "wasm32")'.dependencies.webpki]
++[target.'cfg(any(target_arch = "wasm32", target_os = "zenith"))'.dependencies.webpki]
+ version = "0.103"
+ default-features = false
+ package = "rustls-webpki"
+ 
+-[target.'cfg(target_arch = "wasm32")'.dependencies.webpki-root-certs]
++[target.'cfg(any(target_arch = "wasm32", target_os = "zenith"))'.dependencies.webpki-root-certs]
+ version = "1"
+ 
+ [target.'cfg(target_os = "android")'.dependencies.android_logger]
+ version = "0.15"
+--- a/src/verification/mod.rs
++++ b/src/verification/mod.rs
+@@ -2,14 +2,14 @@
+ use std::sync::Arc;
+ 
+ #[cfg(all(
+-    any(unix, target_arch = "wasm32"),
++    any(unix, target_arch = "wasm32", target_os = "zenith"),
+     not(target_os = "android"),
+     not(target_vendor = "apple"),
+ ))]
+ mod others;
+ 
+ #[cfg(all(
+-    any(unix, target_arch = "wasm32"),
++    any(unix, target_arch = "wasm32", target_os = "zenith"),
+     not(target_os = "android"),
+     not(target_vendor = "apple"),
+ ))]
+--- a/src/verification/others.rs
++++ b/src/verification/others.rs
+@@ -109,7 +109,7 @@
+             }
+         }
+ 
+-        #[cfg(target_arch = "wasm32")]
++        #[cfg(any(target_arch = "wasm32", target_os = "zenith"))]
+         {
+             root_store.add_parsable_certificates(
+                 webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned(),

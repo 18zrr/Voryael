@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "stylo-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "stylo-probe"
+path = "main.rs"
+
+# This manifest and its pinned dependency are staged by test_stylo_port.py.
+[dependencies]
+stylo = { path = "../stylo/style" }
+stylo_static_prefs = { path = "../stylo/stylo_static_prefs" }
+linked_list_allocator = "0.10.6"
+url = "2.5"
+
+[profile.release]
+opt-level = 1
+panic = "abort"

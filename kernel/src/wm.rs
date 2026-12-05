@@ -1,4 +1,4 @@
-//! Windows 11-inspired compositing window manager.
+//! Native Zenith UI software compositor.
 //!
 //! A cached wallpaper and a full-screen frame buffer live in normal RAM. Every
 //! dirty frame is composed there (windows, taskbar, Start menu, cursor) and
@@ -23,14 +23,20 @@ use settings::Page;
 pub use context::key as context_key;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::display;
-use crate::browser_bridge as browser;
 use crate::font::{blend, COL_PITCH, GLYPH_HEIGHT, ROW_PITCH};
 use crate::ui_art;
 use zenith_ui::Theme;
+use zenith_ui::geometry::Rect;
+use zenith_ui::{design, motion::{Preset, Transition}};
+mod palette;
+#[cfg(feature = "native-run")]
+mod browser_window;
+#[cfg(feature = "native-run")]
+use crate::native::desktop as native_browser;
+pub use palette::overlay_key;
 use crate::framebuffer as fb;
 use crate::keyboard::{Key, KeyEvent};
 use crate::logo;
@@ -68,12 +74,12 @@ const TASKBAR_LINE: u32 = 0x0038_4A60;
 const TASKBAR_HOVER: u32 = 0x0028_3648;
 const MENU_BG: u32 = Theme::DARK.taskbar;
 const MENU_BORDER: u32 = 0x0039_4C62;
-const MENU_TILE: u32 = 0x001E_2836;
-const MENU_TILE_HOVER: u32 = 0x002B_3849;
+const MENU_TILE: u32 = design::TILE;
+const MENU_TILE_HOVER: u32 = design::HOVER;
 const MENU_TILE_SELECTED: u32 = 0x0032_4A66;
-const SEARCH_BG: u32 = 0x0011_1923;
-const CARD_BG: u32 = 0x0018_2130;
-const CARD_LINE: u32 = 0x0028_3546;
+const SEARCH_BG: u32 = design::WELL;
+const CARD_BG: u32 = design::PANEL;
+const CARD_LINE: u32 = design::LINE;
 const FG: u32 = Theme::DARK.text;
 const MUTED: u32 = Theme::DARK.muted;
 const DIM: u32 = 0x0095_A2BC;
@@ -89,7 +95,6 @@ static DIRTY: AtomicBool = AtomicBool::new(false);
 static LOGGED_OUT: AtomicBool = AtomicBool::new(false);
 static SAFE_MODE: AtomicBool = AtomicBool::new(false);
 static NEXT_FRAME: AtomicU64 = AtomicU64::new(0);
-static NEXT_BROWSER_CHECK: AtomicU64 = AtomicU64::new(0);
 static LAST_CARET: AtomicBool = AtomicBool::new(false);
 static LAST_MINUTE: AtomicU64 = AtomicU64::new(u64::MAX);
 static NEXT_CLOCK_CHECK: AtomicU64 = AtomicU64::new(0);
@@ -109,7 +114,7 @@ impl WindowKind {
     fn title(self) -> &'static str {
         match self {
             WindowKind::Files => "Zenith Explorer",
-            WindowKind::Browser => "Browser - Chromium companion",
+            WindowKind::Browser => "Browser",
             WindowKind::Terminal => "Terminal",
             WindowKind::Monitor => "Zenith Monitor",
             WindowKind::Settings => "Zenith Settings",
@@ -149,11 +154,53 @@ struct Window {
     minimized: bool,
     maximized: bool,
     restore: (i32, i32, usize, usize),
+    motion: Option<BoundsMotion>,
     scroll: usize,
     shortcut_help: bool,
 }
 
 impl Window {
+    fn bounds(&self) -> Rect { Rect::new(self.x,self.y,self.w,self.h) }
+
+    fn set_bounds(&mut self, r: Rect) {
+        (self.x,self.y,self.w,self.h) = (r.x,r.y,r.w,r.h);
+    }
+
+    fn settle(&mut self) {
+        if let Some(motion) = self.motion.take() { self.set_bounds(motion.to); }
+    }
+
+    fn animate_to(&mut self, target: Rect, duration: u64) {
+        if duration == 0 || target == self.bounds() {
+            self.motion = None;
+            self.set_bounds(target);
+            return;
+        }
+        let mut progress = Transition::OFF;
+        progress.advance(true, timer::ticks(), duration);
+        self.motion = Some(BoundsMotion { from: self.bounds(), to: target, progress });
+    }
+
+    fn enter(&mut self, duration: u64) {
+        self.minimized = false;
+        self.settle();
+        let target = self.bounds();
+        self.y += 8;
+        self.animate_to(target,duration);
+    }
+
+    fn sample_bounds(&mut self, now: u64, duration: u64) -> bool {
+        let Some(motion) = &mut self.motion else { return false };
+        let pending = motion.progress.advance(true,now,duration);
+        let t = i64::from(motion.progress.value());
+        let lerp = |a: i32,b: i32| (i64::from(a) + i64::from(b-a)*t/255) as i32;
+        let (a,b) = (motion.from,motion.to);
+        self.set_bounds(Rect::new(lerp(a.x,b.x),lerp(a.y,b.y),
+            lerp(a.w as i32,b.w as i32) as usize,lerp(a.h as i32,b.h as i32) as usize));
+        if !pending { self.motion = None; }
+        pending
+    }
+
     fn max_scroll(self, page: Page) -> usize {
         let content: usize = match self.kind {
             WindowKind::Settings => settings::content_height(&self, page),
@@ -173,6 +220,13 @@ impl Window {
 }
 
 #[derive(Clone, Copy)]
+struct BoundsMotion {
+    from: Rect,
+    to: Rect,
+    progress: Transition,
+}
+
+#[derive(Clone, Copy)]
 struct Drag {
     window: usize,
     offset_x: i32,
@@ -189,6 +243,18 @@ struct Resize {
 }
 
 struct Wm {
+    last_pointer: (i32, i32),
+    frames: u64,
+    cursor_frames: u64,
+    pixels_sent: u64,
+    focus_light: [Transition; MAX_WINDOWS],
+    dock_light: [Transition; TASKBAR_KINDS.len()],
+    start_light: Transition,
+    menu_reveal: Transition,
+    overlay_light: Transition,
+    motion_pending: bool,
+    search: Option<palette::Search>,
+    confirm_action: Option<palette::Confirmation>,
     monitor: monitor::Monitor,
     settings_page: Page,
     confirm_defaults: bool,
@@ -210,6 +276,8 @@ struct Wm {
     dragging: Option<Drag>,
     resizing: Option<Resize>,
     browser_buttons: u8,
+    #[cfg(feature = "native-run")]
+    browser_controls: browser_window::Controls,
     display_input: [u8; CUSTOM_CAPACITY],
     display_input_len: usize,
     display_input_active: bool,
@@ -220,6 +288,18 @@ struct Wm {
 impl Wm {
     const fn new() -> Self {
         Wm {
+            last_pointer: (-1, -1),
+            frames: 0,
+            cursor_frames: 0,
+            pixels_sent: 0,
+            focus_light: [Transition::OFF; MAX_WINDOWS],
+            dock_light: [Transition::OFF; TASKBAR_KINDS.len()],
+            start_light: Transition::OFF,
+            menu_reveal: Transition::OFF,
+            overlay_light: Transition::OFF,
+            motion_pending: false,
+            search: None,
+            confirm_action: None,
             monitor: monitor::Monitor::new(),
             settings_page: Page::System,
             confirm_defaults: false,
@@ -241,6 +321,8 @@ impl Wm {
             dragging: None,
             resizing: None,
             browser_buttons: 0,
+            #[cfg(feature = "native-run")]
+            browser_controls: browser_window::Controls::new(),
             display_input: [0; CUSTOM_CAPACITY],
             display_input_len: 0,
             display_input_active: false,
@@ -251,6 +333,11 @@ impl Wm {
 }
 
 static WM: crate::sync::SpinLock<Wm> = crate::sync::SpinLock::new(Wm::new());
+
+/// Return true if a shell power command must wait for an unsaved editor draft.
+pub fn prompt_for_unsaved_draft() -> bool {
+    WM.lock().prompt_for_unsaved_draft()
+}
 
 /// Open quick settings and notification history.
 pub fn open_control() {
@@ -292,33 +379,6 @@ pub enum Action {
 // Small geometry and drawing helpers
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
-struct Rect {
-    x: i32,
-    y: i32,
-    w: usize,
-    h: usize,
-}
-
-impl Rect {
-    const fn new(x: i32, y: i32, w: usize, h: usize) -> Self {
-        Rect { x, y, w, h }
-    }
-
-    fn contains(&self, x: i32, y: i32) -> bool {
-        self.w != 0
-            && self.h != 0
-            && x >= self.x
-            && y >= self.y
-            && x < self.x + self.w as i32
-            && y < self.y + self.h as i32
-    }
-
-    fn right(&self) -> i32 {
-        self.x + self.w as i32
-    }
-}
-
 fn fill(
     frame: &mut [u32],
     stride: usize,
@@ -341,9 +401,7 @@ fn fill(
     }
     for row in y0..y1 {
         let start = row * stride;
-        for column in x0..x1 {
-            frame[start + column] = color;
-        }
+        frame[start + x0..start + x1].fill(color);
     }
 }
 
@@ -358,79 +416,8 @@ fn rounded_rect(
     radius: usize,
     color: u32,
 ) {
-    if w == 0 || h == 0 {
-        return;
-    }
-    let r = radius.min(w / 2).min(h / 2);
-    if r == 0 {
-        fill(frame, stride, height, x, y, w, h, color);
-        return;
-    }
-
-    // Straight bands: the middle spans the full width, while the top and
-    // bottom strips stop short of the rounded corners.
-    fill(
-        frame,
-        stride,
-        height,
-        x,
-        y + r as i32,
-        w,
-        h.saturating_sub(r * 2),
-        color,
-    );
-    let middle_w = w.saturating_sub(r * 2);
-    if middle_w > 0 {
-        fill(frame, stride, height, x + r as i32, y, middle_w, r, color);
-        fill(
-            frame,
-            stride,
-            height,
-            x + r as i32,
-            y + (h - r) as i32,
-            middle_w,
-            r,
-            color,
-        );
-    }
-
-    // Corner blocks with one-pixel coverage anti-aliasing. Pixel centres are
-    // measured against the corner circle, then the colour is blended by the
-    // fraction of the pixel that falls inside the shape. Integer square roots
-    // keep the kernel free of floating-point support.
-    for (corner_x, corner_y, right, bottom) in [
-        (x, y, false, false),
-        (x + (w - r) as i32, y, true, false),
-        (x, y + (h - r) as i32, false, true),
-        (x + (w - r) as i32, y + (h - r) as i32, true, true),
-    ] {
-        for dy in 0..r {
-            let py = corner_y + dy as i32;
-            if py < 0 || py as usize >= height {
-                continue;
-            }
-            let fy = (2 * if bottom { dy } else { r - 1 - dy } + 1) as i64;
-            for dx in 0..r {
-                let px = corner_x + dx as i32;
-                if px < 0 || px as usize >= stride {
-                    continue;
-                }
-                let fx = (2 * if right { dx } else { r - 1 - dx } + 1) as i64;
-                let distance = isqrt(((fx * fx + fy * fy) as u64) << 8) as i64;
-                let alpha = ((((2 * r as i64 + 1) * 16) - distance) * 255 / 32)
-                    .clamp(0, 255) as u8;
-                if alpha == 0 {
-                    continue;
-                }
-                let index = py as usize * stride + px as usize;
-                if alpha >= 254 {
-                    frame[index] = color;
-                } else {
-                    frame[index] = blend(frame[index], color, alpha);
-                }
-            }
-        }
-    }
+    let size = frame.len().min(stride.saturating_mul(height));
+    zenith_ui::paint::rounded(&mut frame[..size], stride, Rect::new(x,y,w,h), radius, color);
 }
 
 /// Feather the rounded silhouette, skipping pixels that the window will cover.
@@ -463,20 +450,6 @@ fn soft_shadow(
             for px in outer.clone() { shade(px); }
         }
     }
-}
-
-/// Integer square root, used by the rounded-rectangle coverage calculation.
-fn isqrt(value: u64) -> u64 {
-    if value == 0 {
-        return 0;
-    }
-    let mut x = value;
-    let mut y = (x + 1) / 2;
-    while y < x {
-        x = y;
-        y = (x + value / x) / 2;
-    }
-    x
 }
 
 fn put(frame: &mut [u32], stride: usize, height: usize, x: i32, y: i32, color: u32) {
@@ -688,7 +661,7 @@ pub fn init() {
         let _ = display::set_mode(prefs.width as usize, prefs.height as usize);
     }
     let (width, height) = fb::dimensions();
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || width.saturating_mul(height) > MAX_SURFACE_PIXELS {
         return;
     }
 
@@ -703,17 +676,26 @@ pub fn init() {
     wm.prefs = prefs;
     wm.files.restore_view(prefs.explorer);
     wm.accent = ACCENTS[prefs.accent as usize];
-    wm.wallpaper = vec![0u32; MAX_SURFACE_PIXELS];
-    fill_wallpaper(&mut wm.wallpaper, width, height, prefs.gradient);
-    wm.frame = vec![0u32; MAX_SURFACE_PIXELS];
+    // Reserve the largest supported mode before enabling live switching.
+    // On failure leave the serial shell usable without a partial compositor.
+    if wm.wallpaper.try_reserve_exact(MAX_SURFACE_PIXELS).is_err()
+        || wm.frame.try_reserve_exact(MAX_SURFACE_PIXELS).is_err()
+        || wm.presented.try_reserve_exact(MAX_SURFACE_PIXELS).is_err() {
+        wm.wallpaper = Vec::new();
+        wm.frame = Vec::new();
+        wm.presented = Vec::new();
+        diagnostics::serial_puts("[wm] insufficient memory for compositor\n");
+        return;
+    }
+    wm.wallpaper.resize(MAX_SURFACE_PIXELS, 0);
+    fill_wallpaper(&mut wm.wallpaper, width, height, prefs.wallpaper);
+    wm.frame.resize(MAX_SURFACE_PIXELS, 0);
     let pixels = width.saturating_mul(height);
     let wallpaper = mem::take(&mut wm.wallpaper);
     wm.frame[..pixels].copy_from_slice(&wallpaper[..pixels]);
     wm.wallpaper = wallpaper;
     // Keep the capacity but start empty, so the first composite is a full
     // present; the damage path then compares only the active viewport.
-    wm.presented = vec![0u32; MAX_SURFACE_PIXELS];
-    wm.presented.clear();
     wm.initialized = true;
     wm.open_window(WindowKind::Terminal);
     drop(wm);
@@ -789,8 +771,8 @@ fn on_display_change(width: usize, height: usize) {
     }
     wm.width = width;
     wm.height = height;
-    let gradient = wm.prefs.gradient;
-    fill_wallpaper(&mut wm.wallpaper, width, height, gradient);
+    let artwork = wm.prefs.wallpaper;
+    fill_wallpaper(&mut wm.wallpaper, width, height, artwork);
     let wallpaper = mem::take(&mut wm.wallpaper);
     wm.frame[..pixels].copy_from_slice(&wallpaper[..pixels]);
     wm.wallpaper = wallpaper;
@@ -801,6 +783,7 @@ fn on_display_change(width: usize, height: usize) {
         let Some(window) = slot else {
             continue;
         };
+        window.settle();
         if window.maximized {
             window.x = 8;
             window.y = 8;
@@ -926,13 +909,16 @@ pub fn tick() {
             invalidate();
         }
     }
-    if now >= NEXT_BROWSER_CHECK.load(Ordering::Relaxed) {
-        NEXT_BROWSER_CHECK.store(now + 4, Ordering::Relaxed);
-        if browser::changed() {
-            let wm = WM.lock();
-            if wm.find(WindowKind::Browser).and_then(|i| wm.windows[i]).is_some_and(|w| !w.minimized) {
-                invalidate();
-            }
+    #[cfg(feature = "native-run")]
+    if native_browser::bundled() {
+        let wm = WM.lock();
+        if let Some(i) = wm.find(WindowKind::Browser) {
+            let w = wm.windows[i].unwrap();
+            let r = browser_window::viewport(&w);
+            native_browser::configure(r.w, r.h, wm.top_visible() == Some(i) && !w.minimized,
+                                      wm.motion_duration() == 0);
+            drop(wm);
+            native_browser::tick();
         }
     }
     let caret_phase = terminal_focused() && (now / 25) % 2 == 0;
@@ -955,13 +941,17 @@ pub fn tick() {
         }
     }
 
-    if !DIRTY.load(Ordering::Acquire) {
-        return;
-    }
-    if now < NEXT_FRAME.load(Ordering::Relaxed) {
-        return;
-    }
-    NEXT_FRAME.store(now + 1, Ordering::Relaxed);
+    let wm = WM.lock();
+    if !DIRTY.load(Ordering::Acquire) && !wm.motion_pending && mouse::position() == wm.last_pointer { return; }
+    // Fractional deadlines preserve a 60 Hz target on a 100 Hz clock.
+    // Never queue missed frames: sample the current time on the next paint.
+    let now_scaled = now * 60;
+    let deadline = NEXT_FRAME.load(Ordering::Relaxed);
+    if now_scaled < deadline { return; }
+    let interval = 6000 / wm.prefs.preset.fps();
+    NEXT_FRAME.store(if now_scaled >= deadline + interval { now_scaled + interval }
+        else { deadline + interval }, Ordering::Relaxed);
+    drop(wm);
     render();
 }
 
@@ -987,13 +977,10 @@ pub fn shortcut_help_key(event: KeyEvent) -> bool {
 
 /// Toggle the Start menu.
 pub fn toggle_menu() {
-    if LOGGED_OUT.load(Ordering::Acquire) { return; }
-    if !initialized() {
-        return;
+    let mut wm = WM.lock();
+    if wm.initialized && !LOGGED_OUT.load(Ordering::Acquire) {
+        wm.toggle_menu();
     }
-    start_menu::toggle();
-    WM.lock().context = None;
-    invalidate();
 }
 
 /// Keyboard handling while the Start menu is open. Returns an action that must
@@ -1034,7 +1021,7 @@ pub fn menu_key(event: KeyEvent) -> Action {
         }
         Key::Up | Key::Down | Key::Left | Key::Right => {
             let wm = WM.lock();
-            let layout = MenuLayout::new(wm.width, wm.height);
+            let layout = wm.menu_layout();
             let step = match event.key {
                 Key::Up => -(layout.cols as isize),
                 Key::Down => layout.cols as isize,
@@ -1072,8 +1059,8 @@ pub fn cycle_window(reverse: bool) {
     let start = wm.top_visible().unwrap_or(if reverse { 0 } else { MAX_WINDOWS - 1 });
     for step in 1..=MAX_WINDOWS {
         let i = (start + if reverse { MAX_WINDOWS - step } else { step }) % MAX_WINDOWS;
-        if let Some(w) = wm.windows[i].as_mut() {
-            w.minimized = false;
+        if wm.windows[i].is_some() {
+            wm.restore_window(i);
             wm.focus_index(i);
             wm.dragging = None;
             wm.resizing = None;
@@ -1083,29 +1070,6 @@ pub fn cycle_window(reverse: bool) {
     }
 }
 
-/// Raise and focus the terminal window. Returns false when no terminal exists.
-pub fn focus_terminal() -> bool {
-    let mut wm = WM.lock();
-    if !wm.initialized {
-        return false;
-    }
-    let Some(index) = wm.find(WindowKind::Terminal) else {
-        wm.open_window(WindowKind::Terminal);
-        return true;
-    };
-    if let Some(window) = wm.windows[index] {
-        if window.minimized {
-            let mut window = window;
-            window.minimized = false;
-            wm.windows[index] = Some(window);
-        }
-    }
-    wm.focus_index(index);
-    drop(wm);
-    invalidate();
-    true
-}
-
 /// True when the terminal is the topmost visible window, so typed characters
 /// belong to the shell.
 pub fn terminal_focused() -> bool {
@@ -1113,6 +1077,7 @@ pub fn terminal_focused() -> bool {
     if !wm.initialized {
         return true;
     }
+    if wm.search.is_some() || wm.confirm_action.is_some() || start_menu::is_open() { return false; }
     match wm.top_visible() {
         Some(index) => wm
             .windows
@@ -1134,10 +1099,17 @@ pub fn open_browser() {
     }
 }
 
-pub fn browser_key(event: KeyEvent) -> bool {
-    let wm = WM.lock();
+pub fn browser_key(_event: KeyEvent) -> bool {
+    #[allow(unused_mut)]
+    let mut wm = WM.lock();
     if wm.top_visible().and_then(|i| wm.windows[i]).is_some_and(|w| w.kind == WindowKind::Browser) {
-        browser::key(event);
+        #[cfg(feature = "native-run")]
+        if native_browser::bundled() {
+            if !start_menu::is_open() && wm.search.is_none() && wm.confirm_action.is_none() {
+                wm.browser_controls.key(_event);
+            }
+            return true;
+        }
         true
     } else {
         false
@@ -1169,6 +1141,10 @@ pub fn pump() -> Action {
 
     let mut action = Action::None;
     while let Some(event) = mouse::take_event() {
+        if let Some(result) = wm.overlay_pointer(event) {
+            if result != Action::None { return result; }
+            continue;
+        }
         if event.kind == mouse::EVENT_BUTTON_DOWN
             && !(event.button == mouse::BUTTON_LEFT && !start_menu::is_open() && wm.context.is_none()
                 && matches!(wm.hit_test(event.x,event.y), Hit::Body(i)
@@ -1201,7 +1177,6 @@ pub fn pump() -> Action {
         match event.kind {
             mouse::EVENT_MOVE => {
                 wm.handle_move(event.x, event.y);
-                invalidate();
             }
             mouse::EVENT_BUTTON_DOWN if event.button == mouse::BUTTON_LEFT => {
                 action = wm.handle_click(event.x, event.y);
@@ -1217,8 +1192,8 @@ pub fn pump() -> Action {
             mouse::EVENT_WHEEL => {
                 if wm.context.is_some() { continue; }
                 if start_menu::is_open() {
-                    let menu = MenuLayout::new(wm.width, wm.height);
-                    if menu.grid.contains(event.x, event.y)
+                    let menu = wm.menu_layout();
+                    if event.y < menu.clip_bottom && menu.grid.contains(event.x, event.y)
                         && start_menu::scroll(event.scroll, menu.cols, menu.rows, menu.count) {
                         invalidate();
                     }
@@ -1264,7 +1239,7 @@ fn activate_selected() -> Action {
 // ---------------------------------------------------------------------------
 
 fn render() {
-    DIRTY.store(false, Ordering::Release);
+    let dirty = DIRTY.swap(false, Ordering::AcqRel);
 
     let mut wm = WM.lock();
     if !wm.initialized {
@@ -1279,65 +1254,157 @@ fn render() {
         return;
     }
 
-    frame[..pixels].copy_from_slice(&wm.wallpaper[..pixels]);
-
     let (mouse_x, mouse_y) = mouse::position();
-    if LOGGED_OUT.load(Ordering::Acquire) {
-        let cx = stride as i32 / 2;
-        let cy = height as i32 / 2;
-        rounded_rect(&mut frame, stride, height, cx-211, cy-137, 422, 247, 24, BORDER_ACTIVE);
-        rounded_rect(&mut frame, stride, height, cx-210, cy-136, 420, 245, 23, WINDOW_BG);
-        logo::draw(&mut frame,stride,height,cx-26,cy-126,52);
-        draw_text_centered(&mut frame, stride, height, cx, cy-70, "Welcome to Zenith", FG);
-        draw_text_centered(&mut frame, stride, height, cx, cy-30, "Workspace closed. Ready for a fresh start.", MUTED);
-        let r = welcome_button(stride, height);
-        rounded_rect(&mut frame, stride, height, r.x, r.y, r.w, r.h, 16, wm.accent);
-        draw_text_centered(&mut frame, stride, height, cx, r.y+12, "Enter workspace", WINDOW_BG);
-    } else {
-    wm.draw_windows(&mut frame, mouse_x, mouse_y);
-    wm.draw_taskbar(&mut frame, mouse_x, mouse_y);
-    if start_menu::is_open() {
-        wm.draw_start_menu(&mut frame, mouse_x, mouse_y);
-    }
-    wm.draw_context(&mut frame, mouse_x, mouse_y);
-    }
-    draw_cursor(&mut frame, wm.width, wm.height, mouse_x, mouse_y);
-
     let full = fb::take_display_changed() || wm.presented.len() != pixels;
-    if full {
-        fb::present(&frame[..pixels]);
-        wm.presented.clear();
-        wm.presented.extend_from_slice(&frame[..pixels]);
-    } else {
-        // Present and remember contiguous runs of changed rows. Idle frames
-        // therefore leave VRAM untouched, while a moving cursor costs only the
-        // rows it crosses.
-        let mut y = 0usize;
-        while y < height {
-            let start = y * stride;
-            let end = start + stride;
-            if frame[start..end] == wm.presented[start..end] {
-                y += 1;
-                continue;
-            }
-            let run_start = y;
-            y += 1;
-            while y < height {
-                let row = y * stride;
-                if frame[row..row + stride] == wm.presented[row..row + stride] {
-                    break;
-                }
-                y += 1;
-            }
-            fb::present_rows(&frame, run_start, y);
-            let range = run_start * stride..y * stride;
-            wm.presented[range.clone()].copy_from_slice(&frame[range]);
+    let old = cursor_rect(stride, height, wm.last_pointer);
+    let new = cursor_rect(stride, height, (mouse_x, mouse_y));
+    let was_animating = wm.motion_pending;
+    wm.advance_motion(mouse_x, mouse_y);
+    let scene = full || dirty || was_animating || wm.motion_pending
+        || wm.pointer_changes_scene(wm.last_pointer, (mouse_x, mouse_y));
+    let sent = if scene {
+        let surface = &mut frame[..pixels];
+        wm.draw_scene(surface, mouse_x, mouse_y);
+        // Include the pointer in the same present as the scene. Keep a tiny
+        // underlay so the retained RAM scene is again cursor-free afterwards.
+        let mut underlay = [0; CURSOR_W * CURSOR_ROWS.len()];
+        for (i,y) in (new.y..new.bottom()).enumerate() {
+            let p = y as usize * stride + new.x as usize;
+            underlay[i*CURSOR_W..i*CURSOR_W+new.w].copy_from_slice(&surface[p..p+new.w]);
         }
-    }
+        draw_cursor(surface, stride, height, new);
+        let sent = wm.present_scene(surface, full);
+        for (i,y) in (new.y..new.bottom()).enumerate() {
+            let p = y as usize * stride + new.x as usize;
+            surface[p..p+new.w].copy_from_slice(&underlay[i*CURSOR_W..i*CURSOR_W+new.w]);
+        }
+        sent
+    } else {
+        old.copy(&frame, &mut wm.presented, stride);
+        draw_cursor(&mut wm.presented, stride, height, new);
+        fb::present_rect(&wm.presented, old);
+        fb::present_rect(&wm.presented, new);
+        wm.cursor_frames += 1;
+        old.w * old.h + new.w * new.h
+    };
+    wm.frames += 1;
+    wm.pixels_sent += sent as u64;
+    wm.last_pointer = (mouse_x, mouse_y);
     wm.frame = frame;
 }
 
+/// Cumulative compositor work. Snapshot before printing into the terminal.
+pub fn frame_stats() -> (u64, u64, u64, u64) {
+    let wm = WM.lock();
+    (timer::ticks(), wm.frames, wm.cursor_frames, wm.pixels_sent)
+}
+
 impl Wm {
+    fn toggle_menu(&mut self) {
+        self.search = None;
+        self.context = None;
+        self.dragging = None;
+        self.resizing = None;
+        start_menu::toggle();
+        invalidate();
+    }
+
+    fn menu_layout(&self) -> MenuLayout {
+        MenuLayout::new(self.width, self.height, self.menu_reveal.value())
+    }
+
+    fn draw_scene(&self, frame: &mut [u32], mx: i32, my: i32) {
+        let (w,h) = (self.width,self.height);
+        frame.copy_from_slice(&self.wallpaper[..w*h]);
+        if LOGGED_OUT.load(Ordering::Acquire) {
+            let (cx,cy) = (w as i32/2,h as i32/2);
+            zenith_ui::paint::panel(frame,w,Rect::new(cx-211,cy-137,422,247),24,BORDER_ACTIVE,WINDOW_BG);
+            logo::draw(frame,w,h,cx-26,cy-126,52);
+            draw_text_centered(frame,w,h,cx,cy-70,"Welcome to Zenith",FG);
+            draw_text_centered(frame,w,h,cx,cy-30,"Workspace closed. Ready for a fresh start.",MUTED);
+            let r = welcome_button(w,h);
+            rounded_rect(frame,w,h,r.x,r.y,r.w,r.h,16,self.accent);
+            draw_text_centered(frame,w,h,cx,r.y+12,"Enter workspace",WINDOW_BG);
+            return;
+        }
+        self.draw_windows(frame,mx,my);
+        self.draw_taskbar(frame,mx,my);
+        if self.menu_reveal.value() != 0 { self.draw_start_menu(frame,mx,my); }
+        self.draw_context(frame,mx,my);
+        self.draw_overlay(frame,mx,my);
+    }
+
+    fn present_scene(&mut self, frame: &[u32], full: bool) -> usize {
+        if full {
+            fb::present(frame);
+            self.presented.clear();
+            self.presented.extend_from_slice(frame);
+            return frame.len();
+        }
+        let mut sent = 0;
+        let rows = frame.chunks_exact(self.width).zip(self.presented.chunks_exact_mut(self.width));
+        for (y,(src,dst)) in rows.enumerate() {
+            if src == dst { continue; }
+            // Trim equal blocks from both ends of a changed scanline.
+            let left = src.chunks(32).zip(dst.chunks(32)).take_while(|(a,b)| a == b).count()*32;
+            let tail = src[left..].rchunks(32).zip(dst[left..].rchunks(32))
+                .take_while(|(a,b)| a == b).count()*32;
+            let end = self.width - tail;
+            dst[left..end].copy_from_slice(&src[left..end]);
+            fb::present_rect(frame,Rect::new(left as i32,y as i32,end-left,1));
+            sent += end-left;
+        }
+        sent
+    }
+
+    fn advance_motion(&mut self, x: i32, y: i32) {
+        let now = timer::ticks();
+        let duration = self.motion_duration();
+        let active = self.top_visible();
+        let layout = TaskbarLayout::new(self.width, self.height);
+        let overlay = self.search.is_some() || self.confirm_action.is_some();
+        self.motion_pending = self.overlay_light.advance(overlay, now, duration) && overlay;
+        let menu = start_menu::is_open();
+        let menu_duration = if overlay || self.context.is_some() { 0 } else { duration };
+        self.motion_pending |= self.menu_reveal.advance(menu, now, menu_duration);
+        self.motion_pending |= self.start_light.advance(menu || layout.start.contains(x, y), now, duration);
+        for (i, light) in self.focus_light.iter_mut().enumerate() {
+            self.motion_pending |= light.advance(active == Some(i), now, duration);
+        }
+        for w in self.windows.iter_mut().flatten() {
+            self.motion_pending |= w.sample_bounds(now,duration);
+        }
+        for (light, rect) in self.dock_light.iter_mut().zip(layout.apps) {
+            self.motion_pending |= light.advance(rect.contains(x, y), now, duration);
+        }
+    }
+
+    fn shadows(&self) -> bool {
+        !safe_mode() && self.prefs.preset != Preset::Economy
+    }
+
+    fn motion_duration(&self) -> u64 {
+        self.prefs.preset.duration(self.prefs.reduced_motion || safe_mode())
+    }
+
+    fn restore_window(&mut self, i: usize) {
+        let duration = self.motion_duration();
+        if let Some(w) = &mut self.windows[i] {
+            if w.minimized { w.enter(duration); }
+        }
+    }
+
+    fn pointer_changes_scene(&self, old: (i32, i32), new: (i32, i32)) -> bool {
+        if old == new { return false; }
+        if self.context.is_some() || self.search.is_some() || self.confirm_action.is_some() || start_menu::is_open() { return true; }
+        let passive = |(x,y)| match self.hit_test(x,y) {
+            Hit::Desktop | Hit::Titlebar(_) | Hit::Resize(_) => true,
+            Hit::Body(i) => self.windows[i].is_some_and(|w| matches!(w.kind,
+                WindowKind::Terminal | WindowKind::About | WindowKind::Monitor)),
+            _ => false,
+        };
+        !(passive(old) && passive(new))
+    }
     fn save_explorer_view(&mut self) {
         let view = self.files.view();
         if self.prefs.explorer != view {
@@ -1358,14 +1425,33 @@ impl Wm {
 
     fn session_action(&mut self, index: usize) -> Action {
         start_menu::close();
+        self.confirm_action = Some(palette::Confirmation::Session(index));
         invalidate();
-        if self.files.dirty() {
-            self.files.request_close(false);
-            self.open_window(WindowKind::Files);
+        Action::None
+    }
+
+    fn prompt_for_unsaved_draft(&mut self) -> bool {
+        if !self.files.dirty() {
+            return false;
+        }
+        self.files.request_close(false);
+        self.open_window(WindowKind::Files);
+        invalidate();
+        true
+    }
+
+    fn finish_session(&mut self, index: usize) -> Action {
+        invalidate();
+        if self.prompt_for_unsaved_draft() {
             return Action::None; // Finish the draft, then retry the session action.
         }
         match index {
             0 => {
+                #[cfg(feature = "native-run")]
+                if native_browser::bundled() {
+                    native_browser::close();
+                    self.browser_controls = browser_window::Controls::new();
+                }
                 self.windows = [None; MAX_WINDOWS];
                 self.order_len = 0;
                 self.files = files::Files::new();
@@ -1432,10 +1518,7 @@ impl Wm {
 
     fn open_window(&mut self, kind: WindowKind) {
         if let Some(index) = self.find(kind) {
-            if let Some(mut window) = self.windows[index] {
-                window.minimized = false;
-                self.windows[index] = Some(window);
-            }
+            self.restore_window(index);
             self.focus_index(index);
             invalidate();
             return;
@@ -1443,7 +1526,11 @@ impl Wm {
         let Some(slot) = self.windows.iter().position(|window| window.is_none()) else {
             return;
         };
-        let window = self.default_window(kind);
+        let mut window = self.default_window(kind);
+        #[cfg(feature = "native-run")]
+        if kind == WindowKind::Browser && native_browser::bundled() { native_browser::open(); }
+        window.enter(self.motion_duration());
+        self.focus_light[slot] = Transition::OFF;
         self.windows[slot] = Some(window);
         if self.order_len < MAX_WINDOWS {
             self.order[self.order_len] = slot;
@@ -1455,6 +1542,12 @@ impl Wm {
 
     fn close_window(&mut self, index: usize) {
         let was_focused = self.top_visible() == Some(index);
+        #[cfg(feature = "native-run")]
+        if self.windows[index].is_some_and(|w| w.kind == WindowKind::Browser) && native_browser::bundled() {
+            native_browser::close();
+            self.browser_buttons = 0;
+            self.browser_controls = browser_window::Controls::new();
+        }
         if self.windows[index].is_some_and(|w| w.kind == WindowKind::Files)
             && !self.files.request_close(true) {
             self.focus_index(index);
@@ -1489,8 +1582,8 @@ impl Wm {
         let available_h = self.height.saturating_sub(TASKBAR_H);
         let (w, h) = match kind {
             WindowKind::Browser => (
-                (browser::WIDTH + 4).min(self.width.saturating_sub(24)),
-                (browser::HEIGHT + TITLEBAR_H + 4).min(available_h.saturating_sub(16)),
+                964.min(self.width.saturating_sub(24)),
+                (600 + TITLEBAR_H + 4).min(available_h.saturating_sub(16)),
             ),
             WindowKind::Terminal => (
                 760usize.min(self.width.saturating_sub(120)).max(360),
@@ -1532,6 +1625,7 @@ impl Wm {
             minimized: false,
             maximized: false,
             restore: (x, y, w, h),
+            motion: None,
             scroll: 0,
             shortcut_help: false,
         }
@@ -1575,43 +1669,14 @@ impl Wm {
         invalidate();
     }
 
-    fn browser_pointer(&mut self, event: mouse::MouseEvent) -> bool {
-        if self.dragging.is_some() || self.resizing.is_some() { return false; }
-        let Some(index) = self.find(WindowKind::Browser) else { return false };
-        let window = self.windows[index].unwrap();
-        let rect = browser_view(&window);
-        if self.browser_buttons == 0 && (!rect.contains(event.x, event.y)
-            || !matches!(self.hit_test(event.x, event.y), Hit::Body(i) if i == index)
-            || start_menu::is_open()) { return false; }
-        let x = ((event.x - rect.x).clamp(0, rect.w as i32 - 1) as usize) * browser::WIDTH / rect.w;
-        let y = ((event.y - rect.y).clamp(0, rect.h as i32 - 1) as usize) * browser::HEIGHT / rect.h;
-        let button = match event.button {
-            mouse::BUTTON_LEFT => 1, mouse::BUTTON_MIDDLE => 2, mouse::BUTTON_RIGHT => 3,
-            mouse::BUTTON_BACK => 8, mouse::BUTTON_FORWARD => 9, _ => 0,
-        };
-        match event.kind {
-            mouse::EVENT_MOVE => browser::pointer(2, 0, x, y),
-            mouse::EVENT_BUTTON_DOWN => {
-                self.focus_index(index);
-                self.browser_buttons |= event.button;
-                browser::pointer(3, button, x, y);
+    fn browser_pointer(&mut self, _event: mouse::MouseEvent) -> bool {
+        #[cfg(feature = "native-run")]
+        if native_browser::bundled() && self.dragging.is_none() && self.resizing.is_none() {
+            if let Some(i) = self.find(WindowKind::Browser) {
+                return self.native_browser_pointer(i, self.windows[i].unwrap(), _event);
             }
-            mouse::EVENT_BUTTON_UP => {
-                self.browser_buttons &= !event.button;
-                browser::pointer(4, button, x, y);
-            }
-            mouse::EVENT_WHEEL | mouse::EVENT_PAN => {
-                let button = if event.kind == mouse::EVENT_PAN {
-                    if event.scroll > 0 { 7 } else { 6 }
-                } else if event.scroll > 0 { 4 } else { 5 };
-                for _ in 0..event.scroll.unsigned_abs().min(8) {
-                    browser::pointer(5, button, x, y);
-                }
-            }
-            _ => return false,
         }
-        invalidate();
-        true
+        false
     }
 
     fn handle_click(&mut self, x: i32, y: i32) -> Action {
@@ -1658,10 +1723,7 @@ impl Wm {
                 if let Some(index) = self.find(kind) {
                     let window = self.windows[index].unwrap();
                     if window.minimized {
-                        if let Some(mut window) = self.windows[index] {
-                            window.minimized = false;
-                            self.windows[index] = Some(window);
-                        }
+                        self.restore_window(index);
                         self.focus_index(index);
                     } else if self.top_visible() == Some(index) {
                         if let Some(mut window) = self.windows[index] {
@@ -1680,6 +1742,9 @@ impl Wm {
             }
             Hit::Titlebar(index) => {
                 self.focus_index(index);
+                if let Some(w) = &mut self.windows[index] {
+                    if !w.maximized { w.motion = None; } // Drag from the displayed position.
+                }
                 if let Some(window) = self.windows[index] {
                     if window.maximized {
                         self.dragging = None;
@@ -1705,6 +1770,8 @@ impl Wm {
             }
             Hit::Maximize(index) => {
                 if let Some(mut window) = self.windows[index] {
+                    let current = window.bounds();
+                    window.settle();
                     if window.maximized {
                         let (rx, ry, rw, rh) = window.restore;
                         window.x = rx;
@@ -1720,6 +1787,9 @@ impl Wm {
                         window.h = self.height.saturating_sub(TASKBAR_H + 16);
                         window.maximized = true;
                     }
+                    let target = window.bounds();
+                    window.set_bounds(current);
+                    window.animate_to(target,self.motion_duration());
                     self.windows[index] = Some(window);
                 }
                 self.dragging = None;
@@ -1728,6 +1798,7 @@ impl Wm {
             Hit::Close(index) => self.close_window(index),
             Hit::Resize(index) => {
                 self.focus_index(index);
+                if let Some(w) = &mut self.windows[index] { w.motion = None; }
                 if let Some(window) = self.windows[index] {
                     self.resizing = Some(Resize {
                         window: index,
@@ -1756,6 +1827,8 @@ impl Wm {
                     }
                     if w.kind == WindowKind::Files {
                         self.files.click(&w,x,y);
+                        #[cfg(feature = "native-run")]
+                        self.open_selected_document();
                         self.save_explorer_view();
                     }
                     let content_y = y + w.offset(self.settings_page);
@@ -1787,6 +1860,7 @@ impl Wm {
                 invalidate();
             }
             Hit::ConfirmDefaults => self.restore_defaults(),
+            Hit::Motion(index) => self.change_motion(index),
             Hit::Swatch(swatch) => {
                 self.accent = ACCENTS[swatch.min(ACCENTS.len() - 1)];
                 self.prefs.accent = swatch as u8;
@@ -1794,8 +1868,8 @@ impl Wm {
                 invalidate();
             }
             Hit::Wallpaper => {
-                self.prefs.gradient = !self.prefs.gradient;
-                fill_wallpaper(&mut self.wallpaper, self.width, self.height, self.prefs.gradient);
+                self.prefs.wallpaper = self.prefs.wallpaper.next();
+                fill_wallpaper(&mut self.wallpaper, self.width, self.height, self.prefs.wallpaper);
                 self.save_preferences();
                 invalidate();
             }
@@ -1876,8 +1950,8 @@ impl Wm {
 
     fn hit_test(&self, x: i32, y: i32) -> Hit {
         if start_menu::is_open() {
-            let menu = MenuLayout::new(self.width, self.height);
-            if menu.panel.contains(x, y) {
+            let menu = self.menu_layout();
+            if y < menu.clip_bottom && menu.panel.contains(x, y) {
                 for (index, rect) in menu.session.iter().enumerate() {
                     if rect.contains(x, y) { return Hit::Session(index); }
                 }
@@ -1947,6 +2021,9 @@ impl Wm {
                         if self.confirm_defaults {
                             return if confirm.contains(x,y) { Hit::ConfirmDefaults } else { Hit::Body(index) };
                         }
+                        if let Some(i) = motion_buttons(&content).iter().position(|r| r.contains(x, y)) {
+                            return Hit::Motion(i);
+                        }
                         if wallpaper_button(&content).contains(x,y) { return Hit::Wallpaper; }
                         if let Some(swatch) = settings_swatch_at(&content, x, y) {
                             return Hit::Swatch(swatch);
@@ -2002,12 +2079,13 @@ impl Wm {
 
         // Drop shadow, border and surfaces. A perimeter shadow keeps the
         // wallpaper visible around the window instead of painting a black slab.
-        if !window.maximized && !safe_mode() {
+        if !window.maximized && self.shadows() {
             soft_shadow(frame, stride, height, x, y, w, h);
         }
-        let border = if active { blend(BORDER_ACTIVE,self.accent,80) } else { BORDER_IDLE };
+        let light = self.find(window.kind).map_or(0, |i| self.focus_light[i].value());
+        let border = blend(BORDER_IDLE, blend(BORDER_ACTIVE, self.accent, 80), light);
         rounded_rect(frame, stride, height, x, y, w, h, 12, border);
-        let title_bg = if active { TITLE_ACTIVE } else { TITLE_IDLE };
+        let title_bg = blend(TITLE_IDLE, TITLE_ACTIVE, light);
         rounded_rect(frame, stride, height, x + 1, y + 1, w - 2, h - 2, 11, title_bg);
         rounded_rect(
             frame,
@@ -2051,16 +2129,16 @@ impl Wm {
             1,
             0x0032_4258,
         );
-        if active {
+        if light > 0 {
             fill(
                 frame,
                 stride,
                 height,
                 x + 14,
                 y,
-                w.saturating_sub(28),
+                12 + 80 * usize::from(light) / 255,
                 2,
-                self.accent,
+                blend(border, self.accent, light),
             );
         }
 
@@ -2163,13 +2241,15 @@ impl Wm {
             return;
         }
         match window.kind {
-            WindowKind::Files => self.files.draw(frame,stride,height,window),
+            WindowKind::Files => self.files.draw(frame,stride,height,window,self.accent),
             WindowKind::Browser => {
-                let r = browser_view(window);
-                if !browser::draw(frame, stride, height, r.x, r.y, r.w, r.h) {
-                    draw_text(frame, stride, height, x + 16, y + 60, x + w as i32 - 8,
-                        "Start the VM with python3 tools/run_browser.py", FG);
+                #[cfg(feature = "native-run")]
+                if native_browser::bundled() {
+                    self.browser_controls.draw(frame, stride, height, window);
+                    return;
                 }
+                draw_text(frame, stride, height, x + 16, y + 60, x + w as i32 - 8,
+                    "Browser is available on the graphical Live ISO.", FG);
             }
             WindowKind::Terminal => self.draw_terminal(frame, window, active),
             WindowKind::Monitor | WindowKind::Settings | WindowKind::About | WindowKind::Control => {
@@ -2329,18 +2409,7 @@ impl Wm {
     ) {
         let stride = self.width;
         let height = frame.len() / stride;
-        rounded_rect(frame, stride, height, x, y, w, h, 12, CARD_LINE);
-        rounded_rect(
-            frame,
-            stride,
-            height,
-            x + 1,
-            y + 1,
-            w.saturating_sub(2),
-            h.saturating_sub(2),
-            11,
-            CARD_BG,
-        );
+        zenith_ui::paint::panel(frame,stride,Rect::new(x,y,w,h),design::PANEL_RADIUS,CARD_LINE,CARD_BG);
         fill(
             frame,
             stride,
@@ -2491,13 +2560,17 @@ impl Wm {
             if self.confirm_defaults { "Cancel" } else { "Restore defaults" },
             false, first.contains(mouse_x,mouse_y), self.accent);
         if self.confirm_defaults {
-            draw_text(frame,stride,height,label_x,first.y-28,max_x,"Reset accent and wallpaper?",FG);
+            draw_text(frame,stride,height,label_x,first.y-28,max_x,"Reset appearance and motion?",FG);
             draw_button(frame,stride,height,&confirm,"Restore",false,confirm.contains(mouse_x,mouse_y),self.accent);
         }
+        self.card(frame, x, y + 282, card_w, 124, "Motion and performance");
+        self.draw_motion_buttons(frame, motion_buttons(window), mouse_x, mouse_y);
+        draw_text(frame,stride,height,label_x,y+370,max_x,
+            if safe_mode() { "Safe graphics: effects off" } else { "P: cycle preset    M: reduce motion" }, MUTED);
         let r = wallpaper_button(window);
         rounded_rect(frame,stride,height,r.x,r.y,r.w,r.h,5,MENU_TILE_SELECTED);
         draw_text_centered(frame,stride,height,r.x+r.w as i32/2,r.y+1,
-            if self.prefs.gradient { "Gradient" } else { "Landscape" },FG);
+            self.prefs.wallpaper.label(),FG);
         for (index, swatch) in swatches.iter().enumerate() {
             let selected = ACCENTS[index] == self.accent;
             let border = if selected { FG } else { 0x004A_5B70 };
@@ -2817,7 +2890,7 @@ impl Wm {
         // Floating glass dock: a soft shadow, a one-pixel rim and a slightly
         // lighter inner surface. It hovers over the wallpaper instead of
         // spanning the screen edge-to-edge.
-        if !safe_mode() {
+        if self.shadows() {
             soft_shadow(frame, stride, height, panel.x, panel.y, panel.w, panel.h);
         }
         rounded_rect(
@@ -2854,7 +2927,9 @@ impl Wm {
         );
 
         // Start button.
-        if layout.start.contains(mouse_x, mouse_y) || start_menu::is_open() {
+        let start_light = self.start_light.value();
+        if start_light != 0 {
+            let highlight = if mouse::buttons() & mouse::BUTTON_LEFT != 0 { MENU_TILE_SELECTED } else { TASKBAR_HOVER };
             rounded_rect(
                 frame,
                 stride,
@@ -2864,7 +2939,7 @@ impl Wm {
                 48,
                 48,
                 12,
-                     if mouse::buttons() & mouse::BUTTON_LEFT != 0 { MENU_TILE_SELECTED } else { TASKBAR_HOVER },
+                blend(TASKBAR_BG, highlight, start_light),
             );
         }
         logo::draw(
@@ -2872,18 +2947,19 @@ impl Wm {
             stride,
             height,
             layout.start.x + 7,
-            layout.start.y + 7,
+            layout.start.y + 7 - i32::from(start_light) * 3 / 255,
             38,
         );
         if layout.start.contains(mouse_x,mouse_y) && !start_menu::is_open() {
-            self.dock_tooltip(frame, layout.start.x + 26, panel.y, "Start (F1)");
+            self.dock_tooltip(frame, layout.start.x + 26, panel.y, "Start (Windows key)");
         }
 
         // Pinned applications.
         for (index, kind) in TASKBAR_KINDS.iter().enumerate() {
             let rect = layout.apps[index];
             let hovered = rect.contains(mouse_x, mouse_y);
-            if hovered {
+            let light = self.dock_light[index].value();
+            if light != 0 {
                 rounded_rect(
                     frame,
                     stride,
@@ -2893,10 +2969,10 @@ impl Wm {
                     48,
                     48,
                     12,
-                    TASKBAR_HOVER,
+                    blend(TASKBAR_BG, TASKBAR_HOVER, light),
                 );
             }
-            app_icon(frame, stride, height, rect.x+8, rect.y+5, 36, kind.icon());
+            app_icon(frame, stride, height, rect.x+8, rect.y+5-i32::from(light)*3/255, 36, kind.icon());
             if hovered && !start_menu::is_open() {
                 self.dock_tooltip(frame, rect.x + 26, panel.y, kind.title());
             }
@@ -2989,11 +3065,12 @@ impl Wm {
 
     fn draw_start_menu(&self, frame: &mut [u32], mouse_x: i32, mouse_y: i32) {
         let stride = self.width;
-        let height = self.height;
-        let menu = MenuLayout::new(self.width, self.height);
+        let menu = self.menu_layout();
+        let height = menu.clip_bottom as usize;
+        let frame = &mut frame[..height * stride];
         let panel = menu.panel;
 
-        if !safe_mode() { soft_shadow(frame,stride,height,panel.x,panel.y,panel.w,panel.h); }
+        if self.shadows() { soft_shadow(frame,stride,height,panel.x,panel.y,panel.w,panel.h); }
         rounded_rect(
             frame,
             stride,
@@ -3239,6 +3316,7 @@ impl Wm {
 // ---------------------------------------------------------------------------
 
 enum Hit {
+    Motion(usize),
     Defaults,
     ConfirmDefaults,
     Control,
@@ -3289,6 +3367,7 @@ impl TaskbarLayout {
 }
 
 struct MenuLayout {
+    clip_bottom: i32,
     grid: Rect,
     cols: usize,
     rows: usize,
@@ -3303,12 +3382,14 @@ struct MenuLayout {
 
 impl MenuLayout {
     fn columns(width:usize) -> usize { if width>=900 {3} else {2} }
-    fn new(width: usize, height: usize) -> Self {
+    fn new(width: usize, height: usize, reveal: u8) -> Self {
         let cols = Self::columns(width);
         let panel_w = (if cols==3 {548usize} else {470}).min(width.saturating_sub(24));
         let panel_h = 466usize.min(height.saturating_sub(TASKBAR_H + 24));
         let panel_x = (width.saturating_sub(panel_w) / 2) as i32;
-        let panel_y = (height.saturating_sub(TASKBAR_H + 8 + panel_h)) as i32;
+        let clip_bottom = height.saturating_sub(TASKBAR_H) as i32;
+        let travel = panel_h as i32 + 8;
+        let panel_y = clip_bottom - travel * i32::from(reveal) / 255;
         let mut apps = [0usize; start_menu::APP_COUNT];
         let count = start_menu::visible(&mut apps);
         let mut tiles = [Rect::new(0, 0, 0, 0); start_menu::APP_COUNT];
@@ -3330,6 +3411,7 @@ impl MenuLayout {
             );
         }
         MenuLayout {
+            clip_bottom,
             grid: Rect::new(panel_x + 20, panel_y + 138, panel_w - 40, grid_h),
             cols, rows, visible,
             session: core::array::from_fn(|i| {
@@ -3350,15 +3432,6 @@ fn window_contains(window: &Window, x: i32, y: i32) -> bool {
         && y >= window.y
         && x < window.x + window.w as i32
         && y < window.y + window.h as i32
-}
-
-fn browser_view(window: &Window) -> Rect {
-    let w = window.w - 4;
-    let h = window.h - TITLEBAR_H - 4;
-    let vw = w.min(h * browser::WIDTH / browser::HEIGHT).max(1);
-    let vh = (vw * browser::HEIGHT / browser::WIDTH).max(1);
-    Rect::new(window.x + 2 + ((w - vw) / 2) as i32,
-              window.y + TITLEBAR_H as i32 + 2 + ((h - vh) / 2) as i32, vw, vh)
 }
 
 fn help_button(window: &Window) -> Option<Rect> {
@@ -3384,6 +3457,12 @@ fn wallpaper_button(window: &Window) -> Rect {
     Rect::new(window.x+208,window.y+TITLEBAR_H as i32+110,90,22)
 }
 
+fn motion_buttons(window: &Window) -> [Rect; 2] {
+    let width = (window.w - 60 - design::GAP) / 2;
+    core::array::from_fn(|i| Rect::new(window.x+30+(i*(width+design::GAP)) as i32,
+        window.y+TITLEBAR_H as i32+340, width, 28))
+}
+
 fn defaults_buttons(window: &Window) -> [Rect; 2] {
     let x = window.x + 30;
     let y = window.y + TITLEBAR_H as i32 + 198;
@@ -3397,6 +3476,8 @@ pub fn snap_key(key: Key) -> bool {
     let mut wm = WM.lock();
     let Some(i) = wm.top_visible() else { return false; };
     let mut w = wm.windows[i].unwrap();
+    let current = w.bounds();
+    w.settle();
     if key == Key::Down {
         if !w.maximized { return false; }
         (w.x, w.y, w.w, w.h) = w.restore;
@@ -3410,6 +3491,9 @@ pub fn snap_key(key: Key) -> bool {
         w.h = wm.height.saturating_sub(TASKBAR_H);
         w.maximized = true;
     }
+    let target = w.bounds();
+    w.set_bounds(current);
+    w.animate_to(target,wm.motion_duration());
     wm.windows[i] = Some(w);
     wm.dragging = None;
     wm.resizing = None;
@@ -3432,6 +3516,8 @@ pub fn settings_navigation(event: KeyEvent) -> bool {
     match event.key {
         Key::Tab => wm.settings_page = wm.settings_page.adjacent(event.shift),
         Key::Enter if wm.settings_page == Page::System => wm.cycle_interval(),
+        Key::Char(b'p' | b'P') if wm.settings_page == Page::Appearance && !event.repeat => wm.change_motion(0),
+        Key::Char(b'm' | b'M') if wm.settings_page == Page::Appearance && !event.repeat => wm.change_motion(1),
         _ => return false,
     }
     invalidate();
@@ -3443,6 +3529,8 @@ pub fn file_key(event: KeyEvent) -> bool {
     let Some(window) = wm.top_visible().and_then(|i| wm.windows[i]) else { return false; };
     if window.kind != WindowKind::Files { return false; }
     wm.files.key(event, &window);
+    #[cfg(feature = "native-run")]
+    wm.open_selected_document();
     wm.save_explorer_view();
     if wm.files.take_closed() {
         if let Some(i) = wm.find(WindowKind::Files) { wm.close_window(i); }
@@ -3593,27 +3681,9 @@ fn draw_button(
     hovered: bool,
     accent: u32,
 ) {
-    let (fill_color, border, text_color) = if selected {
-        (accent, accent, WINDOW_BG)
-    } else if hovered {
-        (MENU_TILE_HOVER, accent, FG)
-    } else {
-        (MENU_TILE, CARD_LINE, FG)
-    };
-    rounded_rect(
-        frame, stride, height, rect.x, rect.y, rect.w, rect.h, 7, border,
-    );
-    rounded_rect(
-        frame,
-        stride,
-        height,
-        rect.x + 1,
-        rect.y + 1,
-        rect.w.saturating_sub(2),
-        rect.h.saturating_sub(2),
-        6,
-        fill_color,
-    );
+    let colors = design::ControlColors::resolve(selected, hovered, accent);
+    let size = frame.len().min(stride.saturating_mul(height));
+    zenith_ui::paint::panel(&mut frame[..size],stride,*rect,design::CONTROL_RADIUS,colors.rim,colors.surface);
     let text_width = ui_art::text_width(label);
     let text_x = rect.x + (rect.w as i32 - text_width) / 2;
     draw_text(
@@ -3624,7 +3694,7 @@ fn draw_button(
         rect.y + 4,
         rect.x + rect.w as i32 - 4,
         label,
-        text_color,
+        colors.text,
     );
 }
 
@@ -3639,26 +3709,31 @@ fn preferred_refresh_label() -> TextBuffer {
     label
 }
 
-fn fill_wallpaper(buffer: &mut [u32], width: usize, height: usize, gradient: bool) {
+fn fill_wallpaper(buffer: &mut [u32], width: usize, height: usize, artwork: prefs::Wallpaper) {
     let pixels = width.saturating_mul(height);
     if width == 0 || height == 0 || buffer.len() < pixels {
         return;
     }
     let buffer = &mut buffer[..pixels];
     for y in 0..height {
-        let color = mix(WALL_TOP, WALL_BOTTOM, y, height.max(1));
+        let bottom = if artwork == prefs::Wallpaper::Meridian { 0x182940 } else { WALL_BOTTOM };
+        let color = mix(WALL_TOP, bottom, y, height.max(1));
         let row = &mut buffer[y * width..(y + 1) * width];
         for pixel in row.iter_mut() {
             *pixel = color;
         }
     }
 
-    if !safe_mode() && !gradient {
-        nightfall::draw(buffer,width,height);
+    if !safe_mode() {
+        match artwork {
+            prefs::Wallpaper::Landscape => nightfall::draw(buffer,width,height),
+            prefs::Wallpaper::Meridian => draw_meridian(buffer,width,height),
+            prefs::Wallpaper::Gradient => {}
+        }
     }
 
     dither(buffer, width, height);
-    let label = "Zenith   /   Nightfall";
+    let label = concat!("Zenith   /   ",env!("ZENITH_CODENAME"));
     let right = 61+ui_art::text_width(label);
     rounded_rect(buffer,width,height,16,12,(right-16+14) as usize,36,17,0x182036);
     logo::draw(buffer,width,height,23,14,31);
@@ -3670,6 +3745,27 @@ fn fill_wallpaper(buffer: &mut [u32], width: usize, height: usize, gradient: boo
     let x = width as i32 - badge_width - 16;
     rounded_rect(buffer, width, height, x, 12, badge_width as usize, 36, 17, 0x182036);
     draw_text(buffer, width, height, x + 14, 20, width as i32 - 30, refresh.as_str(), FG);
+}
+
+// Two families of luminous orbital contours, scaled to the viewport.
+// Paint once per mode/artwork change; no wallpaper work on animation frames.
+fn draw_meridian(buffer: &mut [u32], w: usize, h: usize) {
+    glow(buffer,w,h,(w*3/4) as i64,(h/3) as i64,(h/2) as i64,0x765588,35);
+    for (center, base, tint) in [(240i32, 504i32, 0x77DCCF), (810, 312, 0xB49BE5)] {
+        for x in 0..w {
+            let dx = (x*1024/w) as i32 - center;
+            let y = base + dx*dx/1800 - dx/3;
+            for band in 0..7 {
+                let top = ((y + band*band*2) * h as i32 / 800).max(0) as usize;
+                let depth = (h / 32).max(2);
+                for py in top..(top+depth).min(h) {
+                    let a = if py == top { 144 } else { (depth-(py-top))*54/depth };
+                    let p = &mut buffer[py*w+x];
+                    *p = blend(*p,tint,(a / (1 + band as usize/3)) as u8);
+                }
+            }
+        }
+    }
 }
 
 /// Ordered 4x4 dithering: a ±1 LSB perturbation breaks up gradient banding
@@ -3722,11 +3818,15 @@ const CURSOR_ROWS: [&[u8]; 19] = [
     b".......XX.....",
 ];
 
-fn draw_cursor(frame: &mut [u32], width: usize, height: usize, x: i32, y: i32) {
-    let cursor_w = CURSOR_ROWS[0].len() as i32;
-    let cursor_h = CURSOR_ROWS.len() as i32;
-    let start_x = x.clamp(0, (width as i32 - cursor_w).max(0));
-    let start_y = y.clamp(0, (height as i32 - cursor_h).max(0));
+const CURSOR_W: usize = CURSOR_ROWS[0].len();
+
+fn cursor_rect(width: usize, height: usize, (x,y): (i32,i32)) -> Rect {
+    Rect::new(x.clamp(0,width.saturating_sub(CURSOR_W) as i32),
+        y.clamp(0,height.saturating_sub(CURSOR_ROWS.len()) as i32),
+        width.min(CURSOR_W),height.min(CURSOR_ROWS.len()))
+}
+
+fn draw_cursor(frame: &mut [u32], width: usize, height: usize, rect: Rect) {
     for (row, row_data) in CURSOR_ROWS.iter().enumerate() {
         for (column, &pixel) in row_data.iter().enumerate() {
             let color = match pixel {
@@ -3738,8 +3838,8 @@ fn draw_cursor(frame: &mut [u32], width: usize, height: usize, x: i32, y: i32) {
                 frame,
                 width,
                 height,
-                start_x + column as i32,
-                start_y + row as i32,
+                rect.x + column as i32,
+                rect.y + row as i32,
                 color,
             );
         }
