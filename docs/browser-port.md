@@ -1,0 +1,101 @@
+# Browser on the ZenithOS Live ISO
+
+Open **Start → Browser**, type `browser` in Terminal, or enter a web address
+in **Zenith Search** (Super+Space). Explorer opens `.html` and `.htm` files in
+Browser. The graphical BIOS Live ISO contains the executable, start page and
+license archive. Boot it with a CPU exposing RDRAND and an e1000 NIC:
+
+```sh
+qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -boot d -cdrom zenith.iso
+```
+
+Attach a writable Zenith FS data disk for downloads and persistent bookmarks
+and history. Without one, the browser can still browse and use a session
+profile. The text recovery entry and the separate disk-image builds do not
+load the Browser modules.
+
+| Action | Shortcut |
+|---|---|
+| Enter an address (bare hosts use HTTPS) | Ctrl+L, then Enter |
+| Back / forward / reload | Alt+Left / Alt+Right / Ctrl+R |
+| New / next / close tab | Ctrl+T / Ctrl+Tab / Ctrl+W |
+| Bookmark a page / open bookmarks / open history | Ctrl+D / Ctrl+B / Ctrl+H |
+| Download the current HTTP(S) URL / cancel an active download | Ctrl+S |
+
+### Engine and platform
+
+`BROWSER.ELF` embeds the [`servo` 0.9.0 library](https://github.com/servo/servo/tree/394406230be6aacf7afc13a622a3ab27076c0c60).
+Servo parses HTML, builds its scriptable DOM, executes JavaScript in the
+SpiderMonkey interpreter, styles and lays out the document with Stylo, and
+paints through WebRender and SWGL in a native CPL3 process. The embedder
+registers a sanitized Fira Sans font and uses FreeType to rasterize glyphs.
+The window manager draws the controls, delivers input and presents the
+selected WebView's pixels. There is no host display service or Linux guest.
+
+* **Network:** Servo uses Hyper, Tokio and Mio on Zenith TCP and DNS through
+  the guest NIC. TLS uses AWS-LC, guest entropy, guest UTC and the bundled
+  WebPKI roots. Correct guest time matters. Only screenshot-test boots accept
+  a separately granted test CA. Updating the default roots requires a rebuild.
+* **Files:** The start page is an immutable boot module. Explorer grants
+  a snapshot of the selected document (up to 1 MiB); web content cannot
+  name arbitrary disk files. An Explorer selection does not grant sibling
+  stylesheets or images. The separate probe ABI can grant a read-only
+  subresource archive explicitly.
+* **Profile:** Bookmarks and the 96 most recent distinct HTTP(S) URLs use
+  SQLite rollback journals in `BrowserData/browser.sqlite`. Browsing history
+  omits embedded URL credentials. Site storage is in memory. A trusted
+  download action allows one completed response (at most 512 KiB) to be
+  created in `Downloads`; collisions get numbered names. Download saves the
+  current URL. Automatic attachment downloads and a download queue are not
+  implemented.
+* **Isolation and limits:** The browser runs outside the kernel and yields
+  to the desktop on timer slices. Up to eight tabs share one address space and
+  one software painter; there is no per-site process sandbox or JS JIT.
+  The broker supports 32 thread slots, eight outbound IPv4 sockets and DNS A
+  queries. Viewports above 1280×800 are scaled. Complex public sites,
+  video/audio, extensions, broad font coverage and general-purpose browser
+  compatibility have not been qualified.
+
+### Build and verify
+
+`./build_iso.sh` builds Browser from pinned sources on a cache miss. The
+first build requires Rust **1.100.0** and matching `rust-src`, Git, GNU patch
+and binutils, Python 3.11+ with `pycdlib`, CMake, Meson, Ninja, Clang,
+libclang, LLD, LLVM archive/strip tools, and Limine. Use a spacious build
+volume for `TMPDIR` and allow time for SpiderMonkey and the full Servo link.
+The Cargo lockfile, Stylo revision, Picolibc and LLVM revisions are pinned;
+the build fetches source and notices. Only private copies of the Rust
+standard library and C/C++ sysroot are patched. A source-keyed ELF and
+matching `notices.zip` are cached under `target/browser`.
+
+```sh
+./build_iso.sh
+python3 tools/test_servo_desktop.py zenith.iso             # requires QEMU and Pillow
+python3 tools/test_stylo_port.py --test-webview /path/to/servo-checkout
+```
+
+For local source mirrors the ISO builder accepts `--servo-source`,
+`--stylo-source`, `--picolibc-source`, `--llvm-source` and
+`--rust-library /path/to/rust/library`. `--test-webview` runs independent
+QEMU boots with different documents, DOM changes, distinct glyphs, resource
+grant/denial, HTTP redirects and valid/invalid HTTPS certificates. The test
+peer supplies content; the guest computes and renders the result.
+`--export-browser` on that command caches the executable after the gates pass.
+
+The desktop test drives QEMU's keyboard and pointer and checks the **actual
+desktop framebuffer**. It also examines the guest data disk for downloaded
+bytes and the SQLite rows, reopens a bookmark after reboot, and checks that
+the same action works without a disk. It opens a URL from Zenith Search with
+Browser closed, scrolls the page down and up, and checks that a newly loaded
+page honors the desktop's reduced-motion setting. A public-network check
+with the same kernel and Browser executable loaded
+`https://example.org/` with the default trust store and reported its document
+title, **Example Domain**. Earlier runtime gates remain available:
+`tools/test_browser_port.py` for document/thread ABI, and `tools/test_stylo_port.py`
+with `--test-engine-runtime` (including DNS and crash recovery; needs Scapy and
+OpenSSL) or `--test-js-runtime` for interpreter tests.
+
+See the [application ABI](native-app-abi.md) and
+[source and licensing notes](https://github.com/18zrr/ZenithOS/blob/v0.5.0/userland/browser/servo/SOURCE.md). The ISO's
+`NOTICES.ZIP` includes the Servo, SpiderMonkey, Stylo, Rust, Picolibc, LLVM,
+FreeType, Fira Sans and target dependency notices and platform patches.

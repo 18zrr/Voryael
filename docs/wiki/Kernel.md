@@ -9,7 +9,7 @@ assembly entry points.
 |---|---|
 | `lib.rs` | Entry point, subsystem initialisation, panic handler, libc shims |
 | `diagnostics.rs` | Serial/VGA/framebuffer logging |
-| `allocator.rs` | Global bump allocator for `alloc` |
+| `allocator.rs` | Reclaiming, interrupt-safe kernel heap for `alloc` |
 | `page_table.rs` | 4-level page tables, higher half, demand paging |
 | `interrupt.rs` | IDT, PIC, page-fault and exception reporting |
 | `timer.rs` | PIT at 100 Hz |
@@ -50,16 +50,17 @@ error-code bits before halting if unhandled.
 ## Syscalls
 
 `syscalls.rs` installs the `STAR`, `LSTAR`, and `FMASK` MSRs and provides a small
-dispatcher for read/write/open/close. No user process uses it yet.
+dispatcher for read/write/open/close. The Live ISO's Servo process uses the
+separate [native application ABI](../native-app-abi.md).
 
 ## Known kernel gaps
 
 - Scheduling is cooperative; no APIC preemption.
 - General demand paging is not implemented (one test page is).
-- e1000 RX is written but has never received a packet in QEMU.
-- USB support is UHCI only: EHCI/xHCI are not initialised, there is no hotplug or
-  USB keyboard support, and only one HID boot-protocol mouse is handled.
-- The compositor is software-only at a fixed 1024×768.
+- Networking is validated on QEMU's e1000 NIC with IPv4.
+- USB keyboard and mouse support is UHCI only; EHCI/xHCI are not initialised.
+- The compositor is software-only. Live resolution changes require a
+  supported VM adapter; see [Display Settings](Display-Settings.md).
 
 See [Scheduling](Scheduling.md), [Interrupts](Interrupts.md), and
 [Memory Management](Memory-Management.md).

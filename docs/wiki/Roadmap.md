@@ -5,11 +5,8 @@ see [Status](Status.md) for the verified baseline.
 
 ## Near term
 
-1. **e1000 RX and networking** — complete and validate the receive path;
-   verify live DHCP/UDP/TCP exchange, not just TX.
-2. **USB expansion** — add USB keyboard support and hotplug detection, and
-   initialise EHCI/xHCI beyond class detection, on top of the working UHCI HID
-   mouse path.
+1. **Networking** — expand beyond the IPv4/e1000 path tested by Browser.
+2. **USB expansion** — extend keyboard and mouse support beyond UHCI to EHCI/xHCI.
 3. **APIC preemption** — add an APIC timer and preemptive scheduling; the
    current scheduler is cooperative ([Scheduling](Scheduling.md)).
 4. **Generalise paging** — a page allocator and recovery for arbitrary faults
@@ -19,10 +16,10 @@ see [Status](Status.md) for the verified baseline.
 
 5. **VFS mount table** — unify the existing `FileSystem` trait into a real
    mount layer; currently mounting is manual ([Filesystems](Filesystems.md)).
-6. **Syscall-driven userland** — run applications as OS processes using the
-   syscall dispatcher instead of host harnesses ([Userland](Userland.md)).
-7. **Richer window management** — Alt-Tab switching, window snapping, animations,
-   HiDPI scaling and multi-monitor support on top of the existing compositor
+6. **Native userland** — extend the ABI used by Browser to more applications
+   ([Userland](Userland.md)).
+7. **Richer window management** — HiDPI scaling and multi-monitor support
+   on top of the existing compositor
    ([Graphics](Graphics.md)).
 
 ## Longer term / out of scope for v0.1.x

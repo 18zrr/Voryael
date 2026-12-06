@@ -1,0 +1,67 @@
+ZenithOS keyboard shortcuts (Page Up / Page Down to scroll)
+
+Desktop
+  Super (Windows key): toggle Start. Super+Space: Zenith Search.
+  F1: Start, or shortcut help in Explorer and Monitor.
+  Shift+F1: Start from any app. F3: Control Center.
+  F10: save screenshot. F12: rotate display.
+  Alt+Tab / Alt+Shift+Tab: next / previous window.
+  Ctrl+Alt+Left / Right: snap window. Ctrl+Alt+Down: restore.
+  Page Up / Page Down: scroll a scrollable window.
+  Welcome: Enter to dismiss.
+
+Menus, Search and dialogs
+  Type to search; Backspace erases. Arrows select; Enter opens.
+  Start: Tab / Shift+Tab cycle focus, including session actions.
+  Esc dismisses menus and Search. F1 / Esc closes shortcut help.
+  Session and clear-history confirmations: Y confirms; N / Esc cancels.
+
+Terminal
+  Enter: run command. Backspace: erase. Up / Down: command history.
+  Ctrl+C: cancel input. Ctrl+L: clear screen.
+  Ctrl+Shift+C: copy input. Ctrl+V: paste first clipboard line.
+  Page Up / Page Down: scroll output.
+
+Explorer
+  Arrows, Home / End, Page Up / Page Down: select an entry.
+  Enter: open. Backspace: parent folder. F5: refresh. F2: rename.
+  Ctrl+L: enter path. Alt+Left / Right: back / forward.
+  Ctrl+F: filter; Enter applies, Esc cancels or clears.
+  Ctrl+G: list / grid. Ctrl+T / Ctrl+W: new / close tab.
+  Ctrl+Tab / Ctrl+Shift+Tab: next / previous tab.
+  Space: toggle mark. Ctrl+A: mark files. Ctrl+Shift+A: unmark all.
+  Ctrl+C / Ctrl+X / Ctrl+V: copy / cut / paste entries.
+  N / D: new file / folder. C: copy under a new name.
+  E: edit. V: preview. P: properties. Enter / Esc: leave properties.
+  Delete: ask to delete. Enter: confirm. Esc: cancel.
+  Name, path and filter fields: Backspace erases; Ctrl+A clears.
+
+Editor
+  Arrows, Home / End: move. Hold Shift to select. Ctrl+A: select all.
+  Backspace / Delete: erase. Enter: insert newline.
+  Ctrl+C / Ctrl+X / Ctrl+V: copy / cut / paste text.
+  Ctrl+S: save. Ctrl+Shift+S: Save As; Enter accepts, Esc cancels.
+  Esc: close. Unsaved changes: S saves, D discards, C / Esc cancels.
+
+Browser
+  Ctrl+L: edit address. Ctrl+A: select address. Ctrl+V: paste.
+  Enter: navigate. Esc: cancel address edit. Backspace: erase.
+  Alt+Left / Alt+Right: back / forward. Ctrl+R: reload.
+  Ctrl+T / Ctrl+Tab / Ctrl+W: new / next / close tab.
+  Ctrl+D: bookmark. Ctrl+B: bookmarks. Ctrl+H: history.
+  Ctrl+S: download current URL; press again to cancel.
+
+Monitor
+  Space: pause / resume. R: reset graphs. S: change sort column.
+  D: reverse sort. Ctrl+F: filter; Enter keeps it, Esc clears it.
+
+Settings
+  Tab / Shift+Tab: next / previous page. System: Enter cycles interval.
+  Style: P cycles motion preset; M toggles reduced motion.
+  Restore defaults: Enter confirms, Esc cancels.
+  Display size field: type WIDTHxHEIGHT; Backspace erases,
+  Enter applies, Esc cancels.
+
+Installer
+  Up / Down: select. Enter: continue or confirm. Backspace: go back.
+  Esc / Q: exit installer.

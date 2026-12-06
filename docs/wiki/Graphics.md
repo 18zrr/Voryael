@@ -1,7 +1,7 @@
 # Graphics
 
 See [Display settings](Display-Settings.md) for live resolution switching in
-QEMU/VirtualBox, boot-resolution presets, custom modes and monitor
+QEMU/VirtualBox, the Full HD boot default, custom modes and monitor
 refresh-rate limitations.
 
 Zenith OS graphics come from a **Limine-provided linear framebuffer** (VBE on
@@ -119,9 +119,9 @@ See [Troubleshooting](Troubleshooting.md) for display problems.
   compositing is done on the CPU.
 - Software framebuffer with live switching on Bochs VBE VMs, no physical-GPU
   mode setting, no HiDPI scaling, no multi-monitor
-  support, window snapping, or animations. Alt+Tab cycles open windows;
+  support. Window snapping and animations are supported. Alt+Tab cycles open windows;
   Alt+Shift+Tab reverses direction.
-- Mouse input works over PS/2 and USB HID. USB support is UHCI only: EHCI/xHCI,
-  hotplug, USB keyboards and multiple HID devices are not supported.
+- Mouse input works over PS/2 and USB HID. USB keyboard, mouse and root-port
+  hotplug support require UHCI; EHCI/xHCI are not supported.
 - The graphical desktop needs a Limine-provided linear framebuffer. QEMU's
   direct PVH/multiboot load has none and stays on the text shell.

@@ -1,7 +1,12 @@
-# ZenithOS v0.4.1 — Aurora
+# ZenithOS v0.5.0 — Nebula
 
-**Latest release:** [ZenithOS v0.4.1 — Aurora](https://github.com/18zrr/ZenithOS/releases/tag/v0.4.1).
-The [Aurora implementation plan](docs/aurora-development.md) tracks the milestone.
+**Latest release:** [ZenithOS v0.5.0 — Nebula](https://github.com/18zrr/ZenithOS/releases/tag/v0.5.0).
+Type `keybinds` in Terminal for a shortcut reference. Press **Super+Space** for
+Zenith Search or **F3** for Control Center. Settings → Style saves the motion
+preset, reduced motion, accent and wallpaper. See the [desktop guide](docs/desktop_manual.md),
+[design language](docs/DESIGN_LANGUAGE.md) and [verification results](STATUS.md).
+
+![Zenith Search over the Meridian desktop in QEMU at 1280×800](docs/nebula-search.png)
 
 Zenith OS is an independent x86_64 operating system written in Rust, with
 assembly for the boot entry points. It uses a custom monolithic kernel, a
@@ -9,27 +14,37 @@ custom filesystem (Zenith FS), and a custom graphical environment (Zenith UI).
 
 Release identity comes from `workspace.package.version` in `Cargo.toml` and
 `release-codenames.txt`. Patch releases retain their series codename.
-Aurora is the 0.4.x release codename; Zenith UI is the desktop environment
+Nebula is the 0.5.x release codename; Zenith UI is the desktop environment
 and Afterglow is its theme. See [release policy](AGENTS.md).
 
-## Download v0.4.1
+## Download v0.5.0
 
-- [BIOS ISO — x86_64](https://github.com/18zrr/ZenithOS/releases/download/v0.4.1/zenithos-v0.4.1-aurora-x86_64.iso)
-- [UEFI disk image — x86_64](https://github.com/18zrr/ZenithOS/releases/download/v0.4.1/zenithos-v0.4.1-aurora-x86_64-uefi.img)
-- [Release notes](https://github.com/18zrr/ZenithOS/releases/tag/v0.4.1)
+- [Live BIOS ISO with Browser — x86_64](https://github.com/18zrr/ZenithOS/releases/download/v0.5.0/zenithos-v0.5.0-nebula-x86_64.iso)
+- [BIOS disk image — x86_64](https://github.com/18zrr/ZenithOS/releases/download/v0.5.0/zenithos-v0.5.0-nebula-x86_64-bios.img)
+- [UEFI disk image — x86_64](https://github.com/18zrr/ZenithOS/releases/download/v0.5.0/zenithos-v0.5.0-nebula-x86_64-uefi.img)
+- [Release notes](https://github.com/18zrr/ZenithOS/releases/tag/v0.5.0)
 
-To build the published release from source, check out tag `v0.4.1`.
-Image builders use the checked-out workspace version: the release tag produces
-`zenithos-v0.4.1-aurora-x86_64.iso`, `zenithos-v0.4.1-aurora-x86_64-bios.img`,
-and `zenithos-v0.4.1-aurora-x86_64-uefi.img`. Builders also copy to the existing
-`zenith.iso`, `zenith.img`, and `zenith-uefi.img` compatibility paths.
+To build the published Live ISO from source, check out tag `v0.5.0`.
+`./build_iso.sh` produces `zenithos-v0.5.0-nebula-x86_64.iso` and `zenith.iso`.
 Build metadata tools require Python 3.11 or newer.
 
 `build_iso.sh` also copies the versioned ISO and latest `zenith.iso` to
-`$HOME/ZenithOS/All-iso` (locally `/home/nyx/ZenithOS/All-iso`).
+`/mnt/data/ZenithOS/All-iso`.
 Set `ZENITH_ISO_ARCHIVE_DIR` to use another destination.
 
-## What's new in v0.4.1
+## What's new in v0.5.0
+
+The graphical Live ISO includes **Browser**, powered by Servo running on
+ZenithOS. Open it from Start, type a URL in Zenith Search, or open an HTML
+file in Explorer. The separate BIOS and UEFI disk images boot the desktop
+without Browser. In any image, type `keybinds` in Terminal to see the
+[keyboard shortcuts](docs/keybinds.txt).
+
+See the [Nebula source tree](https://github.com/18zrr/ZenithOS/tree/v0.5.0),
+[getting started guide](docs/wiki/Getting-Started.md), and
+[Browser guide](docs/browser-port.md).
+
+## Previously in v0.4.1
 
 This maintenance release adds personalization reset, persistent Monitor
 sorting and Explorer view preferences, improved F2/F5 behavior and directory
@@ -108,11 +123,11 @@ All crates are members of one Cargo workspace rooted at `Cargo.toml`.
 
 ## Desktop
 
-The framebuffer desktop uses the **Afterglow** dark theme with the **Nightfall**
-landscape: a moonlit alpine lake with reflected ridgelines. The cached wallpaper,
-windows, the taskbar and the mouse cursor are
-composed into a full-screen RAM buffer and then blitted to the framebuffer, so
-redraws do not flicker.
+The framebuffer desktop uses the **Afterglow** dark theme and **Meridian**
+orbital artwork. The Nightfall landscape and gradient are also available.
+Passive pointer movement restores the old cursor from the retained scene
+and presents just the old and new cursor rectangles. Scene changes are
+composed in RAM and only changed scanline spans are copied to the framebuffer.
 
 [Desktop preview: Nightfall in QEMU](docs/nightfall-desktop.png)
 
@@ -130,7 +145,7 @@ redraws do not flicker.
   Monitor and About windows can be scrolled with the wheel or **PgUp/PgDn**.
 - **Taskbar**: centred Start button and pinned icons with running/focused
   indicators, a link-status indicator and the real-time clock read from CMOS.
-- **Start menu**: click Start or press **F1**. Type to filter apps, use the
+- **Start menu**: tap either **Windows key** or click Start. Type to filter apps, use the
   arrow keys to move, **Enter** to launch and **Esc** to close; clicking outside
   the panel also closes it. The Installer entry opens the graphical wizard.
 - **Session controls**: the launcher's mint, lilac and apricot buttons provide
@@ -138,7 +153,7 @@ redraws do not flicker.
   shows a welcome screen; click **Enter workspace** or press **Enter** to return.
   Press **Tab** (or **Shift+Tab**) to focus a session button, **Left/Right** to
   choose one and **Enter** to activate it. Logging out clears the terminal and
-  its command history. The host browser companion is separate and stays running.
+  its command history and closes the Browser process.
   Power controls try firmware ACPI S5 and reset registers on supported
   System I/O platforms, with VM and legacy fallbacks.
 - **File Manager**: open Start and search `file`. Double-click an entry, or use
@@ -167,49 +182,35 @@ same image on subsequent boots:
 
 ```sh
 qemu-img create -f raw zenith-data.img 64M
-qemu-system-x86_64 -m 512 -boot d -cdrom zenith.iso \
+qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -boot d -cdrom zenith.iso \
   -drive file=zenith-data.img,format=raw,if=ide,index=0
 ```
 - First boot initializes Zenith FS only on a data disk with an empty boot
   sector and a fully blank 16 MiB target region. An unreadable or unrecognized
   region is left untouched.
-- **Keyboard focus**: the Start menu, active File Manager or Browser window and Settings
-  resolution field receive their own input. Otherwise typing brings the
-  Terminal forward. **F12** cycles display orientation.
+- **Keyboard focus**: typing goes to the active app or open menu. Terminal
+  receives commands only while focused. **F12** cycles display orientation.
 
 The `zenith-ui` crate provides the shared Afterglow palette and a host-side
 software `Surface` for tests and demos; the live desktop is drawn by the kernel's own
 window manager (`kernel/src/wm.rs`).
 
-### Browse the web in QEMU (Linux x86-64 host)
+### Browse the web on the Live ISO
 
 ```sh
 ./build_iso.sh
-python3 tools/run_browser.py
+qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -boot d -cdrom zenith.iso
 ```
 
 Choose **Start → Browser**, or type `browser` in Terminal. Use **Ctrl+L**
-to enter a URL. The window shows a live Chromium-family browser, including
-its address bar and tabs. JavaScript, layout, DNS and HTTPS run on the host.
-The guest exchanges pixels and input with it over a local QEMU shared-memory
-device. Booting the ISO alone, including on a physical PC, does not start a
-browser engine.
+to enter a URL. Servo renders HTML, CSS and JavaScript inside Zenith userspace
+and connects through the guest NIC. Zenith Search opens web addresses, and
+Explorer opens selected HTML files. Attach a writable data disk for
+persistent bookmarks, history and downloads.
 
-The launcher requires QEMU, Chromium (or `--chromium /path/to/executable`),
-Python 3 with `python-xlib`, Xvfb with `xvfb-run`, `xauth`, and Bubblewrap
-with user namespaces enabled. Use a regular desktop Linux package under
-`/usr` or `/opt`. The browser has a private display and a temporary profile;
-history, cookies and downloads disappear when the VM session ends. Its
-960×600 view scales with the guest window. Audio, camera, host clipboard
-and guest file transfers are not integrated.
-
-To check the entire path offline, install Pillow and run
-`python3 tools/test_browser.py`. The test uses guest keyboard input to open a
-loopback page, clicks a button, and checks the resulting JavaScript-driven
-color change in a QEMU screenshot.
-
-For progress toward Firefox running directly on the Zenith kernel, see the
-[native Firefox loader experiment](docs/native-firefox.md).
+See [Browser: build dependencies, shortcuts and limits](docs/browser-port.md).
+To test the ISO with QEMU and Pillow, run
+`python3 tools/test_servo_desktop.py zenith.iso`.
 
 ## Graphical boot and installer
 
@@ -231,7 +232,7 @@ available commands:
 
 ```
 help      show this list
-browser   open the Chromium companion window
+browser   open the native Servo browser
 sysinfo   system overview (boot mode, display, memory, MAC/link)
 pci       list PCI devices
 mem       memory summary
@@ -255,15 +256,15 @@ implemented subsystems — nothing is simulated.
 
 ## Current status (verified)
 
-- **48 workspace tests passed**, with a successful locked workspace build.
+- **52 workspace tests passed**, with a successful locked workspace build.
 - QEMU PS/2 and USB pointer regressions verified scroll direction and bounds,
   file activation, unsupported content, detached-disk errors and unchanged
   disk contents after reopening a document.
 - Launchpad's full version label was checked in framebuffer captures at seven
   resolutions from 640×480 to 3840×2160. Updated BIOS ISO and UEFI images booted.
 - Desktop/storage persistence, heap reclamation, native ABI and ELF regressions
-  passed. The browser companion test could not run without Chromium and Xvfb;
-  horizontal browser scrolling remains unverified end to end. No physical
+  passed. Native Browser framebuffer tests exercised mouse and keyboard DOM
+  events, tabs, reload, maximize, close and reopen. No physical
   hardware tests were performed. See [release notes](RELEASE_NOTES.md).
 - `cargo test --workspace --locked` runs the host-side regression suite.
   To exercise file editing, window switching and persistence through a reboot,
@@ -329,7 +330,7 @@ Boot a disk image (or the ISO below). Use `-display gtk` (or your default
 display) to see the desktop instead of `-display none`:
 ```bash
 qemu-system-x86_64 -m 512 -drive format=raw,file=zenith.img -serial stdio
-qemu-system-x86_64 -m 512 -cdrom zenith.iso -boot d -serial stdio
+qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -cdrom zenith.iso -boot d -serial stdio
 ```
 
 QEMU's default PS/2 mouse works without extra flags. To attach a USB HID mouse
@@ -352,20 +353,19 @@ qemu-system-x86_64 -m 512M \
 ## ISO image
 
 `./build_iso.sh` builds `zenith.iso` with Limine's BIOS bootloader using
-`pycdlib` (install with `python3 -m pip install pycdlib`). The generated ISO is
-a valid ISO9660 image containing `limine.conf`, `kernel.bin`, and Limine's
-boot files with an El Torito BIOS boot entry:
+`pycdlib` and the [native Browser toolchain](docs/browser-port.md#build-and-verify).
+The ISO9660 image includes `browser.elf`, `home.html`, `notices.zip`, the kernel,
+wallpaper, and Limine's El Torito BIOS boot entry:
 
 ```bash
 ./build_iso.sh
-qemu-system-x86_64 -m 512 -cdrom zenith.iso -boot d -display none -serial stdio
+qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -cdrom zenith.iso -boot d -serial stdio
 ```
 
 The ISO is **verified bootable** in QEMU: it loads Limine, the kernel, the
-compositor, PS/2 and USB HID mouse input, and the interactive shell. Note: the
-image is padded to 16 MiB because SeaBIOS/ATAPI in this QEMU build fails to read
-smaller ISOs. The disk images (`zenith.img`, `zenith-uefi.img`) remain the
-primary tested targets.
+compositor, PS/2 and USB HID mouse input, and the interactive shell. The
+Browser ISO is padded to 128 MiB for BIOS CD reads. Separate BIOS and UEFI
+disk images are also available.
 
 If your VM displays the framebuffer rotated or mirrored (e.g. the taskbar
 appears at the top and text reads backwards), **press F12** in the VM. The first press
