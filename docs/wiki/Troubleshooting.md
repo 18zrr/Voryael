@@ -43,7 +43,7 @@ one is present. Output is always mirrored to COM1 serial, so a kernel booted wit
 ## ISO will not boot
 
 - Confirm `./build_iso.sh` completed and `zenith.iso` exists.
-- The ISO is intentionally padded to 16 MiB; regenerating it without the padding
+- The v0.5.0 Live ISO is intentionally padded to 128 MiB; removing the padding
   can make SeaBIOS/QEMU fail to read it. Use the provided script.
 - Boot with `-cdrom zenith.iso -boot d`. If ATAPI is slow, give the VM more time
   before expecting the shell prompt.
@@ -79,9 +79,8 @@ unproven — see [Drivers](Drivers.md).
 
 ## A USB device is not detected
 
-Only UHCI host controllers and a single HID boot-protocol mouse are supported.
-EHCI/xHCI controllers, USB keyboards, hubs, hotplug and other device classes are
-not implemented, so those devices are expected to be ignored. Attach a mouse
+UHCI supports HID keyboard and mouse input and root-port hotplug.
+EHCI/xHCI controllers and hubs are not supported. Attach a mouse
 with `-usb -device usb-mouse` and look for the `[usb] HID mouse ready` line in
 the serial log. See [Drivers](Drivers.md).
 

@@ -27,9 +27,9 @@ containing `/EFI/BOOT/BOOTX64.EFI`, the config, and the kernel. Tested with OVMF
 
 ## 4. Bootable ISO
 
-`build_iso.sh` uses `pycdlib` to create a 16 MiB ISO9660 image with Limine's
-`limine-bios-cd.bin` as an El Torito no-emulation boot image. The 16 MiB padding
-is required by SeaBIOS in this QEMU build for reliable ATAPI reads.
+`build_iso.sh` uses `pycdlib` to create an ISO9660 image with Limine's
+`limine-bios-cd.bin` as an El Torito no-emulation boot image. The v0.5.0
+Live ISO is padded to 128 MiB and loads Browser on its graphical entries.
 
 ## Native Limine protocol
 

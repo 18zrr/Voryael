@@ -2,6 +2,11 @@
 
 **Fluid Experience Update**
 
+[Download v0.5.0](https://github.com/18zrr/ZenithOS/releases/tag/v0.5.0):
+choose the Live BIOS ISO for Browser, or the BIOS/UEFI disk image for a
+desktop boot from a virtual disk. Both disk images were built from the tag
+and verified to reach the terminal in QEMU.
+
 - **Terminal:** Type `keybinds` for the desktop and application shortcuts.
 
 - **Browser:** The graphical Live ISO now runs Servo in native userspace, with

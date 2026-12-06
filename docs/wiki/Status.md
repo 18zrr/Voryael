@@ -1,11 +1,15 @@
 # Status
 
-Current development identity: **ZenithOS v0.5.0 — Nebula**.
+Published release: **[ZenithOS v0.5.0 — Nebula](https://github.com/18zrr/ZenithOS/releases/tag/v0.5.0)**.
 See [release identity](Release-Identity.md) and the root `STATUS.md` for
 current metadata. Verification records below describe earlier development.
 
 The Nebula graphical Live ISO includes the [native Servo Browser](../browser-port.md),
 verified in QEMU using guest networking, desktop input and saved files.
+All 52 workspace tests passed. Both published disk images booted to `zenith>`.
+See the [release verification record](../../STATUS.md).
+
+## Historical baseline: v0.1.x
 
 This page reflects the verified state after the unreleased desktop update
 (compositing window manager and PS/2 + USB HID mouse input), on top of the

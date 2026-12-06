@@ -8,7 +8,7 @@ profile uses size optimisation and `panic = "abort"`.
 
 ```bash
 cargo build --workspace
-cargo test --workspace     # 26 tests / 40 suites / 0 failures
+cargo test --workspace --locked     # 52 passing tests for v0.5.0
 ```
 
 ## Top-level scripts
@@ -28,8 +28,7 @@ PVH direct-load boot path.
 ## Image tooling (`tools/`)
 
 - `make_iso.py` — builds the ISO9660 image with an El Torito no-emulation boot
-  entry. The ISO is **padded to 16 MiB** because SeaBIOS/QEMU fails to read
-  smaller ISOs via ATAPI.
+  entry. The v0.5.0 Live ISO, including Browser, is padded to **128 MiB**.
 - `make_fat_image.py`, `make_fat32_image.py` — FAT test partitions.
 - `make_ntfs_image.py` — NTFS test partition with a read file.
 - `make_ext4_image.sh` — ext4 test partition via `mkfs.ext4` (used to validate
@@ -47,6 +46,8 @@ At runtime, F12 toggles orientation without a rebuild. See
 [Graphics](Graphics.md) and [Getting Started](Getting-Started.md).
 
 ## Toolchain notes
+
+For the Live ISO, use the [native Servo toolchain and pinned sources](../browser-port.md#build-and-verify).
 
 - Required tools: Rust (edition 2021), QEMU, NASM, GNU `ld`, Limine
   (`limine --print-datadir`), `mkfs.ext4`/`debugfs`, and `pycdlib`.

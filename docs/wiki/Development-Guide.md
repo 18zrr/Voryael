@@ -28,7 +28,7 @@
 
 ```
 cargo build --workspace   → clean build
-cargo test --workspace    → 26 tests / 40 suites / 0 failures
+cargo test --workspace --locked    → 52 tests passed on v0.5.0
 Boot paths: PVH direct load (text), Limine BIOS image, Limine UEFI image, bootable ISO
 ```
 
@@ -47,9 +47,8 @@ Boot paths: PVH direct load (text), Limine BIOS image, Limine UEFI image, bootab
 ## Rules of thumb
 
 - Describe only implemented, verified behaviour in documentation.
-- Do not claim unfinished features work (e1000 RX, USB keyboard/hotplug/EHCI,
-  APIC preemption, general paging, VFS mount table, syscall-driven userland,
-  native GPU driver).
+- Distinguish QEMU verification from physical hardware support. See
+  [Status](Status.md) for the tested configurations.
 - Ask before major architectural changes; do not remove existing functionality
   without approval.
 

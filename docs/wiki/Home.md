@@ -1,6 +1,6 @@
 # Zenith OS Wiki
 
-Development build: **ZenithOS v0.5.0 — Nebula** (Fluid Experience Update). Release identity is derived
+Published release: **[ZenithOS v0.5.0 — Nebula](https://github.com/18zrr/ZenithOS/releases/tag/v0.5.0)** (Fluid Experience Update). Release identity is derived
 from the workspace manifest and `release-codenames.txt`. See
 [release identity](Release-Identity.md) for naming and artifact conventions.
 
@@ -11,13 +11,11 @@ environment.
 
 ## Project status
 
-Version **0.1.0** was the first bootable release. An unreleased desktop update
-adds real PS/2 and USB HID mouse input and a compositing window manager
-(focus/raise, dragging, resizing, minimise/maximise/close, taskbar, searchable
-Start menu and live accent colours). The system boots from bootloader handoff to
-an interactive shell with disk-backed storage and a graphical desktop on the
-Limine BIOS, UEFI and ISO paths. Details are in [Status](Status.md) and
-[Release Notes](Release-Notes.md).
+The graphical Live ISO runs the [native Servo Browser](../browser-port.md).
+The separate BIOS and UEFI disk images boot the desktop without Browser.
+Type `keybinds` in Terminal for the [shortcut reference](../keybinds.txt).
+See [Status](Status.md) for verification and [Release Notes](Release-Notes.md)
+for changes since Aurora.
 
 ## Navigation
 
@@ -43,7 +41,7 @@ Limine BIOS, UEFI and ISO paths. Details are in [Status](Status.md) and
 
 ```
 cargo build --workspace   → clean build
-cargo test --workspace    → 26 tests / 40 suites / 0 failures
+cargo test --workspace --locked    → 52 tests passed
 Boot paths: PVH direct load (text), Limine BIOS image, Limine UEFI image, bootable ISO
 ```
 

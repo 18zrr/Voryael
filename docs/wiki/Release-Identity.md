@@ -1,6 +1,6 @@
 # Release identity
 
-Current development identity: **ZenithOS v0.5.0 — Nebula**.
+Published release: **[ZenithOS v0.5.0 — Nebula](https://github.com/18zrr/ZenithOS/releases/tag/v0.5.0)**.
 
 The OS version is `workspace.package.version` in the root `Cargo.toml`.
 `kernel/Cargo.toml` inherits it. The official major/minor codename registry is

@@ -1,5 +1,19 @@
 # Getting Started
 
+## Boot the published version
+
+Download the **Live BIOS ISO** from [ZenithOS v0.5.0 — Nebula](https://github.com/18zrr/ZenithOS/releases/tag/v0.5.0).
+It includes Browser and needs no host browser. From the download directory:
+
+```bash
+qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -boot d -cdrom zenithos-v0.5.0-nebula-x86_64.iso
+```
+
+Open **Start → Browser**, or type `keybinds` in Terminal. Choose the separate
+BIOS or UEFI disk image if you want to boot from disk; neither bundles Browser.
+For a source build, check out `v0.5.0` and install the
+[Browser build dependencies](../browser-port.md#build-and-verify).
+
 ## Prerequisites
 
 - Rust toolchain with `cargo` and `rustc` (edition 2021).
@@ -19,7 +33,7 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-The suite reports **26 tests across 40 suites, 0 failures**.
+The locked workspace suite passed **52 tests** for v0.5.0.
 
 ## Build the applications
 
@@ -34,7 +48,7 @@ The suite reports **26 tests across 40 suites, 0 failures**.
 | QEMU PVH direct load (text only) | `cd kernel && make qemu` |
 | BIOS disk image | `./build_image.sh` then `qemu-system-x86_64 -drive format=raw,file=zenith.img -serial stdio` |
 | UEFI disk image | `./build_uefi_image.sh` then the OVMF command printed by the script (use `-m 512M`) |
-| Bootable ISO | `./build_iso.sh` then `qemu-system-x86_64 -cdrom zenith.iso -boot d -serial stdio` |
+| Bootable ISO | `./build_iso.sh` then `qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -cdrom zenith.iso -boot d -serial stdio` |
 
 All four paths reach the interactive shell. The BIOS, UEFI and ISO paths also
 bring up the graphical desktop; QEMU's direct PVH/multiboot load provides no
@@ -69,10 +83,7 @@ active. The serial log confirms the compositor with a line like:
 The terminal shows:
 
 ```
-Zenith OS v0.1.0 - interactive shell
-Type 'help' for available commands.
-
-zenith> 
+zenith> keybinds
 ```
 
 At the `zenith> ` prompt, type `help` for the command list. Commands read real
@@ -81,7 +92,7 @@ data from implemented subsystems:
 - `sysinfo` — boot mode, display resolution, memory, MAC and link status
 - `pci` — PCI devices found by configuration-space enumeration
 - `mem` — usable memory and region count from the Limine memory map
-- `net` — MAC, link status, IP and gateway (RX is not validated)
+- `net` — MAC, link status, IP and gateway
 - `gpu` — detected NVIDIA GPU (detection/probing only, no driver)
 - `acpi` — ACPI RSDP pointer
 - `history` — recently entered commands

@@ -17,17 +17,17 @@ boot entry points. See [Development Guide](Development-Guide.md).
 ```bash
 cargo build --workspace && cargo test --workspace
 ./build_iso.sh
-qemu-system-x86_64 -cdrom zenith.iso -boot d -serial stdio
+qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -cdrom zenith.iso -boot d -serial stdio
 ```
 
 Omitting `-display none` shows the graphical desktop. `cd kernel && make qemu`
 (PVH direct load) boots the text shell only, because that path has no linear
 framebuffer. See [Getting Started](Getting-Started.md).
 
-## Why is the ISO 16 MiB?
+## Why is the Live ISO 128 MiB?
 
-The generated ISO is padded to 16 MiB because SeaBIOS/QEMU fails to read smaller
-ISOs via ATAPI in this environment. See [Build System](Build-System.md).
+The ISO carries the native Browser executable and license archive. The builder
+pads the image for BIOS CD reads. See [Build System](Build-System.md).
 
 ## The display is upside down or mirrored — is the renderer broken?
 
@@ -38,9 +38,8 @@ rebuild with `ZENITH_FB_FLIP=xy ./build_iso.sh`. See
 
 ## Does networking work?
 
-Partially. e1000 transmit works and ARP/ICMP/DHCP/UDP/TCP frames are built and
-sent, but the receive path has never received a packet in QEMU, so end-to-end
-networking is unproven. See [Drivers](Drivers.md).
+Yes. The [Browser](../browser-port.md) fetched HTTP and certificate-validated
+HTTPS pages using the guest e1000 NIC in QEMU. The transport supports IPv4.
 
 ## Do USB devices work?
 
@@ -48,8 +47,8 @@ Partially. The UHCI host controller is initialised and a USB HID boot-protocol
 mouse is supported: the driver resets the port, enumerates the device through
 control transfers, selects the boot protocol, and polls its interrupt endpoint
 from the shell loop. It moves the cursor and clicks like the PS/2 mouse.
-EHCI/xHCI, USB keyboards, hotplug and other USB device classes are not
-implemented. See [Drivers](Drivers.md).
+UHCI also supports keyboard input and root-port hotplug. EHCI and xHCI
+are not supported. See [Drivers](Drivers.md).
 
 ## Do the mouse and window manager work?
 
@@ -62,9 +61,8 @@ click, and supports typing to search. See [Graphics](Graphics.md).
 
 ## Can I run the bundled apps inside the OS?
 
-Not yet. The seven application libraries run as host harnesses; there is no
-syscall-driven process model. The boot-time shell is a kernel task. See
-[Userland](Userland.md).
+Yes. Browser runs as a native user process on the graphical Live ISO. Terminal,
+Explorer and Settings are kernel-hosted desktop apps. See [Userland](Userland.md).
 
 ## Is there a GPU driver?
 
@@ -77,7 +75,7 @@ There is a window manager, but it is CPU-drawn, not GPU-accelerated. See
 
 ## What is the current test status?
 
-`cargo build --workspace` is clean and `cargo test --workspace` reports 31 tests
-/ 42 suites / 0 failures. The BIOS image, UEFI image and ISO reach the graphical
+The locked workspace build passed, as did all 52 workspace tests for v0.5.0.
+The BIOS image, UEFI image and ISO reach the graphical
 desktop; the direct PVH load reaches the text shell. See
 [Status](Status.md) and [Release Notes](Release-Notes.md).

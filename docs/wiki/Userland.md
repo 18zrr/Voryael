@@ -2,7 +2,7 @@
 
 ## Applications
 
-Seven `no_std` application libraries live under `userland/`:
+The workspace includes these application directories:
 
 | Directory | Application |
 |---|---|
@@ -14,8 +14,8 @@ Seven `no_std` application libraries live under `userland/`:
 | `userland/mediaplayer/` | Media player |
 | `userland/systemmonitor/` | System monitor |
 
-Each crate uses `extern crate alloc` and has a host demo binary. Build them all
-with `./build.sh`.
+The graphical Live ISO bundles the static Servo executable. See the
+[Browser guide](../browser-port.md) for its build and runtime requirements.
 
 ## What is real today
 
@@ -30,10 +30,9 @@ with `./build.sh`.
 
 ## Important distinction
 
-These applications run as **host harnesses**, not as OS processes. Zenith OS does
-not yet have a syscall-driven userland: the kernel's `syscalls.rs` installs the
-`STAR`/`LSTAR`/`FMASK` MSRs and a small read/write/open/close dispatcher, but no
-user process uses it. There is no login; the kernel runs as root.
+Host harnesses exercise application logic during development. Browser uses the
+[native application ABI](../native-app-abi.md) to render pages at CPL3 and to
+request input, networking and bounded filesystem access from the kernel.
 
 The interactive desktop and its windows are part of the kernel, not these
 crates: `kernel/src/wm.rs` draws the compositor, window manager, taskbar, Start
@@ -44,5 +43,4 @@ and [Graphics](Graphics.md).
 
 ## Planned work
 
-Running apps as syscall-driven processes and wiring Zenith UI rendering to the
-framebuffer are future goals — see [Roadmap](Roadmap.md).
+See [Roadmap](Roadmap.md) for the remaining platform work.

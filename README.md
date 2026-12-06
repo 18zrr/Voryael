@@ -20,6 +20,8 @@ and Afterglow is its theme. See [release policy](AGENTS.md).
 ## Download v0.5.0
 
 - [Live BIOS ISO with Browser — x86_64](https://github.com/18zrr/ZenithOS/releases/download/v0.5.0/zenithos-v0.5.0-nebula-x86_64.iso)
+- [BIOS disk image — x86_64](https://github.com/18zrr/ZenithOS/releases/download/v0.5.0/zenithos-v0.5.0-nebula-x86_64-bios.img)
+- [UEFI disk image — x86_64](https://github.com/18zrr/ZenithOS/releases/download/v0.5.0/zenithos-v0.5.0-nebula-x86_64-uefi.img)
 - [Release notes](https://github.com/18zrr/ZenithOS/releases/tag/v0.5.0)
 
 To build the published Live ISO from source, check out tag `v0.5.0`.
@@ -30,7 +32,19 @@ Build metadata tools require Python 3.11 or newer.
 `/mnt/data/ZenithOS/All-iso`.
 Set `ZENITH_ISO_ARCHIVE_DIR` to use another destination.
 
-## What's new in v0.4.1
+## What's new in v0.5.0
+
+The graphical Live ISO includes **Browser**, powered by Servo running on
+ZenithOS. Open it from Start, type a URL in Zenith Search, or open an HTML
+file in Explorer. The separate BIOS and UEFI disk images boot the desktop
+without Browser. In any image, type `keybinds` in Terminal to see the
+[keyboard shortcuts](docs/keybinds.txt).
+
+See the [Nebula source tree](https://github.com/18zrr/ZenithOS/tree/v0.5.0),
+[getting started guide](docs/wiki/Getting-Started.md), and
+[Browser guide](docs/browser-port.md).
+
+## Previously in v0.4.1
 
 This maintenance release adds personalization reset, persistent Monitor
 sorting and Explorer view preferences, improved F2/F5 behavior and directory

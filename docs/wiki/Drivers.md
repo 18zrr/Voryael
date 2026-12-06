@@ -26,11 +26,9 @@ modules talk to real hardware.
 
 ## Limitations
 
-- e1000 receive path has not received a packet in QEMU; end-to-end networking
-  is unproven.
+- Guest networking has been tested with the emulated e1000 NIC and IPv4.
 - USB support is UHCI only; EHCI/xHCI controllers are detected by class but not
-  initialised. There is no hotplug support, no USB keyboard driver, and only one
-  HID boot-protocol mouse is handled.
+  initialised. UHCI supports HID keyboard/mouse input and root-port hotplug.
 - No native GPU driver; `nvidia.rs` only probes. Compositing is software.
 
 See [Filesystems](Filesystems.md) for storage-backed drivers' consumers.
