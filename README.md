@@ -44,66 +44,7 @@ See the [Nebula source tree](https://github.com/18zrr/ZenithOS/tree/v0.5.0),
 [getting started guide](docs/wiki/Getting-Started.md), and
 [Browser guide](docs/browser-port.md).
 
-## Previously in v0.4.1
-
-This maintenance release adds personalization reset, persistent Monitor
-sorting and Explorer view preferences, improved F2/F5 behavior and directory
-messages, focus restoration, a full-date clock tooltip, copying system
-information, Monitor Pause/Resume, in-app shortcut help, folder path
-navigation, lossless QOI screenshots and the monitor's advertised preferred
-refresh rate. See the [desktop guide](docs/desktop_manual.md) and
-[changelog](RELEASE_NOTES.md) for details.
-
-## What's new in v0.4.0
-
-Zenith Monitor graphs scheduler activity and live kernel heap use. Zenith
-Settings has eight pages, including storage and network information, and saves
-Monitor's refresh interval. Snap windows with Ctrl+Alt+Left/Right and restore
-with Ctrl+Alt+Down. The kernel now reuses freed memory.
-
-Zenith Explorer adds directory tabs, breadcrumbs, history, search, grid/list
-views and batch copy/move. F3 opens Control Center and notification history.
-The optional [native app ABI](docs/native-app-abi.md) runs a freestanding
-user-mode example; the regular desktop image retains its kernel-hosted apps.
-
-- **Scrolling:** repaired PS/2 wheel negotiation and USB HID delivery.
-  Scroll Launchpad, Explorer lists/grids, documents and system information.
-  Explorer scrolling preserves the selected file and editor insertion point.
-- **Launchpad:** the complete `v0.4.0` label uses centralized release metadata
-  and measured text width. Compact layouts scroll their application rows.
-- **File opening:** double-click, Enter or Open navigates directories or opens
-  supported plain text in the native editor. Unsupported formats and read
-  failures show an error; opening a document does not write to disk.
-- **Storage reliability:** bounded mount-time directory validation and smaller
-  journal transactions preserve the existing Zenith FS v5 format.
-
-### Aurora screenshot gallery
-
-Earlier Aurora development captures from QEMU at 1280×800. These show working
-applications; they predate the latest pointer fixes. Select an image for full size.
-
-| Zenith Settings | Zenith Monitor |
-| --- | --- |
-| [![Zenith Settings system information](docs/screenshots/aurora/settings.png)](docs/screenshots/aurora/settings.png) | [![Zenith Monitor task and storage statistics](docs/screenshots/aurora/monitor.png)](docs/screenshots/aurora/monitor.png) |
-| **Zenith Explorer** | **Zenith Control Center** |
-| [![Zenith Explorer directory tabs and files](docs/screenshots/aurora/explorer.png)](docs/screenshots/aurora/explorer.png) | [![Control Center and notification history](docs/screenshots/aurora/control-center.png)](docs/screenshots/aurora/control-center.png) |
-
-### New in v0.3.2
-
-Desktop context actions, firmware clock/date, expanded About information,
-file properties, unsaved-document protection, selection and atomic Save As.
-The shell now supports real Zenith FS operations and `date` / `meminfo`.
-Boot disk builders separate the boot partition from filesystem fixtures.
-See the [desktop guide](docs/desktop_manual.md),
-[terminal manual](docs/terminal_manual.md), and [release notes](RELEASE_NOTES.md).
-
-### Filesystem foundation from v0.3.1
-
-Zenith FS now preserves the previous file if a replacement runs out of space,
-and reads correctly across fragmented and unaligned block boundaries. Saves
-write the new file and its extent tree to free blocks before committing the
-inode, so a replacement needs temporary free space for the new contents.
-The disk format is still Zenith FS v5. See the [release notes](RELEASE_NOTES.md).
+For earlier versions, see the [release history](RELEASE_NOTES.md).
 
 ## Layout
 
