@@ -1,4 +1,4 @@
-# Zenith OS x86_64 boot entry.
+# Voryael x86_64 boot entry.
 #
 # QEMU's direct `-kernel` path enters through the PVH ABI in 32-bit protected
 # mode with paging enabled. This trampoline builds identity page tables,
@@ -125,6 +125,8 @@ mb2_valid:    .long 0
 .global limine_kernel_address_request
 .global limine_executable_cmdline_request
 .global limine_module_request
+.global limine_mp_request
+limine_mp_request: .quad 0,0,0,0,0,0,0
 limine_module_request: .quad 0,0,0,0,0,0,0,0
 limine_framebuffer_request: .quad 0,0,0,0,0,0
 limine_rsdp_request:        .quad 0,0,0,0,0,0

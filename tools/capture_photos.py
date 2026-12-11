@@ -1,4 +1,4 @@
-"""Capture PNG screenshots of the running ZenithOS desktop.
+"""Capture PNG screenshots of the running Voryael desktop.
 
 Each scene boots a fresh disposable VM, drives it over QMP and reads the
 guest framebuffer with QEMU's screendump. Output goes to the requested
@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from data_image import create_data_image
 
 from PIL import Image
 
@@ -51,24 +52,24 @@ def right_click(desktop, x, y):
 
 
 SCENES = [
-    scene("zenithos-01-desktop", clean),
-    scene("zenithos-02-terminal", lambda d: (
+    scene("voryael-01-desktop", clean),
+    scene("voryael-02-terminal", lambda d: (
         d.enter("sysinfo"), d.enter("version"), time.sleep(0.6))),
-    scene("zenithos-03-start-menu", lambda d: (
+    scene("voryael-03-start-menu", lambda d: (
         clean(d), d.keys("shift-f1"), d.move(640, 400))),
-    scene("zenithos-04-start-search", lambda d: (
+    scene("voryael-04-start-search", lambda d: (
         clean(d), d.keys("shift-f1"), d.keys("m", "o", "n"))),
-    scene("zenithos-05-settings", lambda d: (
+    scene("voryael-05-settings", lambda d: (
         d.launch("settings"), time.sleep(0.4), d.click(420, 232))),
-    scene("zenithos-06-control-center", lambda d: (
+    scene("voryael-06-control-center", lambda d: (
         clean(d), d.click(840, 760), d.move(1000, 620))),
-    scene("zenithos-07-monitor", lambda d: (
+    scene("voryael-07-monitor", lambda d: (
         clean(d), d.launch("monitor"), time.sleep(2.6), d.move(640, 420))),
-    scene("zenithos-08-explorer", lambda d: (
+    scene("voryael-08-explorer", lambda d: (
         clean(d), d.launch("explorer"), time.sleep(0.6))),
-    scene("zenithos-09-about", lambda d: (
+    scene("voryael-09-about", lambda d: (
         clean(d), d.launch("about"), time.sleep(0.4))),
-    scene("zenithos-10-context-menu", lambda d: (
+    scene("voryael-10-context-menu", lambda d: (
         clean(d), right_click(d, 300, 300))),
 ]
 
@@ -85,8 +86,7 @@ def main():
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             disk = work / "data.img"
-            with disk.open("wb") as image:
-                image.truncate(64 << 20)
+            create_data_image(disk, 64)
             print(f"[{index}/{len(scenes)}] {action.__name__}", flush=True)
             with boot(iso, work, disk) as desktop:
                 action(desktop, out)

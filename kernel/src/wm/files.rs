@@ -6,7 +6,7 @@ use alloc::{
     format,
     string::{String, ToString},
 };
-use zenith_fs::FsError;
+use voryael_fs::FsError;
 mod navigation;
 mod transfer;
 mod listing;
@@ -51,6 +51,8 @@ pub(super) struct Files {
     closed: bool,
     #[cfg(feature = "native-run")]
     pub(super) browser_document: Option<String>,
+    #[cfg(feature="installed-system")]
+    pub(super) selected_app:Option<(&'static str,String)>,
 }
 
 const TOOLS: [&str; 9] = [
@@ -83,10 +85,20 @@ impl Files {
             closed: false,
             #[cfg(feature = "native-run")]
             browser_document: None,
+            #[cfg(feature="installed-system")]
+            selected_app:None,
         }
     }
 
     pub(super) fn view(&self) -> prefs::ExplorerView { self.tab.view }
+
+    #[cfg(feature="installed-system")]
+    pub(super) fn choose_photo(&mut self){
+        if self.mode==Mode::Browse{
+            self.refresh();
+            self.status="Photos: open a 24-bit BMP".into();
+        }
+    }
 
     pub(super) fn searchable_entries(&self) -> &[(String, bool)] {
         if self.mode == Mode::Browse && !self.read_failed { &self.entries } else { &[] }
@@ -181,7 +193,7 @@ impl Files {
                     self.selected = i;
                 }
             }
-            Err(FsError::InvalidMagicNumber) => self.status = "No mounted Zenith FS disk".into(),
+            Err(FsError::InvalidMagicNumber) => self.status = "No mounted Voryael FS disk".into(),
             Err(e) => self.status = e.to_string(),
         }
         self.selected = self.selected.min(self.entries.len().saturating_sub(1));
@@ -236,6 +248,12 @@ impl Files {
             5 => self.status = "Select a file to copy".into(),
             6 => self.mode = Mode::Delete,
             1 | 7 if !folder => {
+                #[cfg(feature="installed-system")]
+                if index==1{
+                    let ext=name.rsplit_once('.').map(|(_,e)|e.to_ascii_lowercase()).unwrap_or_default();
+                    let app=match ext.as_str(){"bmp"=>Some("photos"),"txt"|"rs"|"lua"|"py"|"md"=>Some("code"),_=>None};
+                    if let Some(app)=app{self.selected_app=Some((app,path));return}
+                }
                 #[cfg(feature = "native-run")]
                 if index == 1 && native_browser::bundled() && name.rsplit_once('.').is_some_and(|(_, ext)|
                     ext.eq_ignore_ascii_case("htm") || ext.eq_ignore_ascii_case("html")) {
@@ -703,7 +721,7 @@ impl Files {
         let pane = self.pane(w);
         if pane.x != w.x {
             let rail = Rect::new(w.x+5, w.y+TITLEBAR_H as i32+5, 127, w.h-TITLEBAR_H-11);
-            zenith_ui::paint::panel(f, stride, rail, 9, CARD_LINE, SEARCH_BG);
+            voryael_ui::paint::panel(f, stride, rail, 9, CARD_LINE, SEARCH_BG);
             draw_text(f,stride,h,w.x+16,rail.y+8,pane.x,"Locations",accent);
         }
         self.sidebar(w, |r, name, place| {

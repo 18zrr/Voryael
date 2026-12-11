@@ -1,10 +1,10 @@
-//! Process and thread management for Zenith OS kernel
+//! Process and thread management for Voryael kernel
 
 /// Opt-in boot-module loader check. Stage each loadable page into ordinary
 /// data memory. Never install a mapping or jump to module-supplied code.
 pub fn check_boot_images() {
     use crate::diagnostics as log;
-    use zenith_elf::{Image, PAGE};
+    use voryael_elf::{Image, PAGE};
 
     for index in 0..2 {
         let Some(file) = crate::limine::module_bytes(index) else {

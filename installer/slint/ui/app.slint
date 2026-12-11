@@ -1,0 +1,55 @@
+import { Theme } from "styling.slint";
+import { WelcomeView } from "views/welcome-view.slint";
+import { WizardView } from "views/wizard-view.slint";
+import { InstallView } from "views/install-view.slint";
+import { TextInputPopup } from "popups/text-input-popup.slint";
+import { InstallState } from "state/install-state.slint";
+import { StorageState, DiskOverviewRow } from "state/storage-state.slint";
+import { DiskSegment } from "state/alongside-state.slint";
+import "../assets/fonts/LiberationSans-Regular.ttf";
+import "../assets/fonts/LiberationSans-Bold.ttf";
+export { InstallState, StorageState, DiskOverviewRow, DiskSegment }
+
+export component Installer inherits Window {
+    default-font-family: "Liberation Sans";
+    default-font-size: 14px;
+    background: Theme.c.base;
+    in property <string> version;
+    in property <string> codename;
+    in property <[string]> checks;
+    in property <[string]> results;
+    in property <int> step;
+    in property <string> heading;
+    in property <string> detail;
+    in property <bool> editing;
+    in property <bool> secret;
+    in property <bool> diagnostics;
+    in property <[string]> actions;
+    callback action(int);
+    callback answer(string);
+    callback cancel();
+    if InstallState.state == 0 && root.step == 0: WelcomeView {
+        release: "Voryael v" + root.version + " — " + root.codename;
+        labels: root.checks; values: root.results;
+        diagnostics: root.diagnostics;
+        start => { root.action(0); }
+        settings => { root.action(1); }
+        quit-requested => { root.action(2); }
+    }
+    if InstallState.state == 0 && root.step != 0: WizardView {
+        step: root.step; detail: root.detail; actions: root.actions;
+        action(i) => { root.action(i); }
+    }
+    if root.editing: TextInputPopup {
+        popup-visible: true; title: root.heading; hint: root.detail; is-password: root.secret;
+        confirmed(text) => { root.answer(text); }
+        closed => { root.cancel(); }
+    }
+    if InstallState.state != 0: InstallView {
+        width: min(root.width, 1280px); height: root.height;
+        x: (root.width - self.width) / 2;
+        quit-requested => { root.action(0); }
+        reboot-requested => { root.action(2); }
+        cancel-requested => { root.cancel(); }
+    }
+}

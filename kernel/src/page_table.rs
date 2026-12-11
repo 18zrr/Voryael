@@ -118,12 +118,14 @@ pub fn init_demand_page() {
 
 /// Handle a page fault for the demand-paged region. Returns true when handled.
 #[allow(static_mut_refs)]
-pub fn handle_fault(address: usize) -> bool {
-    if !(DEMAND_VIRT..DEMAND_VIRT + 4096).contains(&address) {
+pub fn handle_fault(address: usize, error: u64) -> bool {
+    if crate::limine::is_active() || error & !2 != 0
+        || !(DEMAND_VIRT..DEMAND_VIRT + 4096).contains(&address) {
         return false;
     }
 
     unsafe {
+        if DEMAND_PT.0[0] & PRESENT != 0 { return false; }
         DEMAND_PT.0[0] = phys_of(&DEMAND_PAGE) | PRESENT | WRITABLE;
         reload_cr3();
     }

@@ -1,0 +1,120 @@
+import { Theme } from "../styling.slint";
+import { StyledButton } from "../components/styled-button.slint";
+
+export component WelcomeView inherits Rectangle {
+    in property <string> release;
+    in property <[string]> labels;
+    in property <[string]> values;
+    in property <bool> diagnostics;
+    callback start();
+    callback settings();
+    callback quit-requested();
+    background: Theme.c.base;
+
+    StyledButton {
+        x: 16px;
+        y: root.height - self.height - 16px;
+        width: 88px;
+        height: 40px;
+        label: "Reboot";
+        outlined: true;
+        clicked => { root.quit-requested(); }
+    }
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 0px;
+
+        HorizontalLayout {
+            alignment: center;
+
+            VerticalLayout {
+                width: min(600px, root.width - 60px);
+                spacing: 24px;
+                alignment: center;
+
+                // Title
+                VerticalLayout {
+                    spacing: 8px;
+
+                    Text {
+                        text: "Voryael";
+                        color: Theme.c.blue;
+                        font-size: 36px;
+                        font-weight: FontWeight.bold;
+                        horizontal-alignment: center;
+                    }
+
+                    Text {
+                        text: "Offline system installer";
+                        color: Theme.c.subtext0;
+                        font-size: 16px;
+                        horizontal-alignment: center;
+                    }
+                }
+
+                // Status cards
+                VerticalLayout {
+                    spacing: 8px;
+
+                    // Network status
+                    for label[i] in root.labels: Rectangle {
+                        height: 56px;
+                        background: Theme.c.surface0;
+                        border-radius: 10px;
+
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            spacing: 12px;
+
+                            Text {
+                                text: "•";
+                                color: Theme.c.blue;
+                                font-size: 18px;
+                                vertical-alignment: center;
+                                width: 24px;
+                            }
+
+                            Text {
+                                text: label;
+                                color: Theme.c.text;
+                                font-size: 14px;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+
+                            Text {
+                                text: root.values[i];
+                                color: Theme.c.subtext0;
+                                font-size: 14px;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 12px;
+                    if !root.diagnostics: StyledButton { label: "Settings"; outlined: true; height: 44px; clicked => { root.settings(); } }
+                    StyledButton {
+                        label: root.diagnostics ? "Inspect system →" : "Get Started →";
+                        accessible-label: self.label;
+                        height: 44px;
+                        style: Theme.button-primary;
+                        
+                        clicked => { root.start(); }
+                    }
+                }
+
+                Text {
+                    text: root.release;
+                    color: Theme.c.subtext0;
+                    font-size: 11px;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+    }
+}

@@ -1,8 +1,10 @@
 # Status
 
-Published release: **[ZenithOS v0.5.0 — Nebula](https://github.com/18zrr/ZenithOS/releases/tag/v0.5.0)**.
+Published release: **[Voryael v0.6.0 — Eclipse](https://github.com/18zrr/Voryael/releases/tag/v0.6.0)**.
+The previous release is ZenithOS v0.5.0 — Nebula.
 See [release identity](Release-Identity.md) and the root `STATUS.md` for
-current metadata. Verification records below describe earlier development.
+current metadata. The [Voryael rebrand ledger](../overhaul-progress.md) covers
+the current branch. Verification records below describe earlier development.
 
 The Nebula graphical Live ISO includes the [native Servo Browser](../browser-port.md),
 verified in QEMU using guest networking, desktop input and saved files.

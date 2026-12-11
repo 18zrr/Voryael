@@ -4,8 +4,9 @@ See [Display settings](Display-Settings.md) for live resolution switching in
 QEMU/VirtualBox, the Full HD boot default, custom modes and monitor
 refresh-rate limitations.
 
-Zenith OS graphics come from a **Limine-provided linear framebuffer** (VBE on
-BIOS, GOP on UEFI). There is no native GPU driver.
+Voryael graphics come from a **Limine-provided linear framebuffer** (VBE on
+BIOS, GOP on UEFI). A guest driver can present the software compositor to a
+secondary VirtIO GPU. See [graphics controls](../../INTERFACES.md#graphics-controls).
 
 ## Framebuffer
 
@@ -56,10 +57,11 @@ the compositor only after all subsystems are ready, so the screen opens on a
 clean desktop instead of debug spam. Full logs still go to COM1 serial.
 
 Two other full-screen surfaces are drawn: the boot splash during
-initialisation (see [Boot Process](Boot-Process.md)) and the five-step
-installation wizard opened from the Start menu or with `install`. The wizard
-is modal and draws directly to the framebuffer; mouse events are flushed
-around it and the desktop is restored when it exits.
+initialisation (see [Boot Process](Boot-Process.md)) and the installer's
+Slint interface on the installation ISO. In Eclipse the installer occupies
+the whole machine and renders through Slint's software renderer; the
+installed desktop has no wizard and shows read-only **Disks** information.
+See the [installer guide](../eclipse-installer.md).
 
 ## Mouse
 
@@ -107,19 +109,20 @@ and scrolling — stays coherent.
   further presses cycle through mirror-X, flip-Y, and normal. The active mode is
   printed to the console after each press. F12 scancode (`0x58`) is captured by a
   raw-scancode ring in `keyboard.rs` and handled in the shell loop in `task.rs`.
-- **Permanent:** rebuild with `ZENITH_FB_FLIP=xy ./build_iso.sh`. Valid values
+- **Permanent:** rebuild with `VORYAEL_FB_FLIP=xy ./build_iso.sh`. Valid values
   are `x`, `y`, and `xy`; omit for the default orientation used by QEMU.
 
 See [Troubleshooting](Troubleshooting.md) for display problems.
 
 ## Limitations
 
-- No native GPU driver; `nvidia.rs` only detects devices and reads boot
+- `nvidia.rs` only detects devices and reads boot
   registers (no GSP firmware, engine programming, or mode setting). All
   compositing is done on the CPU.
-- Software framebuffer with live switching on Bochs VBE VMs, no physical-GPU
-  mode setting, no HiDPI scaling, no multi-monitor
-  support. Window snapping and animations are supported. Alt+Tab cycles open windows;
+- Software framebuffer with live switching on Bochs VBE VMs; extended
+  output supports integer scale on a firmware/secondary VirtIO pair.
+  Physical Intel modesetting is not supported. Window snapping, tiling
+  and animations are supported. Alt+Tab cycles open windows;
   Alt+Shift+Tab reverses direction.
 - Mouse input works over PS/2 and USB HID. USB keyboard, mouse and root-port
   hotplug support require UHCI; EHCI/xHCI are not supported.

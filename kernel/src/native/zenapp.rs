@@ -1,8 +1,8 @@
-//! Zenith application ABI v1. Only dispatched for an explicitly selected
+//! Voryael application ABI v1. Only dispatched for an explicitly selected
 //! `zenapp` boot module, never for the Linux compatibility runner.
 use super::{native_finish, Space};
 use crate::{allocator, diagnostics, interrupt::InterruptFrame, limine, timer};
-use zenith_elf::PAGE;
+use voryael_elf::PAGE;
 
 /// Compatibility stream retained for native boot applications using calls 12–16.
 pub(super) fn stream_call(space: &mut Space, f: &InterruptFrame, granted: bool) -> i64 {
@@ -134,7 +134,7 @@ pub(super) fn dispatch(space: &mut Space, frame: &InterruptFrame) -> i64 {
             bytes.len() as i64
         }
         3 => {
-            let release = env!("ZENITH_RELEASE").as_bytes();
+            let release = env!("VORYAEL_RELEASE").as_bytes();
             if frame.rsi < release.len() as u64 {
                 return -28;
             }

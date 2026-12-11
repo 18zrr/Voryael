@@ -1,4 +1,4 @@
-//! PCI Driver for Zenith OS
+//! PCI Driver for Voryael
 //!
 //! Implements PCI bus enumeration and driver management for hardware devices.
 

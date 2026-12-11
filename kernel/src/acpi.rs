@@ -6,10 +6,13 @@ use crate::diagnostics;
 
 const RSDP_SIGNATURE: &[u8; 8] = b"RSD PTR ";
 mod power;
+pub(crate) mod madt;
 
 /// Prefer firmware S5, then try the virtual-machine power controls.
 pub fn shutdown() -> ! {
-    diagnostics::println("Shutting down Zenith OS. You may turn off the computer.");
+    crate::nvme::shutdown();
+    crate::xhci::shutdown();
+    diagnostics::println("Shutting down Voryael. You may turn off the computer.");
     crate::wm::render_now();
     unsafe {
         core::arch::asm!("cli");
@@ -24,7 +27,9 @@ pub fn shutdown() -> ! {
 }
 
 pub fn restart() -> ! {
-    diagnostics::println("Restarting Zenith OS.");
+    crate::nvme::shutdown();
+    crate::xhci::shutdown();
+    diagnostics::println("Restarting Voryael.");
     unsafe {
         core::arch::asm!("cli");
         power::reset();
@@ -69,6 +74,10 @@ pub fn init() {
     let accessible = provided != 0
         && (crate::limine::is_active() || provided < 0x1_0000_0000);
     if accessible && report(provided) {
+        return;
+    }
+    if crate::limine::is_active() {
+        diagnostics::debug("ACPI: no valid bootloader RSDP");
         return;
     }
 

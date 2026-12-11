@@ -1,4 +1,4 @@
-//! The Zenith spark mark, embedded as a 128x128 RGB bitmap.
+//! The original spark mark, embedded as a 128x128 RGB bitmap.
 //!
 //! The artwork has a black backdrop, which is convenient: the compositor uses
 //! a screen blend, so the black square disappears into any dark surface while

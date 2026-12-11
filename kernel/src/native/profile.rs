@@ -1,9 +1,9 @@
-//! File broker for a launch-granted Browser profile on the mounted Zenith FS.
+//! File broker for a launch-granted Browser profile on the mounted Voryael FS.
 //! Disk operations run on the kernel page table while all app threads are paused.
 use super::Space;
 use crate::{fs, interrupt::InterruptFrame};
 use alloc::{format, string::String};
-use zenith_fs::FsError;
+use voryael_fs::FsError;
 
 const DIRECTORY: &str = "BrowserData";
 const FILE_LIMIT: u64 = 256 * 1024;
@@ -90,7 +90,7 @@ impl Profile {
         let inode = handle.inode;
         // Explorer can rename or unlink a profile file while Browser is
         // open. Never follow a recycled inode outside the profile directory.
-        let validate = |vol: &mut zenith_fs::disk::ZenithFs<_>| {
+        let validate = |vol: &mut voryael_fs::disk::VoryaelFs<_>| {
             if vol.resolve(&handle.path)? != inode { return Err(FsError::FileNotFound); }
             Ok(())
         };
@@ -111,7 +111,7 @@ impl Profile {
                 fs::volume(|vol| {
                     validate(vol)?;
                     if vol.stat(inode)?.0 > FILE_LIMIT { return Err(FsError::DiskFull); }
-                    // Zenith FS replaces an inode's extents in one journaled transaction.
+                    // Voryael FS replaces an inode's extents in one journaled transaction.
                     let mut contents = vol.read(inode)?;
                     contents.resize(contents.len().max(end as usize), 0);
                     contents[offset as usize..end as usize].copy_from_slice(data);

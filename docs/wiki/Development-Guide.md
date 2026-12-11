@@ -39,8 +39,8 @@ Boot paths: PVH direct load (text), Limine BIOS image, Limine UEFI image, bootab
 | Kernel | `kernel/src/` |
 | Boot configurations | `boot/` |
 | Drivers | `drivers/` and `kernel/src/{pci,ata,acpi,e1000,net,usb,nvidia,mouse,keyboard}.rs` |
-| Filesystems | `filesystem/zenith-fs/` |
-| GUI model | `gui/zenith-ui/` (host `Surface`/theme; the live desktop is `kernel/src/wm.rs`) |
+| Filesystems | `filesystem/voryael-fs/` |
+| GUI model | `gui/voryael-ui/` (host `Surface`/theme; the live desktop is `kernel/src/wm.rs`) |
 | Applications | `userland/` |
 | Tooling | `tools/` |
 

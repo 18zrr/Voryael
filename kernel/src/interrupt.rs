@@ -115,6 +115,12 @@ extern "C" {
     fn isr45();
     fn isr46();
     fn isr47();
+    fn isr240();
+    fn isr80();
+    fn isr81();
+    fn isr241();
+    fn isr242();
+    fn isr255();
 }
 
 const ISRS: [unsafe extern "C" fn(); 48] = [
@@ -145,17 +151,24 @@ pub fn init() {
         for (vector, handler) in ISRS.iter().enumerate() {
             IDT[vector] = IdtEntry::new(*handler as usize as u64, selector, GATE_FLAGS);
         }
-
-        let idtr = Idtr {
-            limit: (core::mem::size_of_val(&IDT) - 1) as u16,
-            base: IDT.as_ptr() as u64,
-        };
-        core::arch::asm!("lidt [{}]", in(reg) &idtr, options(nostack));
+        for (vector, handler) in [(240, isr240 as unsafe extern "C" fn()), (241, isr241),
+                                   (242, isr242), (255, isr255), (80,isr80), (81,isr81)] {
+            IDT[vector] = IdtEntry::new(handler as usize as u64, selector, GATE_FLAGS);
+        }
+        load_idt();
 
         init_pic();
     }
 
     diagnostics::debug("IDT and PIC initialized");
+}
+
+/// All APs install a private GDTR with the same kernel code selector before
+/// loading this immutable IDT; only the BSP handles legacy PIC interrupts.
+pub(crate) unsafe fn load_idt() {
+    let idtr = Idtr { limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
+                      base: core::ptr::addr_of!(IDT) as u64 };
+    core::arch::asm!("lidt [{}]", in(reg) &idtr, options(nostack));
 }
 
 /// Remap the 8259A PIC so IRQs 0-15 map to vectors 32-47.
@@ -176,12 +189,12 @@ unsafe fn init_pic() {
 
 /// Enable maskable interrupts with `sti`.
 pub fn enable_interrupts() {
-    unsafe { core::arch::asm!("sti", options(nostack, preserves_flags)); }
+    unsafe { core::arch::asm!("sti", options(nostack)); }
 }
 
 /// Disable maskable interrupts with `cli`.
 pub fn disable_interrupts() {
-    unsafe { core::arch::asm!("cli", options(nostack, preserves_flags)); }
+    unsafe { core::arch::asm!("cli", options(nostack)); }
 }
 
 /// Run `f` with interrupts masked when they were enabled. This makes shared
@@ -202,25 +215,22 @@ where
     result
 }
 
-const EXCEPTION_NAMES: [&str; 32] = [
-    "Divide Error", "Debug", "NMI", "Breakpoint", "Overflow", "Bound Range Exceeded",
-    "Invalid Opcode", "Device Not Available", "Double Fault", "Coprocessor Segment Overrun",
-    "Invalid TSS", "Segment Not Present", "Stack-Segment Fault", "General Protection Fault",
-    "Page Fault", "Reserved", "Floating Point Error", "Alignment Check", "Machine Check",
-    "SIMD Floating Point", "Virtualization", "Control Protection", "Reserved", "Reserved",
-    "Reserved", "Reserved", "Reserved", "Reserved", "Reserved", "Reserved", "Hypervisor Injection",
-    "VMM Communication",
-];
-
 /// Common Rust interrupt entry point.
 #[no_mangle]
 pub extern "C" fn rust_interrupt_handler(frame: &mut InterruptFrame) {
+    crate::crash::stop_if_fatal();
     match frame.vector {
         14 => page_fault(frame),
-        0..=31 => exception(frame),
+        0..=31 => crate::crash::exception(frame),
         32 => timer::tick(),
         33 => keyboard::irq(),
         44 => crate::mouse::irq(),
+        240..=242 => crate::smp::irq(frame.vector),
+        80 | 81 => {
+            DEVICE_IRQS[(frame.vector-80) as usize].fetch_add(1,core::sync::atomic::Ordering::Relaxed);
+            crate::smp::device_eoi();
+        }
+        255 => {} // APIC spurious interrupts have no EOI.
         _ => {}
     }
 
@@ -235,6 +245,9 @@ pub extern "C" fn rust_interrupt_handler(frame: &mut InterruptFrame) {
     }
 }
 
+pub(crate) static DEVICE_IRQS:[core::sync::atomic::AtomicUsize;2]=
+    [const {core::sync::atomic::AtomicUsize::new(0)};2];
+
 /// Hardware pushes the user stack and SS after RFLAGS on a privilege change.
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -246,80 +259,28 @@ pub struct UserFrame {
 
 #[no_mangle]
 pub extern "C" fn rust_user_interrupt_handler(frame: &mut UserFrame, _fx: &mut [u8;512]) {
+    crate::crash::stop_if_fatal();
     if crate::native::trap(frame, _fx) {
         return;
     }
     rust_interrupt_handler(&mut frame.regs);
 }
 
-/// Report an unexpected CPU exception with full register state, then halt.
-fn exception(frame: &InterruptFrame) {
-    let vector = frame.vector as usize;
-    let name = EXCEPTION_NAMES.get(vector).copied().unwrap_or("Unknown");
-    diagnostics::puts("[exception] ");
-    diagnostics::puts(name);
-    diagnostics::puts(" (vector=");
-    diagnostics::put_hex(frame.vector);
-    diagnostics::puts(") error=");
-    diagnostics::put_hex(frame.error_code);
-    diagnostics::puts("\n  rip=");
-    diagnostics::put_hex(frame.rip);
-    diagnostics::puts(" rflags=");
-    diagnostics::put_hex(frame.rflags);
-    diagnostics::puts(" rax=");
-    diagnostics::put_hex(frame.rax);
-    diagnostics::puts(" rbx=");
-    diagnostics::put_hex(frame.rbx);
-    diagnostics::puts("\n  rcx=");
-    diagnostics::put_hex(frame.rcx);
-    diagnostics::puts(" rdx=");
-    diagnostics::put_hex(frame.rdx);
-    diagnostics::puts(" rsi=");
-    diagnostics::put_hex(frame.rsi);
-    diagnostics::puts(" rdi=");
-    diagnostics::put_hex(frame.rdi);
-    diagnostics::puts("\n");
-    halt();
-}
-
-/// Halt the CPU forever.
-fn halt() -> ! {
-    loop {
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack)) }
-    }
-}
-
 /// Page fault: attempt recovery, otherwise report and halt.
 fn page_fault(frame: &InterruptFrame) {
     let cr2 = crate::page_table::fault_address();
 
-    if crate::page_table::handle_fault(cr2) {
+    if crate::page_table::handle_fault(cr2, frame.error_code) {
         return;
     }
-    let code = frame.error_code;
-    // Crash reporting must never take console locks: the fault may have
-    // happened while the recovery console held them.
-    diagnostics::serial_puts("[page fault] address=");
-    diagnostics::serial_put_hex(cr2 as u64);
-    diagnostics::serial_puts(" error=");
-    diagnostics::serial_put_hex(code);
-    diagnostics::serial_puts(" ");
-    diagnostics::serial_puts(if code & 1 != 0 { "P=1 " } else { "P=0 " });
-    diagnostics::serial_puts(if code & 2 != 0 { "W " } else { "R " });
-    diagnostics::serial_puts(if code & 4 != 0 { "U " } else { "S " });
-    diagnostics::serial_puts(if code & 8 != 0 { "RSVD " } else { "" });
-    diagnostics::serial_puts(if code & 16 != 0 { "I/D " } else { "" });
-    diagnostics::serial_puts(" rip=");
-    diagnostics::serial_put_hex(frame.rip);
-    diagnostics::serial_puts("\n");
-    halt();
+    crate::crash::exception(frame)
 }
 
 /// Read the current interrupt flag state (true when interrupts are enabled).
 pub fn interrupts_enabled() -> bool {
     let flags: u64;
     unsafe {
-        core::arch::asm!("pushfq; pop {}", out(reg) flags, options(nostack));
+        core::arch::asm!("pushfq; pop {}", out(reg) flags);
     }
     flags & (1 << 9) != 0
 }

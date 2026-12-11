@@ -10,10 +10,11 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from data_image import create_data_image
 
 from PIL import Image
 from test_aurora_pointer import ROOT, expect_label, glyph
-from release_metadata import metadata
+from release_metadata import live_iso, metadata
 
 FG = (242, 244, 255)
 MUTED = (179, 190, 212)
@@ -86,17 +87,19 @@ class Desktop:
 
 
 @contextmanager
-def boot(iso, work, disk, extra_args=(), nic="none", rtc="base=2026-12-31T23:59:38,clock=vm"):
+def boot(iso, work, disk, extra_args=(), nic="none", rtc="base=2026-12-31T23:59:38,clock=vm",
+         prompt=b"voryael> ", boot_media=None):
     log, qmp = work / "serial", work / "qmp"
     log.write_bytes(b"")
     with subprocess.Popen(["qemu-system-x86_64", "-display", "none", "-m", "512",
-                           "-vga", "std", *extra_args, "-nic", nic, "-boot", "d", "-cdrom", str(iso),
+                           "-vga", "std", *extra_args, "-nic", nic,
+                           *(boot_media if boot_media is not None else ["-boot", "d", "-cdrom", str(iso)]),
                            "-rtc", rtc,
                            *(["-drive", f"id=fixture,file={disk},format=raw,if=ide,index=0"] if disk else []),
                            "-serial", f"file:{log}", "-qmp", f"unix:{qmp},server=on,wait=off"]) as vm:
         try:
             deadline = time.monotonic() + 45
-            while b"zenith> " not in log.read_bytes():
+            while prompt not in log.read_bytes():
                 if time.monotonic() > deadline or vm.poll() is not None:
                     raise RuntimeError(log.read_text(errors="replace")[-2000:])
                 time.sleep(.1)
@@ -189,7 +192,7 @@ def view_and_sampling_checks(iso, work, disk):
         d.enter("about.txt")
         d.keys("e", "ctrl-v", "ctrl-s", "esc")
         version, codename = metadata()
-        assert f"ZenithOS v{version} - {codename}\nKernel: {version}\nArchitecture: x86_64".encode() in disk.read_bytes()
+        assert f"Voryael v{version} - {codename}\nKernel: {version}\nArchitecture: x86_64".encode() in disk.read_bytes()
         d.keys("d")
         d.enter("empty")
         d.keys("home", "ret")
@@ -244,7 +247,7 @@ def view_and_sampling_checks(iso, work, disk):
         d.keys("esc", "ctrl-g")
         d.click(890, 306)
         # The generic preferences file sorts before Text in ascending Kind order.
-        d.label("desktop.prefs", 386, 355)
+        d.label("voryael.prefs", 386, 355)
         d.label("about.txt", 578, 355)
         d.click(890, 306)
         grid_by_kind(d)
@@ -255,18 +258,18 @@ def view_and_sampling_checks(iso, work, disk):
         d.launch("monitor")
         time.sleep(2)
         d.keys("ctrl-f", "spc", "esc")
-        d.label("Zenith Monitor", 428, 166)
+        d.label("Voryael Monitor", 428, 166)
         d.keys("spc")
         d.move(20, 20)
         d.keys("alt-tab", "alt-tab")
-        d.label("Paused - Zenith Monitor", 428, 166)
+        d.label("Paused - Voryael Monitor", 428, 166)
         d.keys("f1")
         d.label("S: change sort column", 408, 242)
         d.keys("d", "esc")
         d.click(778, 175)
         d.label("Space: pause / resume", 408, 282)
         d.keys("esc", "spc")
-        d.label("Zenith Monitor", 428, 166)
+        d.label("Voryael Monitor", 428, 166)
         d.click(868, 433)
         d.move(20, 20)
         d.label("Resume", 828 + (88 - sum(glyph(c)[0] for c in "Resume")) // 2, 424)
@@ -276,7 +279,7 @@ def view_and_sampling_checks(iso, work, disk):
         assert d.shot().crop(dashboard).tobytes() == snapshot
         d.keys("r")
         d.label("Last sample: pending", 416, 424, MUTED)
-        d.label("Zenith Monitor", 428, 166)
+        d.label("Voryael Monitor", 428, 166)
         time.sleep(2)
         d.keys("spc")
         stamp = (416, 424, 620, 445)
@@ -351,7 +354,7 @@ def run(iso, work, disk):
         d.click(830, 175)
         d.launch("explorer")
         d.keys("home", "spc", "down", "spc", "f5", "f2")
-        # alpha, beta, counter.txt and desktop.prefs are the root listing.
+        # alpha, beta, counter.txt and voryael.prefs are the root listing.
         count = "2 selected / 4 total"
         d.label(count, 980 - sum(glyph(c)[0] for c in count), 673, MUTED)
         # With two other windows, Explorer cascades 52 pixels.
@@ -388,7 +391,7 @@ def run(iso, work, disk):
         offset = serial.stat().st_size
         d.enter("sion")
         version, codename = metadata()
-        assert f"ZenithOS v{version} - {codename} (x86_64, Limine)".encode() in serial.read_bytes()[offset:]
+        assert f"Voryael v{version} - {codename} (x86_64, Limine)".encode() in serial.read_bytes()[offset:]
         d.click(1255, 77)
         d.keys("spc", "down", "ret")
         d.focus(None)
@@ -402,7 +405,7 @@ def run(iso, work, disk):
         d.launch("settings")
         # Two seconds survived. The accent and landscape are back at defaults.
         record = b"ZP\x05\x00\x02\x00\x05\x20\x03\x02\x01\x00\x00\x00\x00\x00\x00"
-        assert fixture_file(disk, "desktop.prefs") == record
+        assert fixture_file(disk, "voryael.prefs") == record
         d.keys("tab", "tab")
         assert d.shot().crop(wallpaper_area).tobytes() == landscape
         d.click(580, 347)
@@ -414,16 +417,14 @@ def run(iso, work, disk):
 
 
 if __name__ == "__main__":
-    iso = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "zenith.iso"
+    iso = Path(sys.argv[1]) if len(sys.argv) > 1 else live_iso()
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         disk = work / "desktop.img"
-        with disk.open("wb") as f:
-            f.truncate(64 << 20)
+        create_data_image(disk, 64)
         run(iso, work, disk)
         disk = work / "view.img"
-        with disk.open("wb") as f:
-            f.truncate(64 << 20)
+        create_data_image(disk, 64)
         view_and_sampling_checks(iso, work, disk)
         print("PASS: Explorer view and sorting after reboot, directory states, clipboard and Monitor pause/resume")
         for option, rate in [("VGA.refresh_rate=60000", "60 Hz"), ("VGA.edid=off", "Not reported")]:

@@ -1,10 +1,10 @@
-# Zenith Design Language
+# Voryael Design Language
 
-Zenith UI uses a dark instrument-panel layout: a quiet work surface, short
+Voryael UI uses a dark instrument-panel layout: a quiet work surface, short
 accent lines to locate focus, and one bright selection per group. **Afterglow**
 is the theme. **Meridian**, the default wallpaper, draws two sets of orbital
 contours at the actual display resolution. The Nightfall landscape and the
-gradient remain selectable. Nebula is the OS series codename.
+gradient remain selectable. Eclipse is the OS series codename.
 
 ## Surfaces and components
 
@@ -25,7 +25,7 @@ Search distinguishes applications, settings, files and folders by **text**.
 On short windows, settings and notification history scroll within the body.
 Decorative shadows are optional; the outline carries the panel boundary.
 
-The shared code is in `gui/zenith-ui/src/`: `design.rs` defines state colors
+The shared code is in `gui/voryael-ui/src/`: `design.rs` defines state colors
 and dimensions, `paint.rs` draws clipped rounded controls and panels with
 cached corner distances, and `geometry.rs` describes half-open pixel bounds.
 The kernel supplies the framebuffer, cached glyph masks, event routing and app

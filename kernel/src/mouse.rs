@@ -406,9 +406,9 @@ pub fn present() -> bool {
 }
 
 /// Mark a USB HID mouse as ready. Its reports share the window-manager queue.
-pub fn usb_ready() {
+pub(crate) fn set_usb_present(present:bool) {
     crate::interrupt::without_interrupts(|| {
-        MOUSE.lock().usb = true;
+        MOUSE.lock().usb = present;
     });
 }
 

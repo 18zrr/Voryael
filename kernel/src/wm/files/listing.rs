@@ -146,7 +146,7 @@ impl Files {
                 } else {
                     CARD_LINE
                 };
-                zenith_ui::paint::panel(f, stride, rect, 7, rim, surface);
+                voryael_ui::paint::panel(f, stride, rect, 7, rim, surface);
             } else if hovered || offset % 2 == 1 {
                 rounded_rect(f, stride, h, rect.x, rect.y, rect.w, rect.h, 4, surface);
             }
@@ -168,7 +168,7 @@ impl Files {
                 filename(f, stride, h, x + 36, y + 2, type_x - 8, name, *folder);
             }
             if marked || hovered || current {
-                zenith_ui::paint::panel(
+                voryael_ui::paint::panel(
                     f,
                     stride,
                     checkbox,

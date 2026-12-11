@@ -1,23 +1,23 @@
-# Makefile for Zenith UI components
+# Makefile for Voryael UI components
 
 .PHONY: all build release clean test fmt check
 
 all: build
 
 build:
-	cargo build --manifest-path zenith-ui/Cargo.toml
+	cargo build --manifest-path voryael-ui/Cargo.toml
 
 release:
-	cargo build --release --manifest-path zenith-ui/Cargo.toml
+	cargo build --release --manifest-path voryael-ui/Cargo.toml
 
 clean:
-	cargo clean --manifest-path zenith-ui/Cargo.toml
+	cargo clean --manifest-path voryael-ui/Cargo.toml
 
 test:
-	cargo test --manifest-path zenith-ui/Cargo.toml
+	cargo test --manifest-path voryael-ui/Cargo.toml
 
 fmt:
-	cargo fmt --manifest-path zenith-ui/Cargo.toml
+	cargo fmt --manifest-path voryael-ui/Cargo.toml
 
 check:
-	cargo check --manifest-path zenith-ui/Cargo.toml
+	cargo check --manifest-path voryael-ui/Cargo.toml

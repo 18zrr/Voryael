@@ -1,4 +1,4 @@
-//! File Manager application for Zenith OS
+//! File Manager application for Voryael
 //!
 //! This module provides the core functionality for file management operations
 //! including browsing, copying, moving, deleting and creating files and directories.
@@ -40,7 +40,7 @@ impl FileManager {
 
     /// List contents of a directory
     pub fn list_directory(&self, _path: &str) -> Result<Vec<String>, FileManagerError> {
-        // In a real implementation this would interact with Zenith FS
+        // In a real implementation this would interact with Voryael FS
         Ok(vec![".".to_string(), "..".to_string()])
     }
 

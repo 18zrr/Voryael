@@ -1,8 +1,9 @@
 use crate::{display, fs::volume};
-use zenith_fs::FsError;
-use zenith_ui::motion::Preset;
+use voryael_fs::FsError;
+use voryael_ui::motion::Preset;
 
-const NAME: &str = "desktop.prefs";
+const NAME: &str = "voryael.prefs";
+const LEGACY_NAME: &str = "desktop.prefs";
 
 #[derive(Clone, Copy, PartialEq)]
 #[repr(u8)]
@@ -58,7 +59,12 @@ impl Prefs {
     };
     pub fn load() -> Self {
         volume(|fs| {
-            let id = fs.resolve(NAME)?;
+            // Read the old file until the first successful save. Leave it
+            // in place so the same disk can still boot the previous release.
+            let id = match fs.resolve(NAME) {
+                Err(FsError::FileNotFound) => fs.resolve(LEGACY_NAME)?,
+                result => result?,
+            };
             let data = fs.read_range(id, 0, 18)?;
             let [b'Z', b'P', version, accent, wall, wl, wh, hl, hh, ref tail @ ..] = data[..]
             else {
@@ -142,7 +148,8 @@ impl Prefs {
                 self.preset as u8,
             ];
             match fs.resolve(NAME) {
-                Ok(id) => fs.write(id, &bytes),
+                Ok(id) if fs.read_range(id, 0, 2)? == b"ZP" => fs.write(id, &bytes),
+                Ok(_) => Err(FsError::InvalidPath),
                 Err(FsError::FileNotFound) => fs.create_with_data(NAME, &bytes).map(|_| ()),
                 Err(e) => return Err(e),
             }

@@ -11,9 +11,10 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from data_image import create_data_image
 
 from PIL import Image
-from release_metadata import metadata
+from release_metadata import live_iso, metadata
 
 ROOT = Path(__file__).resolve().parents[1]
 FONT = (ROOT / "kernel/src/ui_font.alpha").read_bytes()
@@ -222,13 +223,12 @@ def exercise(io, work, disk, log, usb):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--usb", action="store_true")
-    parser.add_argument("--iso", type=Path, default=ROOT / "zenith.iso")
+    parser.add_argument("--iso", type=Path, default=live_iso())
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         disk, log, qmp = (work / name for name in ("data.img", "serial", "qmp"))
-        with disk.open("wb") as image:
-            image.truncate(64 << 20)
+        create_data_image(disk, 64)
         devices = ["-usb", "-device", "usb-mouse"] if args.usb else []
         with subprocess.Popen(["qemu-system-x86_64", "-display", "none", "-m", "512", "-nic", "none",
                                "-vga", "std", "-global", "VGA.vgamem_mb=64", "-boot", "d", "-cdrom", str(args.iso),
@@ -236,7 +236,7 @@ def main():
                                "-serial", f"file:{log}", "-qmp", f"unix:{qmp},server=on,wait=off"]) as vm:
             try:
                 deadline = time.monotonic() + 45
-                while not log.exists() or b"zenith> " not in log.read_bytes():
+                while not log.exists() or b"voryael> " not in log.read_bytes():
                     if time.monotonic() > deadline or vm.poll() is not None:
                         raise RuntimeError("VM did not reach shell")
                     time.sleep(.1)

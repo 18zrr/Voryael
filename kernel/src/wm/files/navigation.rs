@@ -233,7 +233,7 @@ impl Files {
     fn crumbs(&self, w: &Window, mut visit: impl FnMut(Rect, &str, &str)) {
         let bar = Self::address(w);
         let root = Rect::new(bar.x, bar.y, 88, bar.h);
-        visit(root, "Zenith FS", "");
+        visit(root, "Voryael FS", "");
         let mut right = (root.right() + self.tab.dir.split('/').filter(|s| !s.is_empty())
             .map(|s| ui_art::text_width(s) + 22).sum::<i32>()).min(bar.right()-48);
         let mut path = self.tab.dir.as_str();
@@ -335,7 +335,7 @@ impl Files {
         }
         let bar = Self::address(w);
         let editing = matches!(self.mode, Mode::Search | Mode::Location);
-        zenith_ui::paint::panel(f,stride,bar,7,if editing { accent } else { CARD_LINE }, SEARCH_BG);
+        voryael_ui::paint::panel(f,stride,bar,7,if editing { accent } else { CARD_LINE }, SEARCH_BG);
         if editing {
             let label = if self.mode == Mode::Search { "Find:" } else { "Path:" };
             draw_text(f,stride,h,bar.x+8,bar.y+3,bar.right(),label,accent);
@@ -386,7 +386,7 @@ impl Files {
                 28,
             )
         };
-        visit(rect(0), "Zenith FS", Place::Path(""));
+        visit(rect(0), "Voryael FS", Place::Path(""));
         let max_rows = w.h.saturating_sub(TITLEBAR_H + 96) / 32;
         let mut row = 1;
         if max_rows >= 2 && self.entries.iter().any(|(_, folder)| *folder) {

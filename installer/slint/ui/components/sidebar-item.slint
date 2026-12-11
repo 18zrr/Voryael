@@ -1,0 +1,50 @@
+import { Theme } from "../styling.slint";
+import { RadioDot } from "radio-dot.slint";
+
+export component SidebarItem inherits Rectangle {
+    in property <string> label;
+    in property <int> state; // 0=pending, 1=current, 2=done
+    in property <int> step-index;
+
+
+    height: 36px;
+    background: state == 1 ? Theme.c.surface0 : transparent;
+    border-radius: Theme.radius-sm;
+    accessible-role: text;
+    accessible-label: root.label;
+
+    HorizontalLayout {
+        padding-left: Theme.spacing-md;
+        spacing: Theme.spacing-sm;
+        alignment: start;
+
+        // Current step uses the triangle glyph (it's directional, hard to
+        // draw with shapes); pending and done use real circles via RadioDot
+        // for clean baseline alignment with the label text.
+        if state == 1: Text {
+            text: "\u{25b8}";
+            color: Theme.c.blue;
+            font-size: Theme.font-base;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            width: 16px;
+        }
+        if state != 1: RadioDot {
+            width: 16px;
+            dot-size: 10px;
+            filled: state == 2;
+            dot-color: state == 2 ? Theme.c.green : Theme.c.overlay0;
+        }
+
+        Text {
+            text: root.label;
+            color: state == 1 ? Theme.c.blue
+                 : state == 2 ? Theme.c.green
+                 : Theme.c.overlay0;
+            font-size: Theme.font-base;
+            font-weight: state == 1 ? 600 : 400;
+            vertical-alignment: center;
+        }
+    }
+
+}

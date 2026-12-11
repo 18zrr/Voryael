@@ -27,7 +27,7 @@ assembly entry points.
 | `net.rs` | DHCP, UDP, TCP frame construction and RX dispatch |
 | `usb.rs` | UHCI host controller, control transfers, HID boot-mouse polling |
 | `nvidia.rs` | GPU detection and MMIO probing |
-| `fs.rs` | Mounts Zenith FS, FAT32, NTFS, ext4 test partitions |
+| `fs.rs` | Mounts Voryael FS, FAT32, NTFS, ext4 test partitions |
 | `framebuffer.rs` / `font.rs` / `vga.rs` | Graphics and consoles |
 | `limine.rs` | Native Limine request responses |
 | `memory.rs` / `paging.rs` / `process.rs` / `syscalls.rs` | Earlier scaffolding modules |

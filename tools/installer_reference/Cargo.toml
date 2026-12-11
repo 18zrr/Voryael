@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "eclipse-reference"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["libm", "unsafe-single-threaded", "compat-1-18", "renderer-software"] }
+
+[build-dependencies]
+slint-build = "=1.19.1"

@@ -1,7 +1,7 @@
-//! Zenith OS Driver Framework
+//! Voryael Driver Framework
 //!
 //! This module provides the core infrastructure for managing hardware drivers
-//! in the Zenith operating system.
+//! in the Voryael operating system.
 
 #![no_std]
 #![deny(warnings)]

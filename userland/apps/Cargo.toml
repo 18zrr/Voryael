@@ -1,0 +1,9 @@
+[workspace]
+members = ["sdk", "desktop"]
+resolver = "2"
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+codegen-units = 1

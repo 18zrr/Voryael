@@ -1,4 +1,4 @@
-//! Calculator application for Zenith OS
+//! Calculator application for Voryael
 //!
 //! This module provides basic calculator functionality with support for 
 //! arithmetic operations and scientific functions.

@@ -1,4 +1,4 @@
-"""Boot native x86-64 processes on Zenith, without a host browser or Linux guest."""
+"""Boot native x86-64 processes on Voryael, without a host browser or Linux guest."""
 import argparse
 import os
 from pathlib import Path
@@ -36,11 +36,11 @@ message: .ascii "hello from a native ELF process\\n"
 
 
 def run(work, modules, expected, mode="", save=None, entry="runelf", kernel=None, extra_files=(),
-        nic="none", rtc="base=utc", disk=None):
+        nic="none", rtc="base=utc", disk=None, cpus=1, until="voryael> "):
     limine = Path(os.environ.get("LIMINE_DIR") or subprocess.check_output(["limine", "--print-datadir"], text=True).strip())
     config = work / "limine.conf"
     config.write_text("timeout: 0\n/Native execution test\n    protocol: limine\n"
-                      f"    kernel_path: boot():/kernel.bin\n    cmdline: zenith {entry} {mode}\n"
+                      f"    kernel_path: boot():/kernel.bin\n    cmdline: voryael {entry} {mode}\n"
                       + "".join(f"    module_path: boot():/{name}\n" for name, _ in modules))
     iso = work / "native.iso"
     build(iso, [("limine.conf", str(config)), ("kernel.bin", str(kernel or ROOT / "kernel/kernel-limine.bin")),
@@ -52,6 +52,7 @@ def run(work, modules, expected, mode="", save=None, entry="runelf", kernel=None
     log = work / "serial"
     log.write_bytes(b"")
     vm = subprocess.Popen(["qemu-system-x86_64", "-m", "2048", "-cpu", "max", "-cdrom", str(iso),
+                           "-smp", str(cpus), "-accel", "tcg,thread=multi",
                            *(["-drive", f"file={disk},format=raw,if=ide,index=0"] if disk else []),
                            "-boot", "d", "-display", "none", "-nic", nic, "-rtc", rtc, "-monitor", "none",
                            "-serial", f"file:{log}", "-no-reboot"])
@@ -59,10 +60,10 @@ def run(work, modules, expected, mode="", save=None, entry="runelf", kernel=None
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
             text = log.read_bytes().decode(errors="replace")
-            if "zenith> " in text or vm.poll() is not None:
+            if until in text or vm.poll() is not None:
                 break
             time.sleep(.1)
-        for phrase in [*expected, "zenith> "]:
+        for phrase in [*expected, until]:
             if phrase not in text:
                 raise RuntimeError(f"Missing {phrase!r}:\n{text[-2500:]}")
         print("PASS:", "; ".join(expected))
@@ -76,15 +77,17 @@ def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("--loader", type=Path, default=Path("/lib64/ld-linux-x86-64.so.2"))
     ns = args.parse_args()
-    subprocess.run(["make", "-C", str(ROOT / "kernel"), "image-limine",
-                    "CARGO_BUILD_FLAGS=--features native-run"], check=True)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        kernel = work / "kernel.bin"
+        subprocess.run(["make", "-C", ROOT / "kernel", "image-limine", f"LIMINE_IMAGE={kernel}",
+                        "CARGO_BUILD_FLAGS=--locked --features native-run"], check=True)
         src = work / "hello.s"
         src.write_text(HELLO)
         subprocess.run(["as", "-o", work / "hello.o", src], check=True)
         subprocess.run(["ld", "-o", work / "hello", work / "hello.o"], check=True)
-        run(work, [("hello", work / "hello")], ["hello from a native ELF process", "[runelf] status=23"])
+        run(work, [("hello", work / "hello")], ["hello from a native ELF process", "[runelf] status=23"],
+            kernel=kernel)
         # Exercise the actual dynamic linker with one small shared object.
         src.write_text(".global _start\n.text\n_start: call hello@PLT\n")
         subprocess.run(["as", "-o", work / "start.o", src], check=True)
@@ -94,12 +97,12 @@ def main():
                         work / "start.o", work / "libhello.so"], check=True)
         modules = [("program", work / "program"), ("linker", ns.loader)]
         run(work, modules,
-            ["error while loading shared libraries", "[runelf] status=127"])
+            ["error while loading shared libraries", "[runelf] status=127"], kernel=kernel)
         archive = work / "root.tar"
         with tarfile.open(archive, "w", format=tarfile.USTAR_FORMAT, dereference=True) as tar:
             tar.add(work / "libhello.so", "lib/libhello.so")
         run(work, [*modules, ("root.tar", archive)],
-            ["hello from a native ELF process", "[runelf] status=23"])
+            ["hello from a native ELF process", "[runelf] status=23"], kernel=kernel)
 
 
 if __name__ == "__main__":

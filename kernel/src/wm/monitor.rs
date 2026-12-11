@@ -194,7 +194,7 @@ impl Wm {
             }
             let chart_x = left + 115;
             let chart_w = (right - chart_x).max(0) as usize;
-            zenith_ui::chart::percentage_chart(
+            voryael_ui::chart::percentage_chart(
                 frame,
                 self.width,
                 (chart_x, gy, chart_w, 34),
@@ -225,8 +225,8 @@ impl Wm {
         } else {
             value.push_str("Not mounted");
         }
-        self.monitor_row(frame, left, y + 300, right, "Zenith FS v5", value.as_str());
-        let (read, written) = crate::ata::sector_counts();
+        self.monitor_row(frame, left, y + 300, right, "Voryael FS v5", value.as_str());
+        let (read, written) = crate::block::sector_counts();
         let mut io = TextBuffer::new();
         io.push_dec(read);
         io.push_str(" / ");

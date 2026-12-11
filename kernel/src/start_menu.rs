@@ -5,14 +5,18 @@
 
 use crate::sync::SpinLock;
 
-pub const APPS: [(&str, u32); 7] = [
+pub const APPS: &[(&str, u32)] = &[
     ("Terminal", 0x0092_C3FF),
-    ("Zenith Monitor", 0x0085_DDD0),
-    ("Zenith Settings", 0x00BE_AAFF),
+    ("Voryael Monitor", 0x0085_DDD0),
+    ("Voryael Settings", 0x00BE_AAFF),
     ("About", 0x00F5_AAD5),
-    ("Installer", 0x00FF_BA8C),
+    ("Disks", 0x00FF_BA8C),
     ("Browser", 0x008B_D7ED),
     ("Explorer - File Manager", 0x00ED_CC8B),
+    #[cfg(feature="installed-system")]
+    ("Code", 0x00AD_DDD8),
+    #[cfg(feature="installed-system")]
+    ("Photos", 0x00DE_9CAF),
 ];
 
 pub const APP_COUNT: usize = APPS.len();
@@ -75,7 +79,7 @@ fn ranked(state: &State, out: &mut [usize; APP_COUNT]) -> usize {
     let mut scores = [0; APP_COUNT];
     let mut count = 0;
     for (index, (name, _)) in APPS.iter().enumerate() {
-        if let Some(score) = zenith_ui::search::score(name, query) {
+        if let Some(score) = voryael_ui::search::score(name, query) {
             scores[index] = score;
             out[count] = index;
             count += 1;

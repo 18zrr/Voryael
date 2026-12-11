@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "kernel",
     "kernel/elf",
+    "installer/slint",
+    "update",
     "drivers",
     "drivers/acpi",
     "drivers/pci",
@@ -11,8 +13,8 @@ members = [
     "drivers/hid",
     "drivers/network",
     "drivers/storage",
-    "filesystem/zenith-fs",
-    "gui/zenith-ui",
+    "filesystem/voryael-fs",
+    "gui/voryael-ui",
     "userland/terminal",
     "userland/filemanager",
     "userland/systemsettings",
@@ -23,7 +25,8 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
+repository = "https://github.com/18zrr/Voryael"
 
 [profile.dev]
 panic = 'abort'
@@ -35,5 +38,5 @@ codegen-units = 1
 panic = 'abort'
 
 # The compositor is pixel-bound; keep it fast while other crates stay small.
-[profile.release.package.zenith-kernel]
+[profile.release.package.voryael-kernel]
 opt-level = 2

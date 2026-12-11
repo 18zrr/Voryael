@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the Zenith OS kernel library and, when the bare-metal target is
+# Build the Voryael kernel library and, when the bare-metal target is
 # available, link it with the assembly entry point into kernel.bin.
 set -euo pipefail
 

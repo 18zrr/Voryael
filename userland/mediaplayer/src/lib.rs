@@ -1,4 +1,4 @@
-//! Media Player application for Zenith OS
+//! Media Player application for Voryael
 //!
 //! This module provides basic media playback functionality with support for 
 //! audio and video files.

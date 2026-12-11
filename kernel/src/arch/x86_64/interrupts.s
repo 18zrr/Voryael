@@ -1,4 +1,4 @@
-# x86_64 interrupt stubs for Zenith OS.
+# x86_64 interrupt stubs for Voryael.
 # Each stub pushes (error_code, vector) and jumps to the common handler so the
 # Rust handler sees a uniform InterruptFrame.
 
@@ -75,6 +75,47 @@ ISR_NOERR 44
 ISR_NOERR 45
 ISR_NOERR 46
 ISR_NOERR 47
+ISR_NOERR 80
+ISR_NOERR 81
+ISR_NOERR 240
+ISR_NOERR 241
+ISR_NOERR 242
+ISR_NOERR 255
+
+# Enter on Limine's AP stack; use the BSP root containing the guarded
+# worker stacks before jumping onto one. Only kernel code runs on APs.
+.global worker_entry
+worker_entry:
+    cli
+    cld
+    mov core_root(%rip), %rax
+    mov %rax, %cr3
+    mov 24(%rdi), %rsp
+    xor %ebp, %ebp
+    mov %cr4,%rax
+    or $0x600,%rax
+    mov %rax,%cr4
+    lgdt worker_gdtr(%rip)
+    pushq $8
+    lea 1f(%rip),%rax
+    push %rax
+    lretq
+1:
+    mov $16,%eax
+    mov %eax,%ss
+    mov %eax,%ds
+    mov %eax,%es
+    call worker_start
+    ud2
+
+.section .rodata
+.balign 8
+worker_gdt:
+.quad 0, 0x00af9a000000ffff, 0x00cf92000000ffff
+worker_gdtr:
+.word 23
+.quad worker_gdt
+.section .text
 
 .global isr_common
 .type isr_common, @function

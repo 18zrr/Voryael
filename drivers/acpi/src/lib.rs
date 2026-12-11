@@ -1,4 +1,4 @@
-//! ACPI Driver for Zenith OS
+//! ACPI Driver for Voryael
 //!
 //! Implements Advanced Configuration and Power Interface support for hardware power management.
 

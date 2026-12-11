@@ -1,23 +1,35 @@
-# ZenithOS v0.5.0 — Nebula
+# Voryael v0.6.0 — Eclipse
 
-**Latest release:** [ZenithOS v0.5.0 — Nebula](https://github.com/18zrr/ZenithOS/releases/tag/v0.5.0).
+Published release: [Voryael v0.6.0 — Eclipse](https://github.com/18zrr/Voryael/releases/tag/v0.6.0).
+The previous release is ZenithOS v0.5.0 — Nebula.
 Type `keybinds` in Terminal for a shortcut reference. Press **Super+Space** for
-Zenith Search or **F3** for Control Center. Settings → Style saves the motion
+Voryael Search or **F3** for Control Center. Settings → Style saves the motion
 preset, reduced motion, accent and wallpaper. See the [desktop guide](docs/desktop_manual.md),
 [design language](docs/DESIGN_LANGUAGE.md) and [verification results](STATUS.md).
+For signed updates to installed VM images and packages, see the
+[Updater guide](docs/updater.md).
 
-![Zenith Search over the Meridian desktop in QEMU at 1280×800](docs/nebula-search.png)
+![Voryael Search over the desktop in QEMU at 1280×800](docs/nebula-search.png)
 
-Zenith OS is an independent x86_64 operating system written in Rust, with
+Voryael is an independent x86_64 operating system written in Rust, with
 assembly for the boot entry points. It uses a custom monolithic kernel, a
-custom filesystem (Zenith FS), and a custom graphical environment (Zenith UI).
+custom filesystem (Voryael FS), and a custom graphical environment (Voryael UI).
 
 Release identity comes from `workspace.package.version` in `Cargo.toml` and
 `release-codenames.txt`. Patch releases retain their series codename.
-Nebula is the 0.5.x release codename; Zenith UI is the desktop environment
+Eclipse is the 0.6.x release codename; Voryael UI is the desktop environment
 and Afterglow is its theme. See [release policy](AGENTS.md).
 
-## Download v0.5.0
+## Downloads: Voryael v0.6.0 — Eclipse
+
+- [Installer ISO — x86_64](https://github.com/18zrr/Voryael/releases/download/v0.6.0/voryael-v0.6.0-eclipse-x86_64-installer.iso) (default image)
+- [Live desktop ISO — x86_64](https://github.com/18zrr/Voryael/releases/download/v0.6.0/voryael-v0.6.0-eclipse-x86_64-live.iso)
+- [BIOS disk image — x86_64](https://github.com/18zrr/Voryael/releases/download/v0.6.0/voryael-v0.6.0-eclipse-x86_64-bios.img)
+- [UEFI disk image — x86_64](https://github.com/18zrr/Voryael/releases/download/v0.6.0/voryael-v0.6.0-eclipse-x86_64-uefi.img)
+- [SHA-256 sums](https://github.com/18zrr/Voryael/releases/download/v0.6.0/voryael-v0.6.0-eclipse-SHA256SUMS)
+- [Release notes and verification record](docs/eclipse-installer.md)
+
+## Previous release: ZenithOS v0.5.0
 
 - [Live BIOS ISO with Browser — x86_64](https://github.com/18zrr/ZenithOS/releases/download/v0.5.0/zenithos-v0.5.0-nebula-x86_64.iso)
 - [BIOS disk image — x86_64](https://github.com/18zrr/ZenithOS/releases/download/v0.5.0/zenithos-v0.5.0-nebula-x86_64-bios.img)
@@ -26,21 +38,30 @@ and Afterglow is its theme. See [release policy](AGENTS.md).
 
 To build the published Live ISO from source, check out tag `v0.5.0`.
 `./build_iso.sh` produces `zenithos-v0.5.0-nebula-x86_64.iso` and `zenith.iso`.
-Build metadata tools require Python 3.11 or newer.
+Those released files and their names are unchanged.
 
-`build_iso.sh` also copies the versioned ISO and latest `zenith.iso` to
-`/mnt/data/ZenithOS/All-iso`.
-Set `ZENITH_ISO_ARCHIVE_DIR` to use another destination.
+Check out tag `v0.6.0` to build this release. `./build_iso.sh` produces
+`voryael-v0.6.0-eclipse-x86_64.iso` and `voryael.iso`; builds copy both to
+`/mnt/data/Voryael-files/All-iso`.
+Set `VORYAEL_ISO_ARCHIVE_DIR` to use another destination. Build metadata
+tools require Python 3.11 or newer. See the [rebrand ledger](docs/overhaul-progress.md).
 
-## What's new in v0.5.0
+The **default ISO is installer-only**. Boot with a blank
+192 MiB ATA primary-master image with a serial, a CPU providing RDRAND
+(`-cpu max` in QEMU) and 1 GiB RAM. Setup runs offline and refuses nonblank
+disks. After install, remove the ISO and boot the disk to log in. See the
+[native Slint installer and verification record](docs/eclipse-installer.md).
+`./build_iso.sh --live` builds the separately named developer Live image.
+
+## Browser in the Live image
 
 The graphical Live ISO includes **Browser**, powered by Servo running on
-ZenithOS. Open it from Start, type a URL in Zenith Search, or open an HTML
+Voryael. Open it from Start, type a URL in Voryael Search, or open an HTML
 file in Explorer. The separate BIOS and UEFI disk images boot the desktop
 without Browser. In any image, type `keybinds` in Terminal to see the
 [keyboard shortcuts](docs/keybinds.txt).
 
-See the [Nebula source tree](https://github.com/18zrr/ZenithOS/tree/v0.5.0),
+See the [published Nebula source tree](https://github.com/18zrr/ZenithOS/tree/v0.5.0),
 [getting started guide](docs/wiki/Getting-Started.md), and
 [Browser guide](docs/browser-port.md).
 
@@ -52,8 +73,8 @@ For earlier versions, see the [release history](RELEASE_NOTES.md).
 boot/           Limine bootloader configurations
 kernel/         Rust kernel + x86_64 assembly + linker scripts
 drivers/        Driver framework and hardware drivers
-filesystem/zenith-fs/   Zenith FS v5, FAT32, NTFS, ext4 drivers + VFS
-gui/zenith-ui/  Zenith UI Surface/theme model
+filesystem/voryael-fs/   Voryael FS v5, FAT32, NTFS, ext4 drivers + VFS
+gui/voryael-ui/  Voryael UI Surface/theme model
 userland/       Terminal, file manager, settings, calculator, browser,
                 media player, system monitor
 tools/          Image-building helpers (FAT16/FAT32/NTFS/ext4/ISO)
@@ -88,7 +109,7 @@ composed in RAM and only changed scanline spans are copied to the framebuffer.
   indicators, a link-status indicator and the real-time clock read from CMOS.
 - **Start menu**: tap either **Windows key** or click Start. Type to filter apps, use the
   arrow keys to move, **Enter** to launch and **Esc** to close; clicking outside
-  the panel also closes it. The Installer entry opens the graphical wizard.
+  the panel also closes it. **Disks** displays read-only storage information.
 - **Session controls**: the launcher's mint, lilac and apricot buttons provide
   **Log out**, **Restart** and **Shut down**. Log out closes desktop windows and
   shows a welcome screen; click **Enter workspace** or press **Enter** to return.
@@ -115,60 +136,60 @@ composed in RAM and only changed scanline spans are copied to the framebuffer.
 - **Switch windows**: **Alt+Tab** cycles through open windows, including
   minimized ones. **Alt+Shift+Tab** cycles in reverse.
 - **Persistent preferences**: Settings saves accent, landscape/gradient wallpaper,
-  and applied resolution to `desktop.prefs` on Zenith FS. Safe graphics skips
+  and applied resolution to `voryael.prefs` on Voryael FS. Existing
+  `desktop.prefs` settings are used until the first successful save.
+  Safe graphics skips
   the saved mode. Without a writable disk, changes last for the session only.
 
-For a persistent QEMU desktop, create a **new** data disk once, then use the
-same image on subsequent boots:
+For an installed QEMU desktop, create a **new** target file, then use the
+same disk without the ISO on subsequent boots:
 
 ```sh
-qemu-img create -f raw zenith-data.img 64M
-qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -boot d -cdrom zenith.iso \
-  -drive file=zenith-data.img,format=raw,if=ide,index=0
+python3 -c 'with open("voryael-target.img", "xb") as f: f.truncate(192 << 20)'
+qemu-system-x86_64 -m 1024 -cpu max -nic none -boot d -cdrom voryael.iso \
+  -drive if=none,id=target,file=voryael-target.img,format=raw \
+  -device ide-hd,drive=target,bus=ide.0,unit=0,serial=target01
 ```
-- First boot initializes Zenith FS only on a data disk with an empty boot
-  sector and a fully blank 16 MiB target region. An unreadable or unrecognized
-  region is left untouched.
+- Type the target serial when prompted, create your account(s), and confirm
+  with `ERASE`. After setup finishes, remove `-boot d -cdrom voryael.iso`
+  from the command to boot the installed disk.
 - **Keyboard focus**: typing goes to the active app or open menu. Terminal
   receives commands only while focused. **F12** cycles display orientation.
 
-The `zenith-ui` crate provides the shared Afterglow palette and a host-side
+The `voryael-ui` crate provides the shared Afterglow palette and a host-side
 software `Surface` for tests and demos; the live desktop is drawn by the kernel's own
 window manager (`kernel/src/wm.rs`).
 
 ### Browse the web on the Live ISO
 
 ```sh
-./build_iso.sh
-qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -boot d -cdrom zenith.iso
+./build_iso.sh --live
+qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -boot d -cdrom voryael-v0.6.0-eclipse-x86_64-live.iso
 ```
 
 Choose **Start → Browser**, or type `browser` in Terminal. Use **Ctrl+L**
-to enter a URL. Servo renders HTML, CSS and JavaScript inside Zenith userspace
-and connects through the guest NIC. Zenith Search opens web addresses, and
+to enter a URL. Servo renders HTML, CSS and JavaScript inside Voryael userspace
+and connects through the guest NIC. Voryael Search opens web addresses, and
 Explorer opens selected HTML files. Attach a writable data disk for
 persistent bookmarks, history and downloads.
 
 See [Browser: build dependencies, shortcuts and limits](docs/browser-port.md).
 To test the ISO with QEMU and Pillow, run
-`python3 tools/test_servo_desktop.py zenith.iso`.
+`python3 tools/test_servo_desktop.py voryael-v0.6.0-eclipse-x86_64-live.iso`.
 
 ## Graphical boot and installer
 
-Zenith OS shows a Deepin-inspired graphical boot splash during real hardware
-initialisation: a logo, status messages and a progress bar. After the desktop
-appears, open the Start menu and choose **Installer** (or type `install` in the
-terminal) to open a five-step graphical installation wizard (Welcome, Disk,
-Confirm, Install, Done) with a step sidebar, keyboard navigation (Up/Down,
-Enter, Backspace, Esc) and a real Zenith FS write. The wizard is modal and
-restores the desktop when it closes. When no writable disk is available — for
-example when booting the CD image — it reports the failure honestly rather than
-faking success.
+Boot `voryael.iso` to open the native Slint installer. **Get Started** opens
+the disk inventory. Select the target, type its serial, choose the keyboard
+and account-prompt language, and create one or two local accounts. Review
+the target before typing `ERASE`. Setup scans every sector for existing data,
+copies the offline payload, flushes it, and verifies it by reading it back.
+The installed system prompts for a password before opening the desktop.
 
 ## Interactive shell
 
 The boot log goes to COM1 serial only; the screen shows a clean desktop with
-the terminal window active. At the `zenith> ` prompt, type `help` to see the
+the terminal window active. At the `voryael> ` prompt, type `help` to see the
 available commands:
 
 ```
@@ -182,7 +203,7 @@ gpu       detected GPU info
 acpi      ACPI RSDP pointer
 history   recent commands
 version   show OS version
-about     about Zenith OS
+about     about Voryael
 echo      print text
 uptime    seconds since boot
 clear     clear the screen
@@ -197,7 +218,7 @@ implemented subsystems — nothing is simulated.
 
 ## Current status (verified)
 
-- **52 workspace tests passed**, with a successful locked workspace build.
+- **61 workspace tests passed**, with a successful locked workspace build.
 - QEMU PS/2 and USB pointer regressions verified scroll direction and bounds,
   file activation, unsupported content, detached-disk errors and unchanged
   disk contents after reopening a document.
@@ -209,7 +230,7 @@ implemented subsystems — nothing is simulated.
   hardware tests were performed. See [release notes](RELEASE_NOTES.md).
 - `cargo test --workspace --locked` runs the host-side regression suite.
   To exercise file editing, window switching and persistence through a reboot,
-  build a fresh ISO and run `python3 tools/test_desktop_storage.py zenith.iso`.
+  build a fresh ISO and run `python3 tools/test_desktop_storage.py voryael.iso`.
   The test creates its own temporary data disk.
 - Boots four ways: QEMU PVH direct load, Limine BIOS disk image, Limine UEFI
   image + OVMF, and the bootable ISO. The graphical desktop was boot-verified on
@@ -222,13 +243,15 @@ implemented subsystems — nothing is simulated.
 - Drivers: PCI, ATA PIO read/write, ACPI RSDP, e1000 (TX/MAC/link), UHCI USB
    host controller with HID report/boot-protocol mouse enumeration and polling, NVIDIA
   detection/probing, PS/2 mouse (IRQ12).
-- Zenith FS v5: write-ahead journaling with replay, extents, 64-bit file sizes
+- Voryael FS v5: write-ahead journaling with replay, extents, 64-bit file sizes
   and sparse files (tested with a 200 GiB file), Unix rwx permissions with
-  owner/group and `chmod`/`chown`, nested directories, VFS trait. FAT32, NTFS
-  and ext4 drivers are read-only and read test files from disk.
+  owner/group and `chmod`/`chown`, nested directories and a VFS mount table.
+  FAT32 supports bounded edits on provisioned media; NTFS and ext4 have
+  restricted read-only mounts.
 - Network stack: DHCP, UDP echo and TCP handshake/echo frame construction and
-  TX are implemented; DHCP DISCOVER is transmitted. **RX is not validated** —
-  no packets were ever received in QEMU, so end-to-end networking is unproven.
+  TX and RX support the guest Ethernet stack. QEMU verifies DHCP, DNS and
+  Browser traffic. Wi-Fi currently reports PCI candidates and AX200 firmware
+  status; no radio link or wireless traffic has been verified.
 
 ## Known limitations
 
@@ -240,20 +263,22 @@ implemented subsystems — nothing is simulated.
   EHCI/xHCI controllers are not initialised.
 - Compositing is software-only, capped at roughly 100 Hz. Resolution can be
   changed live in Settings on QEMU/VirtualBox Bochs VBE adapters; physical PCs
-  use the boot-time Limine mode. There is no native GPU mode setting, monitor
-  Hz control, HiDPI scaling or multi-monitor support.
+  use the boot-time Limine mode. The [optional VirtIO backend](INTERFACES.md#graphics-controls)
+  supports a two-output desktop and independent integer scaling. Native
+  physical modesetting and monitor Hz control remain unverified.
 - UEFI boot was verified with **512 MiB** of guest RAM. With 128 MiB the Limine
   loader itself runs out of high memory before the kernel starts.
-- e1000 RX path is written but unvalidated; no live DHCP/UDP/TCP exchange.
 - Scheduling is cooperative; no APIC preemption.
-- FAT32/NTFS/ext4 are read-only; no VFS mount table.
+- Ordinary FAT media, NTFS and ext4 are read-only; see the
+  [mount and format limits](docs/wiki/Filesystems.md).
 - Native GPU driver (nouveau for RTX 4070 SUPER) and Linux compatibility are
   not implemented — they need proprietary firmware/hardware or an OS-scale
   effort. Graphics come from Limine's VBE/GOP framebuffer.
 - Regular desktop apps remain kernel-hosted. The opt-in native ABI supports
   a user-mode example, notifications, statistics and exit; concurrent
   independent desktop processes and a user-space window/event ABI remain future work.
-- No login/authentication: kernel starts as root.
+- The developer Live system has no login. Installed systems require a
+  non-root account.
 
 ## Building and booting
 
@@ -263,50 +288,49 @@ cargo test --workspace --locked
 ./build.sh                      # release build of all userland apps
 ./test_build.sh                 # workspace + kernel verification
 make -C kernel qemu             # QEMU PVH direct load
-./build_image.sh                # BIOS disk image  -> zenith.img
-./build_uefi_image.sh           # UEFI disk image  -> zenith-uefi.img
+./build_image.sh                # BIOS disk image  -> voryael.img
+./build_uefi_image.sh           # UEFI disk image  -> voryael-uefi.img
 ```
 
 Boot a disk image (or the ISO below). Use `-display gtk` (or your default
 display) to see the desktop instead of `-display none`:
 ```bash
-qemu-system-x86_64 -m 512 -drive format=raw,file=zenith.img -serial stdio
-qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -cdrom zenith.iso -boot d -serial stdio
+qemu-system-x86_64 -m 512 -drive format=raw,file=voryael.img -serial stdio
+qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -cdrom voryael.iso -boot d -serial stdio
 ```
 
 QEMU's default PS/2 mouse works without extra flags. To attach a USB HID mouse
 as well, add `-usb -device usb-mouse`:
 
 ```bash
-qemu-system-x86_64 -m 512 -drive format=raw,file=zenith.img -serial stdio \
+qemu-system-x86_64 -m 512 -drive format=raw,file=voryael.img -serial stdio \
   -usb -device usb-mouse
 ```
 
 UEFI needs enough RAM for OVMF plus Limine; 512 MiB is the verified setting:
 ```bash
-cp /usr/share/edk2/x64/OVMF_VARS.4m.fd /tmp/zenith-vars.fd
+cp /usr/share/edk2/x64/OVMF_VARS.4m.fd /tmp/voryael-vars.fd
 qemu-system-x86_64 -m 512M \
   -drive if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd \
-  -drive if=pflash,format=raw,file=/tmp/zenith-vars.fd \
-  -drive format=raw,file=zenith-uefi.img -serial stdio
+  -drive if=pflash,format=raw,file=/tmp/voryael-vars.fd \
+  -drive format=raw,file=voryael-uefi.img -serial stdio
 ```
 
 ## ISO image
 
-`./build_iso.sh` builds `zenith.iso` with Limine's BIOS bootloader using
+`./build_iso.sh` builds the installer `voryael.iso` with Limine using
 `pycdlib` and the [native Browser toolchain](docs/browser-port.md#build-and-verify).
-The ISO9660 image includes `browser.elf`, `home.html`, `notices.zip`, the kernel,
-wallpaper, and Limine's El Torito BIOS boot entry:
+The ISO9660 image includes an offline desktop/Browser disk payload and
+El Torito entries for BIOS and UEFI. The disk builder needs dosfstools,
+mtools and util-linux `sfdisk`.
 
 ```bash
 ./build_iso.sh
-qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -cdrom zenith.iso -boot d -serial stdio
+qemu-system-x86_64 -m 1024 -cpu max -nic none -cdrom voryael.iso -boot d -serial stdio
 ```
 
-The ISO is **verified bootable** in QEMU: it loads Limine, the kernel, the
-compositor, PS/2 and USB HID mouse input, and the interactive shell. The
-Browser ISO is padded to 128 MiB for BIOS CD reads. Separate BIOS and UEFI
-disk images are also available.
+This diskless example opens the installer for inspection. The automated
+gate creates and attaches its own disposable target.
 
 If your VM displays the framebuffer rotated or mirrored (e.g. the taskbar
 appears at the top and text reads backwards), **press F12** in the VM. The first press
@@ -316,7 +340,7 @@ The console prints the active mode after each press.
 To make a configuration permanent, rebuild with the orientation flag:
 
 ```bash
-ZENITH_FB_FLIP=xy ./build_iso.sh     # 180-degree rotation
+VORYAEL_FB_FLIP=xy ./build_iso.sh     # 180-degree rotation
 ```
 
 Valid values: `x` (mirror horizontally), `y` (flip vertically), `xy` (rotate

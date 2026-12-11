@@ -1,12 +1,12 @@
-# ZenithOS project instructions
+# Voryael project instructions
 
 Follow all existing instructions in `DEVELOPMENT_RULES.md`, `INTERFACES.md`,
 `ARCHITECTURE.md`, and `DECISIONS.md`. This policy supplements them.
 
 ## Permanent release codename policy
 
-Official format: **ZenithOS v<version> — <codename>**.
-Current development identity: **ZenithOS v0.5.0 — Nebula**.
+Official format: **Voryael v<version> — <codename>**.
+Current development identity: **Voryael v0.6.0 — Eclipse**.
 
 | Version series | Codename |
 |---|---|
@@ -35,7 +35,7 @@ Current development identity: **ZenithOS v0.5.0 — Nebula**.
    documentation. The centralized version is `workspace.package.version` in
    `Cargo.toml`; `release-codenames.txt` is the machine-readable registry.
    Kernel metadata inherits that version and validates the registry at build.
-4. Release codenames are separate from the desktop environment (Zenith UI),
+4. Release codenames are separate from the desktop environment (Voryael UI),
    theme (Afterglow), and wallpaper artwork.
 5. During release preparation check source constants, build configuration,
    kernel information, Settings, About, terminal output, boot screens,
@@ -43,7 +43,7 @@ Current development identity: **ZenithOS v0.5.0 — Nebula**.
    and generated distribution filenames.
 6. GitHub titles use the official format. Obtain the title with
    `python3 tools/release_metadata.py title`. Artifact names use lowercase
-   codenames, e.g. `zenithos-v0.3.1-nightfall-x86_64.iso`. Keep semantic-version
+   codenames, e.g. `voryael-v0.6.0-eclipse-x86_64.iso`. Keep semantic-version
    Git tags such as `v0.3.1`; never rename existing tags.
 7. ASCII-only framebuffer fonts may display `-` instead of the em dash.
    Preserve the canonical Unicode title in metadata and documentation.
@@ -57,6 +57,6 @@ and metadata checks when integrating release identity changes.
 ## Local ISO copies
 
 Keep new ISOs in the project directory and also copy the versioned ISO and
-the latest `zenith.iso` alias to `/mnt/data/ZenithOS/All-iso`.
-`build_iso.sh` does this automatically using `/mnt/data/ZenithOS/All-iso`;
-`ZENITH_ISO_ARCHIVE_DIR` can override that destination.
+the latest `voryael.iso` alias to `/mnt/data/Voryael-files/All-iso`.
+`build_iso.sh` does this automatically using `/mnt/data/Voryael-files/All-iso`;
+`VORYAEL_ISO_ARCHIVE_DIR` can override that destination.

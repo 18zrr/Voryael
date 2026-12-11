@@ -1,20 +1,20 @@
-# ZenithOS v0.5.0 — Nebula desktop guide
+# Voryael v0.6.0 — Eclipse desktop guide
 
 **Start menu (Launchpad):** tap either **Windows key** (Super) to open the
 menu. Type an app name and press Enter to launch it. Tap the key again or
 press Esc to dismiss. The menu responds on key release so you can still use
 **Super+Space** for Search.
 
-**Zenith Search:** press **Super+Space**, or open **F3 → Zenith Search**.
+**Voryael Search:** press **Super+Space**, or open **F3 → Voryael Search**.
 Type to rank apps, Settings pages, Control Center and up to 64 cached entries
 from the current Explorer tab. File results are available while Explorer is open
 in browse mode. Arrows or the wheel select; Enter or a click opens a result.
 Choosing a file reveals it in Explorer. Esc or an outside click dismisses Search.
 Queries never run shell commands or scan the disk.
 
-**Zenith Settings:** choose a page in the sidebar (tabs on narrow windows), or
+**Voryael Settings:** choose a page in the sidebar (tabs on narrow windows), or
 use Tab/Shift+Tab. On System, click the interval button or press Enter to
-cycle Monitor's sampling interval. Settings persist on writable Zenith FS.
+cycle Monitor's sampling interval. Settings persist on writable Voryael FS.
 Display changes require a supported guest adapter. On **Style**, **Restore
 defaults** asks before restoring the lilac accent, Meridian wallpaper,
 Balanced preset and standard motion.
@@ -29,10 +29,20 @@ in Control Center edit the same saved preferences. Economy uses immediate
 transitions, suppresses shadows and caps scheduling at 30 frames/s. The other
 presets target up to 60. Safe graphics overrides visual effects for that boot.
 
+**Tiling:** press **Ctrl+Alt+T** to arrange windows, or press it again to
+restore their previous bounds. **Ctrl+Alt+F** floats the focused window;
+drag a floating window to another output and re-tile it there. Set spacing
+in the terminal with `tile gap 16`. Layout choices last for the session.
+
+**Additional display in QEMU:** with standard VGA and a secondary VirtIO GPU,
+use `gpu extend`, then `gpu left` or `gpu right` to place the VirtIO output.
+`gpu 2x` scales that output; `gpu off` returns to the boot framebuffer.
+See the [graphics controls](../INTERFACES.md#graphics-controls) for limits.
+
 The desktop's upper-right badge and **Settings → Display** show the monitor's
 preferred refresh rate in Hz, or **Not reported** if unavailable.
 
-**Zenith Monitor:** CPU activity is the share of elapsed scheduler time spent
+**Voryael Monitor:** CPU activity is the share of elapsed scheduler time spent
 outside the idle task on the boot CPU. The second graph shows usage of the
 128 MiB kernel heap, not total physical RAM. Up to 60 samples are shown;
 closing/minimizing a live Monitor resets the visible history. **Pause**
@@ -46,7 +56,7 @@ Scroll for storage, boot and
 input details. Use `tasks` in Terminal for the raw task counters.
 Press **S** to switch between CPU share (highest first) and ID (lowest first).
 Press **D** to reverse the current order. Column and direction are saved on
-writable Zenith FS. Missing or unsupported sort settings use ascending ID.
+writable Voryael FS. Missing or unsupported sort settings use ascending ID.
 Ctrl+F filters names; Enter keeps
 the filter and Esc clears it. Disk counters are successful 512-byte PIO
 sector transfers since boot, including metadata I/O.
@@ -63,7 +73,7 @@ Volume control is unavailable. Logout clears both
 notification history and the clipboard.
 
 **Screenshot:** press **F10** to save the desktop, including the pointer, to
-the root of the mounted Zenith FS volume. Press **F3** for the notification
+the root of the mounted Voryael FS volume. Press **F3** for the notification
 with its filename (for example, `/Screenshot-0001.qoi`) or a save error.
 Captures use lossless QOI at the guest resolution and never replace an
 existing file. Explorer's **F5** refreshes the listing.
@@ -87,7 +97,7 @@ window. Closing a background window leaves the active window in front.
 Alt+Tab / Alt+Shift+Tab cycle applications. About shows release metadata,
 boot mode, memory and available display/pointer information.
 
-## Zenith Explorer
+## Voryael Explorer
 
 ![Explorer in grid view, with folder navigation, file-type labels and a marked file](nebula-explorer.png)
 
@@ -99,7 +109,7 @@ recent folders from the active tab. Ctrl+F filters the current folder by name on
 Esc or the highlighted **Clear** button clears the filter. Click **Name** or **Kind** to sort; click the active
 header again to reverse direction. Grid/List or Ctrl+G changes the view.
 The active tab's view, sort column, and direction are remembered on writable
-Zenith FS, including after reboot.
+Voryael FS, including after reboot.
 
 Click **Path** in the breadcrumb bar or press **Ctrl+L** to enter a folder path: `/` starts at the volume root, while a
 relative path starts in the current tab's folder. `.` and `..` are supported.
@@ -153,7 +163,7 @@ overwritten by Copy or Save As. Errors are shown in the status area.
 
 ## Browser
 
-Open Browser from Launchpad, enter a web address in Zenith Search, or open
+Open Browser from Launchpad, enter a web address in Voryael Search, or open
 an `.html` or `.htm` file in Explorer. Ctrl+L edits the address; Ctrl+T opens
 a tab and Ctrl+Tab switches tabs. Bookmarks, History and Download are in the
 toolbar. [Browser controls and storage limits](browser-port.md) describes the
@@ -179,3 +189,15 @@ then retry the session action.
 
 Documents are limited to 4 KiB of printable ASCII and LF newlines. There is no
 Unicode editor or undo history. File copy is limited to 256 KiB.
+
+## Installed sessions
+
+On an installed disk, sign in with the username and password chosen during
+setup. Open **Disks** from Start to inspect the ATA model, serial, capacity
+and validated GPT ranges. Disks has no format or erase button.
+
+Use **Super+L** or `lock` in Terminal to cover the desktop and suspend
+interactive dispatch. Only the current account can resume it. Use Log out
+to end the session; after reboot, another account can sign in to its own
+private desktop volume. The separately named Live developer image has no
+account database or login screen.

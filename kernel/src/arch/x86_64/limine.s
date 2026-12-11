@@ -14,6 +14,12 @@ limine_base_revision:
 .quad 0
 
 .global limine_framebuffer_request
+.global limine_mp_request
+limine_mp_request:
+.quad 0xc7b1dd30df4c8b88, 0x0a82e883a194f07b
+.quad 0x95a67b819a1b857e, 0xa0b61b723b6a73e0
+.quad 0, 0, 1
+
 limine_framebuffer_request:
 .quad 0xc7b1dd30df4c8b88, 0x0a82e883a194f07b
 .quad 0x9d5827dcd881dd75, 0xa3148604f6fab11b

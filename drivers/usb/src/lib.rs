@@ -1,4 +1,4 @@
-//! USB Driver for Zenith OS
+//! USB Driver for Voryael
 //!
 //! Implements Universal Serial Bus support for peripheral devices.
 

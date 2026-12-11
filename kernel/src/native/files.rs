@@ -4,23 +4,14 @@ use super::*;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone,Copy)]
-struct File { bytes: &'static [u8], name: &'static str, ino: u64, pos: usize }
+struct File { bytes: &'static [u8], ino: u64, pos: usize }
 static mut FDS: [Option<File>; 64] = [None; 64];
 const MAP_START: u64 = BASE + 0x600000;
 static TRACE: [AtomicUsize;8] = [const {AtomicUsize::new(0)};8];
-static mut TEXT: [Option<(&str,u64,u64,u64)>;128] = [None;128];
-
-pub(super) fn describe(pc:u64) {
-    for &(name,begin,end,offset) in unsafe{ &*core::ptr::addr_of!(TEXT) }.iter().flatten() {
-        if (begin..end).contains(&pc) {
-            log::serial_puts(name);log::serial_puts("+");log::serial_put_hex(pc-begin+offset);
-        }
-    }
-}
 
 fn lookup(path: &str) -> Option<File> {
     let member = super::archive::find(limine::module_bytes(2)?, path)?;
-    Some(File { bytes: member.bytes, name: member.name, ino: member.offset as u64, pos: 0 })
+    Some(File { bytes: member.bytes, ino: member.offset as u64, pos: 0 })
 }
 
 fn mmap(s: &mut Space, f: &interrupt::InterruptFrame) -> i64 {
@@ -44,11 +35,6 @@ fn mmap(s: &mut Space, f: &interrupt::InterruptFrame) -> i64 {
     if addr < BASE + 0x600000 || addr % PAGE as u64 != 0 || end > stack_address() - PAGE as u64 { return -12; }
     let source = if f.r10 & 32 == 0 {
         let Some(file) = fd(f.r8) else { return -9 };
-        if prot&4!=0 {
-            if let Some(slot)=unsafe{&mut *addr_of_mut!(TEXT)}.iter_mut().find(|slot|slot.is_none()) {
-                *slot=Some((file.name,addr,end,f.r9));
-            }
-        }
         Some(file.bytes)
     } else { None };
     for p in (addr..end).step_by(PAGE) {

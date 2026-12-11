@@ -1,9 +1,9 @@
 # FAQ
 
-## Is Zenith OS based on Linux?
+## Is Voryael based on Linux?
 
 No. It is an independent x86_64 OS with a custom monolithic Rust kernel, its own
-filesystem (Zenith FS), and its own framebuffer desktop. A Linux compatibility
+filesystem (Voryael FS), and its own framebuffer desktop. A Linux compatibility
 layer is not implemented and is out of scope. See
 [Architecture](Architecture.md).
 
@@ -17,7 +17,7 @@ boot entry points. See [Development Guide](Development-Guide.md).
 ```bash
 cargo build --workspace && cargo test --workspace
 ./build_iso.sh
-qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -cdrom zenith.iso -boot d -serial stdio
+qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -cdrom voryael.iso -boot d -serial stdio
 ```
 
 Omitting `-display none` shows the graphical desktop. `cd kernel && make qemu`
@@ -33,7 +33,7 @@ pads the image for BIOS CD reads. See [Build System](Build-System.md).
 
 No. The console clears cells and scrolls correctly; the whole framebuffer is
 rotated by the VM. Press **F12** to cycle orientation (first press = 180°), or
-rebuild with `ZENITH_FB_FLIP=xy ./build_iso.sh`. See
+rebuild with `VORYAEL_FB_FLIP=xy ./build_iso.sh`. See
 [Troubleshooting](Troubleshooting.md) and [Graphics](Graphics.md).
 
 ## Does networking work?
@@ -75,7 +75,8 @@ There is a window manager, but it is CPU-drawn, not GPU-accelerated. See
 
 ## What is the current test status?
 
-The locked workspace build passed, as did all 52 workspace tests for v0.5.0.
-The BIOS image, UEFI image and ISO reach the graphical
-desktop; the direct PVH load reaches the text shell. See
+The locked workspace build passed, as did all 61 workspace tests for the
+v0.6.0 development tree. The installer ISO completes a BIOS and UEFI disk
+install and the installed disk boots to the login prompt; the Live image
+reaches the graphical desktop. See
 [Status](Status.md) and [Release Notes](Release-Notes.md).

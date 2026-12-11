@@ -1,11 +1,104 @@
-# Zenith OS - Project Status
+# Voryael - Project Status
 
-Published release: [ZenithOS v0.5.0 — Nebula](https://github.com/18zrr/ZenithOS/releases/tag/v0.5.0).
-The workspace manifest and `release-codenames.txt` are authoritative.
-Canonical artifacts use lowercase codenames; the short image names below
-remain compatibility paths. Older verification records below are historical.
+Published release: [Voryael v0.6.0 — Eclipse](https://github.com/18zrr/Voryael/releases/tag/v0.6.0).
+The previous release is ZenithOS v0.5.0 — Nebula.
+The default ISO boots a freestanding Slint port of the Archinstall-ZFS
+interface. The [Eclipse verification record](docs/eclipse-installer.md) covers
+the installer, supported target, comparison captures and release gates.
+Earlier phase results remain in the [overhaul ledger](docs/overhaul-progress.md).
 
-## Nebula: Fluid Experience Update
+## Installed applications and SDK
+
+The installed system launches separate x86_64 userspace processes for
+Terminal, Code, Photos, Lua, MicroPython and Wasmi. Foreground pipes,
+selected documents, terminal input and optional outbound TCP are bounded by
+the [SDK ABI](docs/native-app-abi.md#installed-foreground-abi-v1). System
+packages and signed third-party packages are managed by the first account.
+The [stage ledger](docs/overhaul-progress.md#stage-installed-applications-and-native-sdk)
+records the installed-system tests and limits.
+
+## Graphics and window layouts
+
+The [graphics stage](docs/overhaul-progress.md#stage-graphics-and-window-layouts)
+adds opt-in VirtIO 2D scanout, a hardware-backed VirGL clear/readback test,
+two-output integer scaling and native dynamic tiling. The desktop and Servo
+continue to render in software. **Physical Intel BLT acceptance is open**;
+the Comet Lake diagnostic has not run on the target device.
+
+## Local updater and packages
+
+Installed systems have a signed package store and native Settings controls.
+System staging and boot-confirmed recovery use a stopped QEMU image and a
+host manager. Builds require explicit root provisioning to accept updates;
+there is no public repository. See the [operator guide](docs/updater.md)
+and [stage evidence](docs/overhaul-progress.md#stage-updater-and-packages).
+
+## Wireless and Bluetooth stage
+
+**Wireless stage: hardware acceptance open.** The selected AX211 has a native
+PCI/CSR probe and packaged runtime/PNVM intake. Initial WPA2-PSK exchange
+and USB HCI scan-state unit tests run on the host. The desktop has a passive
+BLE scan control for a responding controller. No Voryael RF link, physical
+BLE scan or secure pairing has passed; Ethernet remains the only network
+transport. See [actual scope and blockers](docs/overhaul-progress.md#stage-wireless-and-bluetooth).
+
+## Local installer and accounts stage
+
+The default ISO is installer-only. It carries an offline BIOS/UEFI disk
+payload with the full desktop and Servo. Setup accepts one explicitly
+confirmed blank 192 MiB ATA primary master; existing disks are refused.
+The installed system requires a named account, mounts its private profile
+and provides Disks, lock and logout. Installer USB persistence is limited to
+language, keyboard and a sanitized status code. See the [acceptance record,
+source audit and limitations](docs/overhaul-progress.md#stage-installer-media-accounts-and-disks).
+
+## Local storage stage
+
+The kernel shell can list mounts and dispatch paths to v5, FAT32, NTFS and
+ext4. Explicitly provisioned FAT32 volumes passed guest file edits, host
+filesystem checks and interrupted-write recovery. NTFS and ext4 are
+restricted to read-only subsets. Existing v5 disks retained their layout
+and booted with the previous kernel after a clean rollback. The 53 workspace
+tests and separate recovery, desktop and Servo gates passed. See the
+[storage ledger](docs/overhaul-progress.md#stage-storage) for the ISO,
+five source-review pins, test scope and remaining limits.
+
+## Local xHCI and NVMe hardware stage
+
+QEMU tests exercised boot keyboard and mouse hotplug, keyboard input behind
+a USB2 hub, and a guest read of the kernel ELF header from USB optical media.
+An explicitly selected NVMe namespace persisted the installer manifest
+through clean and cold reboots. Tests also checked a 4 KiB namespace refusal,
+real I/O timeouts, PS/2 fallback and byte-for-byte preservation of blank and
+unselected disks. ATA remains the default. See the [scope, source audit and
+test commands](docs/overhaul-progress.md#stage-xhci-and-nvme).
+No physical controller or namespace has been verified.
+
+## Local core architecture
+
+The kernel has booted with 1, 2, 4 and 8 QEMU vCPUs. Each AP ran two
+timer-preempted kernel workers, allocated and returned frames, and
+acknowledged remote TLB invalidations. Two CPL3 services with distinct
+page tables exchanged bounded messages and a read-only grant. A protection
+fault terminated the receiver; its peer finished and the desktop started.
+Injected Rust panic and kernel exception records matched the linked ELF's
+build ID. `nosmp` and the PVH demand-page fallback reached the shell.
+The four-vCPU Servo desktop suite, guest TLS trust/rejection checks,
+native ABI suite, desktop polish and old-disk rollback also passed.
+See the [core results and limits](docs/overhaul-progress.md#stage-core-architecture).
+User processes and ordinary desktop tasks remain on the boot processor.
+
+## Prior Nebula development and release verification
+
+Local Wi-Fi bring-up (after the published release): the Live ISO reads an
+AX200 firmware file and reports PCI wireless candidates in Network settings.
+Three QEMU boots verified missing, truncated and present firmware and
+secondary-bus multifunction PCI discovery. No wireless link or chipset has
+been verified. See the [source audit and hardware gate](docs/wifi.md).
+The desktop regression runs passed for Servo, storage and reboot persistence,
+Nebula desktop controls, desktop and Nightfall polish, and both PS/2 and USB
+pointer input. The standalone Stylo, engine-runtime and JavaScript interpreter
+suites also passed. These tests used QEMU, not a physical wireless link.
 
 **Verified on this build:** locked workspace build and 52 passing Rust tests.
 With 512 MiB in QEMU, the BIOS ISO, BIOS disk, and OVMF UEFI disk reached
@@ -60,17 +153,17 @@ storage regression also preserved an unrecognized disk byte for byte. See
 - **Boot paths**:
   - QEMU PVH direct load: `cd kernel && make qemu` reaches the interactive text
     shell. This path has no linear framebuffer, so it stays text-only.
-  - Limine BIOS image: `./build_image.sh` produces `zenith.img` (MBR + FAT16,
+  - Limine BIOS image: `./build_image.sh` produced `zenith.img` (MBR + FAT16,
     `limine-bios.sys`, `limine.conf`, native Limine kernel). Verified to reach
     the graphical desktop and log `[wm] compositor 1280x800, mouse=1`; a USB HID
     mouse attached with `-usb -device usb-mouse` enumerates and drives the
     cursor.
-  - Limine UEFI image: `./build_uefi_image.sh` produces `zenith-uefi.img` with an
+  - Limine UEFI image: `./build_uefi_image.sh` produced `zenith-uefi.img` with an
     EFI System Partition containing `BOOTX64.EFI` under `/EFI/BOOT/`. Verified
     with OVMF at **512 MiB** of guest RAM, including USB HID mouse enumeration
     and input; at 128 MiB the Limine loader reports
     `High memory allocator: Out of memory` before the kernel starts.
-  - Bootable ISO: `./build_iso.sh` produces the 16 MiB `zenith.iso`, verified to
+  - Early BIOS ISO: `./build_iso.sh` produced the 16 MiB `zenith.iso`, verified to
     reach the graphical desktop with USB HID mouse input.
 - **Desktop and window manager** (`kernel/src/wm.rs`):
   - Software compositor: cached gradient wallpaper and three preallocated
@@ -94,7 +187,7 @@ storage regression also preserved an unrecognized disk byte for byte. See
     bookmark/history rows were checked on the guest disk. The browser reopened
     bookmarks after reboot, supported a diskless session, and preserved existing
     downloads on a name collision. Cancelled and failed downloads left no file.
-    Entering a URL in Zenith Search launched Browser from a cold start. A
+    Entering a URL in Voryael Search launched Browser from a cold start. A
     scrollable page responded to both wheel directions, and a newly loaded
     page applied its `prefers-reduced-motion` CSS after the Settings change.
     WebView TLS tests accepted a valid chain and rejected unknown issuer, name
@@ -132,10 +225,11 @@ storage regression also preserved an unrecognized disk byte for byte. See
   - Real page tables: 4-level identity + higher-half map, CR3 switch, 4 KiB
     demand paging with a verified page-fault recovery test
     (`write 0xdeadbeef to unmapped 0x600000 → handler maps page → read succeeds`).
-  - All 32 CPU exceptions report names, vectors, error codes and registers.
+  - Exception vectors 0–31 have IDT entries. Current fatal reports redact
+    data-bearing registers; see the core architecture section above.
   - Real PCI configuration-space enumeration via I/O ports 0xCF8/0xCFC.
   - ATA PIO sector reads/writes (verified against the boot disk's MBR).
-  - Zenith FS on-disk persistence over ATA: format/mount/create/write/read/
+  - Voryael FS on-disk persistence over ATA: format/mount/create/write/read/
     unlink, Unix-style rwx permissions with owner/group and chmod/chown,
     nested paths, multi-block directories, write-ahead journaling with
     replay, extent-based addressing with 64-bit sizes (files up to 2 TiB,
@@ -162,7 +256,7 @@ storage regression also preserved an unrecognized disk byte for byte. See
     heartbeat task.
 - **Userland / libraries / drivers / filesystem / GUI**: all crates compile;
   logic with meaningful behavior is unit-tested. The live desktop is kernel-side
-  (`kernel/src/wm.rs`); the `zenith-ui` crate remains a host `Surface`/theme
+  (`kernel/src/wm.rs`); the `voryael-ui` crate remains a host `Surface`/theme
   model used by tests and demos.
 
 ## Known limitations
@@ -170,20 +264,21 @@ storage regression also preserved an unrecognized disk byte for byte. See
 - `rustup` is not installed here, so `x86_64-unknown-none` cannot be added; the
   QEMU/Limine images are built from the host static library. This validates the
   boot path and kernel logic but is not a pure cross-compiled bare-metal build.
-- 4 KiB demand paging works for one test page; a general page allocator and
-  recovery for arbitrary faults are not implemented.
-- Serial/VGA, PIC/PIT/keyboard, PCI, ATA, ACPI, e1000 and UHCI touch real
-  hardware. e1000 RX awaits live-traffic testing. USB support is UHCI only:
-  EHCI/xHCI are not initialised, there is no hotplug or USB keyboard support,
-  and only one HID boot-protocol mouse is handled.
-- FAT32, NTFS and ext4 are read-only. Zenith FS has no directory permissions
-  and only single-indirect blocks. NTFS resolves paths by scanning the MFT
-  rather than parsing $INDEX trees.
+- PVH recovers a designated 4 KiB demand page. Limine has a bounded,
+  reclaimable frame pool; general demand paging is not implemented.
+- USB boot HID is implemented for UHCI and xHCI. EHCI is unsupported. USB
+  storage is limited to xHCI bulk-only media, LUN zero. Only the installer
+  has a write path, restricted to its separately marked USB preference sector.
+- The kernel mount table exposes bounded FAT32 root-file edits only on
+  provisioned images. NTFS scans a small contiguous MFT; ext4 admits only a
+  clean journal-less subset. Both are read-only. V5 retains its extent layout
+  and inode permissions, with stronger journal verification; no snapshots.
+  See [storage acceptance and limits](docs/overhaul-progress.md#stage-storage).
 - Framebuffer graphics are provided by Limine (VBE/GOP). Live resolution
   switching is limited to Bochs VBE adapters (QEMU/VirtualBox); physical PCs
-  use the boot-time mode. There is no native GPU driver and all compositing is
-  software with no HiDPI scaling, multi-monitor support, window snapping or
-  Alt-Tab switcher. Monitor refresh rate remains host/firmware-controlled.
+  use the boot-time mode. The secondary VirtIO backend supports a horizontal
+  mixed-DPI desktop. Composition, snapping and dynamic tiling run on the CPU.
+  Monitor refresh rate remains host/firmware-controlled.
   `nvidia.rs` detects NVIDIA GPUs and reads boot registers only — GSP firmware,
   engine programming and mode setting are not implemented.
 - The graphical desktop requires a Limine framebuffer; the direct PVH path is
@@ -193,11 +288,10 @@ storage regression also preserved an unrecognized disk byte for byte. See
 ## Next steps
 
 1. Generalise paging, page-fault recovery, and APIC-based preemption.
-2. Add USB keyboard support, hotplug detection, and EHCI/xHCI initialisation on
-   top of the existing UHCI HID mouse path.
-3. Syscall-backed userland processes and wiring the `zenith-ui` crate to the
+2. Validate physical xHCI and NVMe devices; extend hub and namespace coverage.
+3. Syscall-backed userland processes and wiring the `voryael-ui` crate to the
    live compositor.
-4. Richer window management (Alt-Tab, snapping, animations, HiDPI,
-   multi-monitor).
+4. Verify physical Intel BLT on the selected Comet Lake device; expand
+   the bounded two-output layout only after graphics acceptance.
 5. Validate e1000 RX with live traffic.
 6. Native GPU mode setting (requires hardware/firmware not available here).

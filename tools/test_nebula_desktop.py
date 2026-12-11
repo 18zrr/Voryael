@@ -1,6 +1,8 @@
 """Verify Launchpad, Search, confirmation, cursor restoration and upgrades in QEMU."""
 import argparse
 from pathlib import Path
+from release_metadata import metadata
+from data_image import create_data_image
 import tempfile
 import time
 
@@ -35,7 +37,7 @@ def check_windows_keys(d, accent):
         d.keys(chord)
         assert d.shot().crop(header).tobytes() == closed, chord
     d.keys("meta_r-spc")
-    d.label("Zenith Search", 396, 238, accent)
+    d.label("Voryael Search", 396, 238, accent)
     d.keys("meta_l")  # Replace Search with Launchpad, including in Explorer.
     menu_visible()
     d.keys("esc")
@@ -46,10 +48,9 @@ def run(iso, previous):
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         disk = work / "desktop.img"
-        with disk.open("wb") as file:
-            file.truncate(64 << 20)
+        create_data_image(disk, 64)
         if previous:
-            with boot(previous, work, disk) as d:
+            with boot(previous, work, disk, prompt=b"zenith> ") as d:
                 d.enter("display 1280x800")
                 d.launch("settings")
                 d.keys("ret", "tab", "tab")
@@ -75,14 +76,14 @@ def run(iso, previous):
             while d.shot().crop(bounds).tobytes() != before_snap.tobytes():
                 assert time.monotonic() < deadline, "interrupted snap did not restore original bounds"
             d.keys("meta_l-spc", *"mrdn")
-            d.label("Zenith Search", 396, 238, accent)
+            d.label("Voryael Search", 396, 238, accent)
             d.label("meridian.txt", 488, 324, (18, 25, 42))
             d.keys("ret", "p")  # Reveal the file, then open its Explorer properties.
             d.label("meridian.txt", 394, 200, LILAC)
             d.keys("esc", "meta_l-spc", *"zzzzz")
             d.label("No matches", 406, 326, MUTED)
             d.keys("ret", "esc", "meta_l-spc", *"appearance", "ret", "p", "m")
-            saved = fixture_file(disk, "desktop.prefs")
+            saved = fixture_file(disk, "voryael.prefs")
             assert saved[-2:] == b"\x01\x01" and saved[2] == 5
             if previous:
                 assert saved[3:15] == legacy[3:]
@@ -114,24 +115,25 @@ def run(iso, previous):
             d.keys("esc", "shift-f1", "tab", "ret", "y")
             d.keys("ret")
             d.enter("version")
-            assert b"ZenithOS v0.5.0 - Nebula (x86_64, Limine)" in (work / "serial").read_bytes()
+            version, codename = metadata()
+            assert f"Voryael v{version} - {codename} (x86_64, Limine)".encode() in (work / "serial").read_bytes()
 
         # Disable the i8042 so these input checks can only succeed over USB HID.
         with boot(iso, work, disk, ("-machine", "i8042=off", "-usb", "-device", "usb-kbd", "-no-shutdown")) as d:
             assert d.shot().size == (1280, 800)
             check_windows_keys(d, accent)
             d.keys("meta_l-spc", *"appearance", "ret", "m")
-            record = fixture_file(disk, "desktop.prefs")
+            record = fixture_file(disk, "voryael.prefs")
             assert record[:-2] == saved[:-2] and record[-2:] == b"\x00\x01"
             d.launch("terminal")
             serial = work / "serial"
             offset = serial.stat().st_size
             d.enter("restart")
             deadline = time.monotonic() + 45
-            while b"zenith> " not in serial.read_bytes()[offset:]:
+            while b"voryael> " not in serial.read_bytes()[offset:]:
                 assert time.monotonic() < deadline, "restart did not return to the shell"
                 time.sleep(.1)
-            assert b"Zenith OS kernel initialized successfully!" in serial.read_bytes()[offset:]
+            assert b"Voryael Kernel initialized successfully!" in serial.read_bytes()[offset:]
             d.enter("shutdown")
             deadline = time.monotonic() + 5
             while d.cmd("query-status")["status"] != "shutdown":

@@ -155,7 +155,7 @@ struct UsbDevice {
     pending_error: bool,
     reports: u32,
     report_protocol: bool,
-    layout: zenith_hid::MouseLayout,
+    layout: voryael_hid::MouseLayout,
     last_leds: u8,
 }
 
@@ -176,15 +176,15 @@ impl UsbDevice {
             pending_error: false,
             reports: 0,
             report_protocol: false,
-            layout: zenith_hid::MouseLayout {
+            layout: voryael_hid::MouseLayout {
                 report_id: 0,
                 has_report_id: false,
                 buttons: 0,
                 button_offset: 0,
-                x: zenith_hid::Field { offset: 0, size: 0, signed: false },
-                y: zenith_hid::Field { offset: 0, size: 0, signed: false },
-                wheel: zenith_hid::Field { offset: 0, size: 0, signed: false },
-                pan: zenith_hid::Field { offset: 0, size: 0, signed: false },
+                x: voryael_hid::Field { offset: 0, size: 0, signed: false },
+                y: voryael_hid::Field { offset: 0, size: 0, signed: false },
+                wheel: voryael_hid::Field { offset: 0, size: 0, signed: false },
+                pan: voryael_hid::Field { offset: 0, size: 0, signed: false },
             },
             last_leds: 0,
         }
@@ -779,6 +779,7 @@ fn remove_devices_on_port(base: u16, port: usize) {
             diagnostics::put_dec(port as u64);
             diagnostics::puts("\n");
             rebuild_interrupt_chain(base);
+            refresh_presence();
         }
     }
 }
@@ -868,7 +869,7 @@ unsafe fn enqueue_device(
     low_speed: bool,
     kind: DeviceKind,
     report_protocol: bool,
-    layout: zenith_hid::MouseLayout,
+    layout: voryael_hid::MouseLayout,
 ) -> bool {
     let slot = (0..MAX_DEVICES).find(|index| !(*device(*index)).used);
     let Some(slot) = slot else {
@@ -899,9 +900,9 @@ unsafe fn enqueue_device(
     rebuild_interrupt_chain(base);
 
     match kind {
-        DeviceKind::Mouse => crate::mouse::usb_ready(),
+        DeviceKind::Mouse => crate::mouse::set_usb_present(true),
         DeviceKind::Keyboard => {
-            crate::keyboard::usb_ready();
+            crate::keyboard::set_usb_present(true);
             let _ = set_keyboard_leds(
                 base,
                 address,
@@ -1055,7 +1056,7 @@ unsafe fn enumerate_device(base: u16, port: usize, address: u8, low_speed: bool)
         diagnostics::println("[usb] SET_CONFIGURATION failed");
         return false;
     }
-    let mut chosen: Option<(InterfaceInfo, DeviceKind, bool, zenith_hid::MouseLayout)> = None;
+    let mut chosen: Option<(InterfaceInfo, DeviceKind, bool, voryael_hid::MouseLayout)> = None;
     for candidate in interfaces.iter().take(interface_count) {
         if !candidate.valid() {
             continue;
@@ -1073,7 +1074,7 @@ unsafe fn enumerate_device(base: u16, port: usize, address: u8, low_speed: bool)
                 get_report_descriptor(base, address, low_speed, candidate.number, candidate.report_len, ep0_max)
             {
                 let descriptor = &CONTROLLER.data[..length.min(MAX_DATA)];
-                if let Some(parsed) = zenith_hid::parse_mouse(descriptor) {
+                if let Some(parsed) = voryael_hid::parse_mouse(descriptor) {
                     kind = Some(DeviceKind::Mouse);
                     report_protocol = true;
                     layout = parsed;
@@ -1169,6 +1170,7 @@ unsafe fn service_port(base: u16, port_index: usize, port: u16, force: bool) {
 
 /// Poll interrupt endpoints and service hotplug. Called from the shell loop.
 pub fn poll() {
+    crate::xhci::poll();
     let base = unsafe { CONTROLLER_BASE };
     if base == 0 {
         return;
@@ -1223,7 +1225,7 @@ fn poll_device(index: usize) {
                     crate::keyboard::usb_report(index, report, report_len);
                 }
                 DeviceKind::Mouse if device.report_protocol => {
-                    if let Some(decoded) = zenith_hid::decode_mouse(&device.layout, &report[..report_len]) {
+                    if let Some(decoded) = voryael_hid::decode_mouse(&device.layout, &report[..report_len]) {
                         crate::mouse::usb_input(
                             decoded.buttons,
                             decoded.dx,
@@ -1289,6 +1291,7 @@ unsafe fn rearm(index: usize, advance_toggle: bool) {
 
 /// Whether a USB HID mouse has been enumerated and is being polled.
 pub fn present() -> bool {
+    if crate::xhci::mouse() {return true;}
     unsafe {
         for index in 0..MAX_DEVICES {
             let device = &*device(index);
@@ -1302,6 +1305,7 @@ pub fn present() -> bool {
 
 /// Whether a USB HID keyboard has been enumerated and is being polled.
 pub fn keyboard_present() -> bool {
+    if crate::xhci::keyboard() {return true;}
     unsafe {
         for index in 0..MAX_DEVICES {
             let device = &*device(index);
@@ -1311,4 +1315,9 @@ pub fn keyboard_present() -> bool {
         }
     }
     false
+}
+
+pub(crate) fn refresh_presence(){
+    crate::keyboard::set_usb_present(keyboard_present());
+    crate::mouse::set_usb_present(present());
 }

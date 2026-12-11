@@ -1,6 +1,6 @@
 # Architecture
 
-Zenith OS uses a monolithic x86_64 kernel with modular supporting crates.
+Voryael uses a monolithic x86_64 kernel with modular supporting crates.
 
 ## Layers
 
@@ -8,9 +8,9 @@ Zenith OS uses a monolithic x86_64 kernel with modular supporting crates.
 |---|---|---|
 | Boot | `boot/`, `kernel/src/arch/x86_64/` | Limine handoff, long-mode trampoline, descriptors |
 | Kernel | `kernel/src/` | Paging, interrupts, scheduler, compositor/window manager, consoles, hardware probing, syscall setup |
-| Filesystems | `filesystem/zenith-fs/` | Zenith FS v5, FAT32, NTFS, ext4, VFS trait |
+| Filesystems | `filesystem/voryael-fs/` | Voryael FS v5, FAT32, NTFS, ext4, VFS trait |
 | Drivers | `drivers/` | Driver framework and device skeletons |
-| GUI | `gui/zenith-ui/` | Software `Surface`/theme model; the live desktop is kernel-side |
+| GUI | `gui/voryael-ui/` | Software `Surface`/theme model; the live desktop is kernel-side |
 | Userland | `userland/` | Seven application libraries and host harnesses |
 | Tooling | `tools/` | Image and filesystem generators |
 
@@ -19,7 +19,7 @@ Zenith OS uses a monolithic x86_64 kernel with modular supporting crates.
 All crates are members of the root `Cargo.toml` workspace. The release profile
 uses size optimisation and `panic = "abort"`.
 
-The kernel depends on `zenith-fs` for its filesystem drivers and on a global
+The kernel depends on `voryael-fs` for its filesystem drivers and on a global
 free-list allocator (`kernel/src/allocator.rs`) so `alloc` types are available in
 `no_std` kernel code.
 

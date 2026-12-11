@@ -1,4 +1,4 @@
-//! System Settings application for Zenith OS
+//! System Settings application for Voryael
 //!
 //! This module provides the core functionality for system configuration and settings management.
 

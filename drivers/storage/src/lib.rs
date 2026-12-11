@@ -1,4 +1,4 @@
-//! Storage Controller Driver for Zenith OS
+//! Storage Controller Driver for Voryael
 //!
 //! Implements support for storage controllers including SATA, SCSI, and NVMe devices.
 

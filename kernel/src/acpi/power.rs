@@ -89,14 +89,18 @@ pub(super) fn discover(rsdp: usize, rev: u8, rsdt: u32) {
     else {
         return;
     };
-    let Some(fadt) = root[36..].chunks_exact(step).find_map(|v| {
+    let find = |signature: &[u8; 4]| root[36..].chunks_exact(step).find_map(|v| {
         let p = if step == 8 {
             quad(v, 0)?
         } else {
             word(v, 0)? as u64
         };
-        table(p, b"FACP")
-    }) else {
+        table(p, signature)
+    });
+    if let Some(topology) = find(b"APIC").and_then(super::madt::parse) {
+        super::madt::install(topology);
+    }
+    let Some(fadt) = find(b"FACP") else {
         return;
     };
     let mut p = Power::default();

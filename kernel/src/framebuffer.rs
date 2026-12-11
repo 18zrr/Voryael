@@ -37,7 +37,7 @@ struct Framebuffer {
 static FRAMEBUFFER: SpinLock<Option<Framebuffer>> = SpinLock::new(None);
 
 /// Framebuffer orientation. Some VMs present the linear framebuffer rotated
-/// 180 degrees. Set `ZENITH_FB_FLIP` to `x`, `y`, or `xy` when building, or call
+/// 180 degrees. Set `VORYAEL_FB_FLIP` to `x`, `y`, or `xy` when building, or call
 /// `set_orientation()` at runtime, to correct it.
 const fn str_eq(left: &str, right: &str) -> bool {
     let left = left.as_bytes();
@@ -68,8 +68,12 @@ const fn flip_from(value: Option<&str>, horizontal: bool) -> bool {
     }
 }
 
-const FLIP_X_DEFAULT: bool = flip_from(option_env!("ZENITH_FB_FLIP"), true);
-const FLIP_Y_DEFAULT: bool = flip_from(option_env!("ZENITH_FB_FLIP"), false);
+const FLIP_DEFAULT: Option<&str> = match option_env!("VORYAEL_FB_FLIP") {
+    Some(value) => Some(value),
+    None => option_env!("ZENITH_FB_FLIP"),
+};
+const FLIP_X_DEFAULT: bool = flip_from(FLIP_DEFAULT, true);
+const FLIP_Y_DEFAULT: bool = flip_from(FLIP_DEFAULT, false);
 
 static FLIP_X: AtomicBool = AtomicBool::new(FLIP_X_DEFAULT);
 static FLIP_Y: AtomicBool = AtomicBool::new(FLIP_Y_DEFAULT);
@@ -610,28 +614,49 @@ pub fn present(frame: &[u32]) {
 /// Copy only a range of source rows. The window manager uses this to present
 /// damage runs instead of repainting unchanged scanlines.
 pub fn present_rows(frame: &[u32], y_start: usize, y_end: usize) {
-    use zenith_ui::geometry::Rect;
+    use voryael_ui::geometry::Rect;
     if y_start > i32::MAX as usize { return; }
     present_rect(frame, Rect::new(0, y_start as i32, i32::MAX as usize, y_end.saturating_sub(y_start)));
 }
 
 /// Blit a clipped logical rectangle, including for mirrored or padded framebuffers.
-pub fn present_rect(frame: &[u32], rect: zenith_ui::geometry::Rect) {
-    use zenith_ui::geometry::Rect;
+pub fn present_rect(frame: &[u32], rect: voryael_ui::geometry::Rect) {
+    present_view(frame, dimensions().0, rect, 0)
+}
+
+pub(crate) fn present_view(frame:&[u32],stride:usize,rect:voryael_ui::geometry::Rect,origin:usize){
+    present_scaled(frame,stride,rect,origin,1);
+}
+
+/// Clip in desktop coordinates; scale and mirror within this output only.
+pub(crate) fn present_scaled(frame:&[u32],stride:usize,rect:voryael_ui::geometry::Rect,origin:usize,scale:usize){
+    use voryael_ui::geometry::Rect;
     let framebuffer = FRAMEBUFFER.lock();
     let Some(fb) = framebuffer.as_ref() else {
         return;
     };
-    if fb.bytes_per_pixel != 4 || frame.len() < fb.width.saturating_mul(fb.height) {
+    if fb.bytes_per_pixel != 4 || stride==0 || !(1..=2).contains(&scale) || origin+fb.width/scale>stride {
         return;
     }
     let flip_x = FLIP_X.load(Ordering::Relaxed);
     let flip_y = FLIP_Y.load(Ordering::Relaxed);
-    let Some(r) = rect.intersection(Rect::new(0, 0, fb.width, fb.height)) else { return };
+    let Some(mut r) = rect.intersection(Rect::new(origin as i32, 0, fb.width/scale, (fb.height/scale).min(frame.len()/stride))) else { return };
+    r.x-=origin as i32;
+    if scale==2 {
+        for y in r.y as usize..r.bottom() as usize {
+            for x in r.x as usize..r.right() as usize {
+                let color = frame[y*stride+origin+x];
+                for dy in 0..2 {
+                    for dx in 0..2 { put_pixel(fb,2*x+dx,2*y+dy,color); }
+                }
+            }
+        }
+        return;
+    }
     let x = if flip_x { fb.width - r.right() as usize } else { r.x as usize };
     for row in r.y as usize..r.bottom() as usize {
         let y = if flip_y { fb.height - 1 - row } else { row };
-        let start = row * fb.width + r.x as usize;
+        let start = row * stride + origin + r.x as usize;
         copy_row(fb, &frame[start..start + r.w], x, y, flip_x);
     }
 }
@@ -671,9 +696,9 @@ const RECOVERY_MAX_ROWS: usize = 40;
 const RECOVERY_HEADER: usize = 58;
 const RECOVERY_FOOTER: usize = 30;
 const RECOVERY_BG: u32 = 0x0007_0D16;
-const RECOVERY_FG: u32 = zenith_ui::Theme::DARK.text;
-const RECOVERY_MUTED: u32 = zenith_ui::Theme::DARK.muted;
-const RECOVERY_ACCENT: u32 = zenith_ui::Theme::DARK.accent;
+const RECOVERY_FG: u32 = voryael_ui::Theme::DARK.text;
+const RECOVERY_MUTED: u32 = voryael_ui::Theme::DARK.muted;
+const RECOVERY_ACCENT: u32 = voryael_ui::Theme::DARK.accent;
 
 struct RecoveryConsole {
     active: bool,
@@ -731,9 +756,9 @@ fn recovery_paint_chrome(fb: &Framebuffer) {
     fill_rect_locked(fb, 0, RECOVERY_HEADER - 1, fb.width, 1, 0x0024_3B58);
 
     draw_splash_mark(fb, 20, 9, 36);
-    draw_text(fb, 62, 17, "ZENITH OS", RECOVERY_FG);
+    draw_text(fb, 62, 17, "VORYAEL", RECOVERY_FG);
     draw_text(fb, 62 + 10 * COL_PITCH, 17, " RECOVERY CONSOLE", RECOVERY_ACCENT);
-    let version = concat!("v", env!("CARGO_PKG_VERSION"), " - ", env!("ZENITH_CODENAME"));
+    let version = concat!("v", env!("CARGO_PKG_VERSION"), " - ", env!("VORYAEL_CODENAME"));
     let version_x = fb.width.saturating_sub(22 + version.len() * COL_PITCH);
     draw_text(fb, version_x, 17, version, RECOVERY_MUTED);
 
@@ -911,11 +936,11 @@ pub fn recovery_start() {
 
 // ---- Boot splash ---------------------------------------------------------
 
-const SPLASH_TOP: u32 = zenith_ui::Theme::DARK.window;
-const SPLASH_BOTTOM: u32 = zenith_ui::Theme::DARK.wallpaper_bottom;
-const SPLASH_FG: u32 = zenith_ui::Theme::DARK.text;
-const SPLASH_MUTED: u32 = zenith_ui::Theme::DARK.muted;
-const SPLASH_ACCENT: u32 = zenith_ui::Theme::DARK.accent;
+const SPLASH_TOP: u32 = voryael_ui::Theme::DARK.window;
+const SPLASH_BOTTOM: u32 = voryael_ui::Theme::DARK.wallpaper_bottom;
+const SPLASH_FG: u32 = voryael_ui::Theme::DARK.text;
+const SPLASH_MUTED: u32 = voryael_ui::Theme::DARK.muted;
+const SPLASH_ACCENT: u32 = voryael_ui::Theme::DARK.accent;
 const SPLASH_TRACK: u32 = 0x004E_4865;
 
 fn fill_round_rect_locked(
@@ -1009,7 +1034,7 @@ pub fn splash_init() {
     draw_splash_mark(fb, logo_x, logo_y, size);
 
     let word_y = logo_y + size + 20;
-    centered_spaced_text(fb, word_y, "ZENITH OS", SPLASH_FG, 2);
+    centered_spaced_text(fb, word_y, "VORYAEL", SPLASH_FG, 2);
     centered_spaced_text(
         fb,
         word_y + 30,
@@ -1030,10 +1055,10 @@ pub fn splash_init() {
 
     let (bar_x, bar_y, bar_w) = splash_bar(fb);
     fill_round_rect_locked(fb, bar_x, bar_y, bar_w, 7, 3, SPLASH_TRACK);
-    centered_text(fb, bar_y - 34, "Starting Zenith OS...", SPLASH_MUTED);
+    centered_text(fb, bar_y - 34, "Starting Voryael...", SPLASH_MUTED);
 
     let footer_y = height.saturating_sub(32);
-    draw_text(fb, 22, footer_y, env!("ZENITH_RELEASE_ASCII"), SPLASH_MUTED);
+    draw_text(fb, 22, footer_y, env!("VORYAEL_RELEASE_ASCII"), SPLASH_MUTED);
     let right = "Limine native";
     draw_text(
         fb,

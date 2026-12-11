@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Create a FAT16 image with directories and long file names.
 
-Used to build Zenith OS boot images without mtools/xorriso.
+Used to build Voryael boot images without mtools/xorriso.
 """
 import math
 import struct
@@ -179,7 +179,7 @@ def build(output, total_sectors, files):
     bpb[36] = 0x80
     bpb[38] = 0x29
     struct.pack_into("<I", bpb, 39, 0x12345678)
-    bpb[43:54] = b"ZENITHOS   "
+    bpb[43:54] = b"VORYAEL    "
     bpb[54:62] = b"FAT16   "
     bpb[510] = 0x55
     bpb[511] = 0xAA

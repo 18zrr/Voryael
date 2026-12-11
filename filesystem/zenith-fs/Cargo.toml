@@ -1,9 +1,0 @@
-[package]
-name = "zenith-fs"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-
-[lib]
-crate-type = ["rlib"]

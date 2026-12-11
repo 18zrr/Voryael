@@ -1,4 +1,4 @@
-//! Zenith OS Terminal Implementation
+//! Voryael Terminal Implementation
 
 #![no_std]
 #![deny(warnings)]
@@ -29,7 +29,7 @@ impl Terminal {
     pub fn new() -> Self {
         let mut term = Terminal {
             commands: Vec::new(),
-            prompt: "zenith> ".to_string(),
+            prompt: "voryael> ".to_string(),
         };
         
         // Register built-in commands
@@ -117,7 +117,7 @@ impl Command for HelloCommand {
     }
     
     fn execute(&self, _args: &[&str]) -> Result<String, String> {
-        Ok("Hello from Zenith OS!".to_string())
+        Ok("Hello from Voryael!".to_string())
     }
 }
 
@@ -151,7 +151,7 @@ impl Command for LsCommand {
     }
     
     fn execute(&self, _args: &[&str]) -> Result<String, String> {
-        // In a real implementation this would interact with Zenith FS
+        // In a real implementation this would interact with Voryael FS
         Ok("Directory listing (simulated):\n  file1.txt\n  file2.txt\n  dir1/".to_string())
     }
 }
@@ -197,7 +197,7 @@ mod tests {
     #[test]
     fn built_in_commands_work() {
         let mut terminal = Terminal::new();
-        assert_eq!(terminal.process_line("hello").unwrap(), "Hello from Zenith OS!");
+        assert_eq!(terminal.process_line("hello").unwrap(), "Hello from Voryael!");
         assert_eq!(terminal.process_line("pwd").unwrap(), "/home/user");
         assert!(terminal.process_line("nope").is_err());
     }

@@ -1,4 +1,33 @@
-# ZenithOS v0.5.0 — Nebula
+# Voryael v0.6.0 — Eclipse
+
+Published release; the previous release is ZenithOS v0.5.0 — Nebula.
+Downloads and SHA-256 sums are on the
+[v0.6.0 release page](https://github.com/18zrr/Voryael/releases/tag/v0.6.0).
+The default download artifact is the **offline installer**.
+Boot it on a disposable, blank 192 MiB ATA primary master, then remove the
+ISO and boot the installed disk. The desktop Live image is a separate build.
+
+- **01–02 · Identity and kernel:** Voryael branding with legacy data
+  compatibility; Limine SMP, frame reclamation, private user contexts and crash records.
+- **03–04 · Devices and storage:** xHCI input/optical media, explicit NVMe
+  namespaces, validated GPT, Voryael FS v5 and bounded foreign filesystem mounts.
+- **05 · Offline installation:** BIOS/UEFI disk payload, salted Argon2id local
+  accounts, private profiles, read-only Disks and disk-only authentication.
+- **06–07 · Radios and updates:** hardware/firmware inventory, bounded passive
+  Bluetooth scanning, signed system and package transactions with rollback.
+- **08–09 · Desktop and apps:** VirtIO scanout and tiling, software Servo,
+  private foreground processes, Terminal, Code, Photos, Lua, MicroPython,
+  Wasmi and the native v1 SDK.
+- **10 · Installer:** compiled Archinstall-ZFS Slint views on the Voryael
+  framebuffer. Disk scans, payload copy and readback report sector counts;
+  the installer ISO includes its linked-kernel sources and asset notices.
+
+[Installer verification and limitations](docs/eclipse-installer.md) ·
+[Phase-by-phase audit](docs/overhaul-progress.md). Physical AX211 wireless
+and Intel blitter verification remain open. No filesystem or native ABI
+version bump accompanies Eclipse.
+
+## ZenithOS v0.5.0 — Nebula
 
 **Fluid Experience Update**
 

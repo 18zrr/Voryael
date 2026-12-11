@@ -1,9 +1,9 @@
-//! Static Zenith applications and the separate Linux/x86-64 ELF experiment.
+//! Static Voryael applications and the separate Linux/x86-64 ELF experiment.
 //! Each user page has dedicated backing. Supervisor mappings stay privileged.
 use core::arch::{asm, global_asm};
 use core::ptr::addr_of_mut;
 use crate::{diagnostics as log, interrupt, limine, timer};
-use zenith_elf::{Image, PAGE};
+use voryael_elf::{Image, PAGE};
 mod files;
 mod archive;
 mod threads;
@@ -11,6 +11,8 @@ mod pipes;
 mod zenapp;
 mod anonymous;
 mod zen_threads;
+#[cfg(feature = "native-run")]
+pub(crate) mod ipc;
 #[cfg(feature = "native-run")]
 mod profile;
 #[cfg(feature = "native-run")]
@@ -73,7 +75,7 @@ struct Space {
     backing: usize,
     heap_end: u64,
     heap_limit: u64,
-    tls: Option<zenith_elf::TlsTemplate<'static>>,
+    tls: Option<voryael_elf::TlsTemplate<'static>>,
 }
 static mut SPACE: Space = Space {
     root: [0; 512], pdpt: [0; 512], pd: [0; 512], ptes: [0; REGIONS * 512],
@@ -185,7 +187,7 @@ impl Space {
     }
 }
 
-fn fill_random(out: &mut [u8]) -> Result<(), &'static str> {
+pub(crate) fn fill_random(out: &mut [u8]) -> Result<(), &'static str> {
     use core::arch::x86_64::{__cpuid, _rdrand64_step};
     if __cpuid(1).ecx & (1<<30) == 0 { return Err("random bytes need RDRAND (QEMU -cpu max)"); }
     for chunk in out.chunks_mut(8) {
@@ -201,7 +203,7 @@ fn fill_random(out: &mut [u8]) -> Result<(), &'static str> {
 fn prepare(zenapp: bool) -> Result<(u64,u64,u64), &'static str> {
     let img = Image::parse(limine::module_bytes(0).ok_or("missing program module")?)?;
     if zenapp && (img.interpreter.is_some() || img.position_independent || img.entry == 0) {
-        return Err("Zenith ABI v1 requires a static ET_EXEC image");
+        return Err("Voryael ABI v1 requires a static ET_EXEC image");
     }
     let bias = if img.position_independent { BASE } else {0};
     let space = unsafe { &mut *addr_of_mut!(SPACE) };
@@ -217,7 +219,16 @@ fn prepare(zenapp: bool) -> Result<(u64,u64,u64), &'static str> {
         (LOADER + ld.entry, LOADER)
     } else { (bias + img.entry, 0) };
     let stack = stack_address();
-    for addr in (stack..end_address()).step_by(PAGE) { space.map(addr,true,false)?; }
+    let first = Space::index(stack).ok_or("stack outside address space")?;
+    let count = (end_address() - stack) as usize / PAGE;
+    if space.ptes[first-1..first+count].iter().any(|pte| *pte != 0) {
+        return Err("load overlaps main stack or guard");
+    }
+    let backing = space.backing + first * PAGE;
+    unsafe { crate::smp::zero_pages(backing, count * PAGE); }
+    for (i, pte) in space.ptes[first..first+count].iter_mut().enumerate() {
+        *pte = limine::physical(backing + i * PAGE) | NX | 7;
+    }
     if zenapp {
         space.tls = Some(img.static_tls()?);
         let end = img.segments().last().ok_or("missing load segment")?.range().end;
@@ -351,12 +362,12 @@ fn enter((entry,sp,root): (u64,u64,u64), zenapp: bool, resume: usize, deadline: 
 
 pub fn trap(user: &mut interrupt::UserFrame, fx: &mut [u8;512]) -> bool {
     let f = &mut user.regs;
+    #[cfg(feature = "native-run")]
+    if ipc::capturing() && (f.vector < 32 || matches!(f.vector, 32 | 256)) {
+        ipc::capture(user, fx);
+    }
     if f.vector < 32 {
-        log::serial_puts("[runelf] user fault vector="); log::serial_put_dec(f.vector);
-        log::serial_puts(" rip="); log::serial_put_hex(f.rip);
-        log::serial_puts(" ");files::describe(f.rip);
-        log::serial_puts(" address="); log::serial_put_hex(crate::page_table::fault_address() as u64);
-        log::serial_puts("\n");
+        crate::crash::application(f);
         unsafe { native_finish(256 + f.vector) };
     }
     if f.vector == 32 && timer::ticks() >= unsafe { DEADLINE } {

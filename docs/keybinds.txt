@@ -1,7 +1,7 @@
-ZenithOS keyboard shortcuts (Page Up / Page Down to scroll)
+Voryael keyboard shortcuts (Page Up / Page Down to scroll)
 
 Desktop
-  Super (Windows key): toggle Start. Super+Space: Zenith Search.
+  Super (Windows key): toggle Start. Super+Space: Voryael Search.
   F1: Start, or shortcut help in Explorer and Monitor.
   Shift+F1: Start from any app. F3: Control Center.
   F10: save screenshot. F12: rotate display.
@@ -65,3 +65,8 @@ Settings
 Installer
   Up / Down: select. Enter: continue or confirm. Backspace: go back.
   Esc / Q: exit installer.
+
+Dynamic tiling (session only)
+  Ctrl+Alt+T: toggle per-output tiling and restore original window bounds.
+  Ctrl+Alt+F: float or re-tile the focused window; Alt+Tab: cycle focus.
+  Terminal: tile gap N (0..48 logical pixels).

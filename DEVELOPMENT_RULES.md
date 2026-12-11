@@ -1,4 +1,4 @@
-# Development Rules for Zenith OS
+# Development Rules for Voryael
 
 ## Coding Standards
 
@@ -84,8 +84,8 @@ These rules ensure consistent development practices while maintaining the qualit
 
 The complete official codename table and release checklist in `AGENTS.md`
 are mandatory for all future releases and supplement every rule above.
-Use `ZenithOS v<version> — <codename>` (currently
-**ZenithOS v0.5.0 — Nebula** in development). All patches retain their major/minor series
+Use `Voryael v<version> — <codename>` (currently
+**Voryael v0.6.0 — Eclipse** in development). All patches retain their major/minor series
 codename. Never substitute names for an assigned series; request approval
 before naming an unassigned series. Never change versions without an explicit
 request.
@@ -97,7 +97,7 @@ Settings/About, terminal, boot screens, README, release notes, status, relevant
 wiki documentation, GitHub titles and artifact names synchronized.
 
 Use lowercase codenames in distribution filenames, for example
-`zenithos-v0.3.1-nightfall-x86_64.iso`, and semantic-version tags (`v0.3.1`).
+`voryael-v0.6.0-eclipse-x86_64.iso`, and semantic-version tags (`v0.3.1`).
 Release codenames are not desktop environment or theme names. ASCII-only
 screens may substitute a hyphen for the canonical title's em dash.
 Do not rename unrelated source files, modules, APIs or existing tags. Do not

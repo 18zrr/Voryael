@@ -1,4 +1,4 @@
-//! Memory management for Zenith OS kernel
+//! Memory management for Voryael kernel
 
 use crate::diagnostics::debug;
 
@@ -70,26 +70,8 @@ impl MemoryAllocator {
     }
 }
 
-/// Global memory allocator instance  
-static mut MEMORY_ALLOCATOR: MemoryAllocator = MemoryAllocator::new(0, 0);
-
 /// Initialize memory management system
 pub fn init_memory_management() {
-    unsafe {
-        // In a real implementation this would parse the memory map from ACPI.
-        // For now use a fixed heap that does not overlap the kernel image at
-        // 0x100000 or the stack at 0x400000.
-        let heap_start = 0x200000;
-        let heap_end = 0x300000;
-        
-        MEMORY_ALLOCATOR = MemoryAllocator::new(heap_start, heap_end);
-    }
-    
+    crate::paging::init_paging();
     debug("Memory management initialized");
-}
-
-/// Get a reference to the global memory allocator
-#[allow(static_mut_refs)]
-pub unsafe fn get_memory_allocator() -> &'static mut MemoryAllocator {
-    &mut MEMORY_ALLOCATOR
 }

@@ -1,4 +1,9 @@
-# ZenithOS v0.5.0 — Nebula
+# Release notes
+
+**Voryael v0.6.0 — Eclipse** is published. See the [current release
+notes](../../RELEASE_NOTES.md) and [installer evidence](../eclipse-installer.md).
+
+## ZenithOS v0.5.0 — Nebula
 
 Current notes are maintained in [RELEASE_NOTES.md](../../RELEASE_NOTES.md).
 See [release identity](Release-Identity.md) for the permanent codename policy.

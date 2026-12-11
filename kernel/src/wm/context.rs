@@ -1,6 +1,6 @@
 //! Desktop-only context actions; shared keyboard and pointer hit geometry.
 use super::*;
-const ITEMS: [&str; 5] = ["Open Terminal", "Open File Manager", "Settings", "About ZenithOS", "Refresh desktop"];
+const ITEMS: [&str; 5] = ["Open Terminal", "Open File Manager", "Settings", "About Voryael", "Refresh desktop"];
 
 impl Wm {
     pub(super) fn context_click(&mut self, x: i32, y: i32) {

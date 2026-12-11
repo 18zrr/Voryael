@@ -1,4 +1,4 @@
-"""Build the compact coverage masks used by Zenith's proportional UI and icons."""
+"""Build the compact coverage masks used by Voryael's proportional UI and icons."""
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont

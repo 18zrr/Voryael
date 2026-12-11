@@ -1,4 +1,4 @@
-//! Keyboard Driver for Zenith OS
+//! Keyboard Driver for Voryael
 //!
 //! Implements support for keyboard input devices.
 

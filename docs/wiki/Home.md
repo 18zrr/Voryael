@@ -1,10 +1,10 @@
-# Zenith OS Wiki
+# Voryael Wiki
 
-Published release: **[ZenithOS v0.5.0 — Nebula](https://github.com/18zrr/ZenithOS/releases/tag/v0.5.0)** (Fluid Experience Update). Release identity is derived
+Published release: **[Voryael v0.6.0 — Eclipse](https://github.com/18zrr/Voryael/releases/tag/v0.6.0)** (previous: ZenithOS v0.5.0 — Nebula). Release identity is derived
 from the workspace manifest and `release-codenames.txt`. See
 [release identity](Release-Identity.md) for naming and artifact conventions.
 
-Welcome to the Zenith OS developer wiki. Zenith OS is an independent x86_64
+Welcome to the Voryael developer wiki. Voryael is an independent x86_64
 operating system written primarily in Rust, with assembly for the boot path.
 It uses a custom monolithic kernel, its own filesystem, and its own graphical
 environment.
@@ -27,7 +27,7 @@ for changes since Aurora.
 - [Interrupts](Interrupts.md) — IDT, PIC, PIT, exceptions.
 - [Scheduling](Scheduling.md) — tasks and the cooperative scheduler.
 - [Drivers](Drivers.md) — PCI, ATA, ACPI, e1000, USB, NVIDIA probing.
-- [Filesystems](Filesystems.md) — Zenith FS, FAT32, NTFS, ext4, VFS.
+- [Filesystems](Filesystems.md) — Voryael FS, FAT32, NTFS, ext4, VFS.
 - [Graphics](Graphics.md) — framebuffer desktop and consoles.
 - [Display Settings](Display-Settings.md) — live VM resolution, presets and refresh limits.
 - [Userland](Userland.md) — application libraries and host harnesses.
@@ -41,7 +41,7 @@ for changes since Aurora.
 
 ```
 cargo build --workspace   → clean build
-cargo test --workspace --locked    → 52 tests passed
+cargo test --workspace --locked    → 61 tests passed
 Boot paths: PVH direct load (text), Limine BIOS image, Limine UEFI image, bootable ISO
 ```
 
@@ -51,8 +51,8 @@ Boot paths: PVH direct load (text), Limine BIOS image, Limine UEFI image, bootab
 boot/           Limine bootloader configurations
 kernel/         Rust kernel + x86_64 assembly + linker scripts
 drivers/        Driver framework and device skeletons
-filesystem/zenith-fs/  Zenith FS v5, FAT32, NTFS, ext4, VFS
-gui/zenith-ui/  Zenith UI Surface/theme model
+filesystem/voryael-fs/  Voryael FS v5, FAT32, NTFS, ext4, VFS
+gui/voryael-ui/  Voryael UI Surface/theme model
 userland/       Seven application libraries and host binaries
 tools/          Image builders and filesystem image generators
 docs/wiki/      This wiki

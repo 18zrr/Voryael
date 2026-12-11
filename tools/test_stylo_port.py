@@ -6,6 +6,7 @@ import json
 import os
 import re
 from pathlib import Path
+from data_image import create_data_image
 import shutil
 import shlex
 import subprocess
@@ -319,8 +320,7 @@ def test_engine_runtime(work, env, sysroot):
     verify_tcp_descriptors(work, binary, kernel, notices)
     verify_guest_dns(work, binary, kernel, notices)
     disk = work / "profile.img"
-    with disk.open("wb") as file:
-        file.truncate(32 * 1024 * 1024)
+    create_data_image(disk, 32)
     url = "https://example.org/bookmarks?label=nebula"
     for command, grant, expected, status in [
         ("read", False, ["profile unavailable:"], 1),

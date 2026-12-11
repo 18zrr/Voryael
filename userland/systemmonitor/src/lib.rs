@@ -1,4 +1,4 @@
-//! System Monitor application for Zenith OS
+//! System Monitor application for Voryael
 //!
 //! This module provides real-time monitoring of system resources including 
 //! CPU, RAM, GPU, storage and network usage.

@@ -24,7 +24,15 @@ SECTIONS
     } :text
 
     .text : ALIGN(4096) {
+        __text_start = .;
         *(.text .text.*)
+        __text_end = .;
+    } :text
+
+    .note.gnu.build-id : ALIGN(4) {
+        __build_note = .;
+        *(.note.gnu.build-id)
+        __build_note_end = .;
     } :text
 
     .rodata : ALIGN(4096) {

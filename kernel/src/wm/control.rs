@@ -8,7 +8,7 @@ const ACTIONS: [&str; 8] = [
     "Shut down",
     "Dismiss latest",
     "Clear history",
-    "Zenith Search",
+    "Voryael Search",
 ];
 
 fn control_button(w: &Window, i: usize) -> Rect {
@@ -48,6 +48,13 @@ impl Wm {
             invalidate();
             break;
         }
+        if network_row(w).contains(x, y) {
+            self.settings_page = Page::Network;
+            self.display_input_active = false;
+            self.confirm_defaults = false;
+            self.open_window(WindowKind::Settings);
+            invalidate();
+        }
         Action::None
     }
 
@@ -56,19 +63,19 @@ impl Wm {
         let x = w.x + 16;
         let y = w.y + TITLEBAR_H as i32 + 12;
         let right = w.x + w.w as i32 - 24;
-        self.card(frame, x, y, w.w - 32, 104, env!("ZENITH_RELEASE_ASCII"));
+        self.card(frame, x, y, w.w - 32, 104, env!("VORYAEL_RELEASE_ASCII"));
         self.monitor_row(
             frame,
             x + 12,
             y + 40,
             right,
-            "Network",
+            "Network >",
             if e1000::mac() == [0; 6] {
-                "No interface"
+                "No active interface"
             } else if e1000::link_up() {
-                "Link up"
+                "Ethernet up"
             } else {
-                "Link down"
+                "Ethernet down"
             },
         );
         self.draw_motion_buttons(frame, quick_motion(w), mx, my);
@@ -147,4 +154,8 @@ fn quick_motion(w: &Window) -> [Rect; 2] {
     let width = (w.w - 62) / 2;
     core::array::from_fn(|i| Rect::new(w.x+28+(i*(width+6)) as i32,
         w.y+TITLEBAR_H as i32+80, width, 28))
+}
+
+fn network_row(w: &Window) -> Rect {
+    Rect::new(w.x + 16, w.y + TITLEBAR_H as i32 + 46, w.w - 32, 28)
 }

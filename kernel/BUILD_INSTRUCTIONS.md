@@ -1,8 +1,8 @@
-# Building Zenith OS Kernel
+# Building Voryael Kernel
 
 ## Prerequisites
 
-To build the Zenith OS kernel, you need:
+To build the Voryael kernel, you need:
 
 1. Rust toolchain (stable version)
 2. Cross-compilation target: `x86_64-unknown-none`

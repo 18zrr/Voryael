@@ -67,6 +67,7 @@ struct Network {
     stream: SocketHandle,
     echo: [(u16, SocketHandle, SocketHandle); 2],
     gateway: [u8;4],
+    primary_dns: Option<[u8; 4]>,
     query: Option<dns::QueryHandle>,
     connecting: bool,
     next_port: u16,
@@ -91,7 +92,7 @@ pub fn init(mac:[u8;6]) {
         (port,sockets.add(datagram),sockets.add(tcp_socket()))
     });
     *NETWORK.lock() = Some(Network {nic,iface,sockets,dhcp,dns,stream,echo,gateway:[0;4],
-        query:None,connecting:false,next_port:49152});
+        primary_dns:None,query:None,connecting:false,next_port:49152});
     poll();
 }
 
@@ -104,6 +105,7 @@ pub fn poll() {
         n.iface.update_ip_addrs(|ips|ips.clear());
         n.iface.routes_mut().remove_default_ipv4_route();
         n.gateway = [0;4];
+        n.primary_dns = None;
         let mut servers = Vec::new();
         if let dhcpv4::Event::Configured(c) = event {
             n.iface.update_ip_addrs(|ips| { let _ = ips.push(IpCidr::Ipv4(c.address)); });
@@ -112,6 +114,7 @@ pub fn poll() {
                 n.gateway = router.octets();
             }
             servers.extend(c.dns_servers.iter().copied().map(IpAddress::Ipv4));
+            n.primary_dns = c.dns_servers.first().map(|ip| ip.octets());
             crate::diagnostics::serial_puts("[net] DHCP lease acquired\n");
         }
         n.sockets.get_mut::<dns::Socket>(n.dns).update_servers(&servers);
@@ -131,6 +134,11 @@ pub fn poll() {
 
 pub fn our_ip() -> [u8;4] { NETWORK.lock().as_ref().and_then(|n| n.iface.ipv4_addr()).map_or([0;4],|ip|ip.octets()) }
 pub fn gateway() -> [u8;4] { NETWORK.lock().as_ref().map_or([0;4], |n|n.gateway) }
+
+/// First IPv4 resolver advertised by the current DHCP lease.
+pub fn primary_dns() -> Option<[u8; 4]> {
+    NETWORK.lock().as_ref().and_then(|n| n.primary_dns)
+}
 
 pub fn disconnect() {
     if let Some(n) = NETWORK.lock().as_mut() {

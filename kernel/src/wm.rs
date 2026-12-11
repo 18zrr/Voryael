@@ -1,4 +1,4 @@
-//! Native Zenith UI software compositor.
+//! Native Voryael UI software compositor.
 //!
 //! A cached wallpaper and a full-screen frame buffer live in normal RAM. Every
 //! dirty frame is composed there (windows, taskbar, Start menu, cursor) and
@@ -19,6 +19,7 @@ pub use screenshot::capture as capture_screenshot;
 pub use monitor::key as monitor_key;
 mod settings;
 mod control;
+pub(crate) mod tiling;
 use settings::Page;
 pub use context::key as context_key;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -28,9 +29,9 @@ use alloc::vec::Vec;
 use crate::display;
 use crate::font::{blend, COL_PITCH, GLYPH_HEIGHT, ROW_PITCH};
 use crate::ui_art;
-use zenith_ui::Theme;
-use zenith_ui::geometry::Rect;
-use zenith_ui::{design, motion::{Preset, Transition}};
+use voryael_ui::Theme;
+use voryael_ui::geometry::Rect;
+use voryael_ui::{design, motion::{Preset, Transition}};
 mod palette;
 #[cfg(feature = "native-run")]
 mod browser_window;
@@ -113,13 +114,13 @@ pub enum WindowKind {
 impl WindowKind {
     fn title(self) -> &'static str {
         match self {
-            WindowKind::Files => "Zenith Explorer",
+            WindowKind::Files => "Voryael Explorer",
             WindowKind::Browser => "Browser",
             WindowKind::Terminal => "Terminal",
-            WindowKind::Monitor => "Zenith Monitor",
-            WindowKind::Settings => "Zenith Settings",
-            WindowKind::About => "About Zenith OS",
-            WindowKind::Control => "Zenith Control Center",
+            WindowKind::Monitor => "Voryael Monitor",
+            WindowKind::Settings => "Voryael Settings",
+            WindowKind::About => "About Voryael",
+            WindowKind::Control => "Control Center",
         }
     }
 
@@ -146,6 +147,8 @@ const TASKBAR_KINDS: [WindowKind; 5] = [
 
 #[derive(Clone, Copy)]
 struct Window {
+    tile: Option<tiling::Saved>,
+    floating: bool,
     kind: WindowKind,
     x: i32,
     y: i32,
@@ -243,6 +246,10 @@ struct Resize {
 }
 
 struct Wm {
+    #[cfg(feature="installed-system")]
+    app_surface: Vec<u32>,
+    tiling: bool,
+    tile_gap: usize,
     last_pointer: (i32, i32),
     frames: u64,
     cursor_frames: u64,
@@ -288,7 +295,11 @@ struct Wm {
 impl Wm {
     const fn new() -> Self {
         Wm {
+            #[cfg(feature="installed-system")]
+            app_surface:Vec::new(),
             last_pointer: (-1, -1),
+            tiling: false,
+            tile_gap: 12,
             frames: 0,
             cursor_frames: 0,
             pixels_sent: 0,
@@ -366,9 +377,11 @@ pub fn welcome_key(event: KeyEvent) -> bool {
 /// An action that must run outside the window-manager lock.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
+    #[cfg(feature="installed-system")]
+    Foreground(&'static str),
     Logout,
     None,
-    Installer,
+    Disks,
     Shutdown,
     Restart,
     /// Apply a live display mode outside the window-manager lock.
@@ -417,7 +430,7 @@ fn rounded_rect(
     color: u32,
 ) {
     let size = frame.len().min(stride.saturating_mul(height));
-    zenith_ui::paint::rounded(&mut frame[..size], stride, Rect::new(x,y,w,h), radius, color);
+    voryael_ui::paint::rounded(&mut frame[..size], stride, Rect::new(x,y,w,h), radius, color);
 }
 
 /// Feather the rounded silhouette, skipping pixels that the window will cover.
@@ -470,7 +483,9 @@ fn app_icon(frame: &mut [u32], stride: usize, height: usize, x: i32, y: i32, siz
         for col in 0..size {
             let (px, py) = (x + col as i32, y + row as i32);
             if px >= 0 && py >= 0 && (px as usize) < stride && (py as usize) < height {
-                let a = ui_art::ICONS[app*1024 + row*32/size*32 + col*32/size];
+                // Code and Photos share the document icon with Explorer.
+                let icon=app.min(6);
+                let a = ui_art::ICONS[icon*1024 + row*32/size*32 + col*32/size];
                 let i = py as usize * stride + px as usize;
                 frame[i] = blend(frame[i], tint, a);
             }
@@ -722,6 +737,23 @@ pub fn render_now() {
     render();
 }
 
+/// Transfer the Explorer document grant outside the compositor lock.
+#[cfg(feature="installed-system")]
+pub(crate) fn take_selected_app()->Option<(&'static str,alloc::string::String)>{
+    WM.lock().files.selected_app.take()
+}
+
+/// Copy a bounded userspace RGBA frame; an empty frame dismisses the modal.
+#[cfg(feature="installed-system")]
+pub(crate) fn show_app_surface(rgba:&[u8]){
+    let mut wm=WM.lock();
+    wm.app_surface.clear();
+    wm.app_surface.extend(rgba.chunks_exact(4).map(|p|u32::from_be_bytes([0,p[0],p[1],p[2]])));
+    drop(wm);
+    invalidate();
+    render();
+}
+
 /// Apply a display mode requested from Settings. Runs outside the
 /// window-manager lock so the compositor can rebuild itself afterwards.
 pub fn apply_display(width: usize, height: usize) -> Result<(), &'static str> {
@@ -757,7 +789,7 @@ pub fn apply_display(width: usize, height: usize) -> Result<(), &'static str> {
 }
 
 /// Rebuild the cached wallpaper and clamp windows after a mode change.
-fn on_display_change(width: usize, height: usize) {
+pub(crate) fn on_display_change(width: usize, height: usize) {
     let pixels = width.saturating_mul(height);
     if width == 0 || height == 0 || pixels > MAX_SURFACE_PIXELS {
         return;
@@ -891,6 +923,7 @@ fn parse_decimal(bytes: &[u8]) -> Option<usize> {
 
 /// Called from the shell loop. Rates-limit redraws to roughly 100 Hz.
 pub fn tick() {
+    display::gpu::poll();
     if !initialized() {
         return;
     }
@@ -1259,6 +1292,7 @@ fn render() {
     let old = cursor_rect(stride, height, wm.last_pointer);
     let new = cursor_rect(stride, height, (mouse_x, mouse_y));
     let was_animating = wm.motion_pending;
+    if dirty && wm.tiling { wm.retile(); }
     wm.advance_motion(mouse_x, mouse_y);
     let scene = full || dirty || was_animating || wm.motion_pending
         || wm.pointer_changes_scene(wm.last_pointer, (mouse_x, mouse_y));
@@ -1282,8 +1316,9 @@ fn render() {
     } else {
         old.copy(&frame, &mut wm.presented, stride);
         draw_cursor(&mut wm.presented, stride, height, new);
-        fb::present_rect(&wm.presented, old);
-        fb::present_rect(&wm.presented, new);
+        for r in [old,new]{
+            display::present(&wm.presented,stride,r);
+        }
         wm.cursor_frames += 1;
         old.w * old.h + new.w * new.h
     };
@@ -1318,9 +1353,9 @@ impl Wm {
         frame.copy_from_slice(&self.wallpaper[..w*h]);
         if LOGGED_OUT.load(Ordering::Acquire) {
             let (cx,cy) = (w as i32/2,h as i32/2);
-            zenith_ui::paint::panel(frame,w,Rect::new(cx-211,cy-137,422,247),24,BORDER_ACTIVE,WINDOW_BG);
+            voryael_ui::paint::panel(frame,w,Rect::new(cx-211,cy-137,422,247),24,BORDER_ACTIVE,WINDOW_BG);
             logo::draw(frame,w,h,cx-26,cy-126,52);
-            draw_text_centered(frame,w,h,cx,cy-70,"Welcome to Zenith",FG);
+            draw_text_centered(frame,w,h,cx,cy-70,"Welcome to Voryael",FG);
             draw_text_centered(frame,w,h,cx,cy-30,"Workspace closed. Ready for a fresh start.",MUTED);
             let r = welcome_button(w,h);
             rounded_rect(frame,w,h,r.x,r.y,r.w,r.h,16,self.accent);
@@ -1332,16 +1367,27 @@ impl Wm {
         if self.menu_reveal.value() != 0 { self.draw_start_menu(frame,mx,my); }
         self.draw_context(frame,mx,my);
         self.draw_overlay(frame,mx,my);
+        #[cfg(feature="installed-system")]
+        if self.app_surface.len()==320*200 && w>=320 && h>=200 {
+            let scale=if w>=640 && h>=400{2}else{1};
+            let (left,top)=((w-320*scale)/2,(h-200*scale)/2);
+            for y in 0..200*scale{
+                let row=(top+y)*w+left;
+                for x in 0..320*scale{frame[row+x]=self.app_surface[(y/scale)*320+x/scale];}
+            }
+        }
     }
 
     fn present_scene(&mut self, frame: &[u32], full: bool) -> usize {
         if full {
-            fb::present(frame);
+            display::present(frame,self.width,Rect::new(0,0,self.width,self.height));
             self.presented.clear();
             self.presented.extend_from_slice(frame);
             return frame.len();
         }
         let mut sent = 0;
+        let mut damage=None::<Rect>;
+        let gpu=display::gpu::active();
         let rows = frame.chunks_exact(self.width).zip(self.presented.chunks_exact_mut(self.width));
         for (y,(src,dst)) in rows.enumerate() {
             if src == dst { continue; }
@@ -1351,9 +1397,15 @@ impl Wm {
                 .take_while(|(a,b)| a == b).count()*32;
             let end = self.width - tail;
             dst[left..end].copy_from_slice(&src[left..end]);
-            fb::present_rect(frame,Rect::new(left as i32,y as i32,end-left,1));
+            let r=Rect::new(left as i32,y as i32,end-left,1);
+            if gpu{
+                damage=Some(if let Some(prev)=damage{
+                    let x=prev.x.min(r.x);Rect::new(x,prev.y,(prev.right().max(r.right())-x) as usize,(r.bottom()-prev.y) as usize)
+                }else{r});
+            }else{fb::present_rect(frame,r)}
             sent += end-left;
         }
+        if let Some(r)=damage{display::gpu::paint(frame,self.width,r)}
         sent
     }
 
@@ -1453,6 +1505,8 @@ impl Wm {
                     self.browser_controls = browser_window::Controls::new();
                 }
                 self.windows = [None; MAX_WINDOWS];
+                self.tiling = false;
+                self.tile_gap = 12;
                 self.order_len = 0;
                 self.files = files::Files::new();
                 self.files.restore_view(self.prefs.explorer);
@@ -1617,6 +1671,8 @@ impl Wm {
             ),
         };
         Window {
+            tile: None,
+            floating: false,
             kind,
             x: x.max(8),
             y: y.max(8),
@@ -1742,6 +1798,7 @@ impl Wm {
             }
             Hit::Titlebar(index) => {
                 self.focus_index(index);
+                if self.windows[index].is_some_and(|w|w.tile.is_some()){return Action::None}
                 if let Some(w) = &mut self.windows[index] {
                     if !w.maximized { w.motion = None; } // Drag from the displayed position.
                 }
@@ -1769,6 +1826,7 @@ impl Wm {
                 invalidate();
             }
             Hit::Maximize(index) => {
+                if self.windows[index].is_some_and(|w|w.tile.is_some()){return Action::None}
                 if let Some(mut window) = self.windows[index] {
                     let current = window.bounds();
                     window.settle();
@@ -1798,6 +1856,7 @@ impl Wm {
             Hit::Close(index) => self.close_window(index),
             Hit::Resize(index) => {
                 self.focus_index(index);
+                if self.windows[index].is_some_and(|w|w.tile.is_some()){return Action::None}
                 if let Some(w) = &mut self.windows[index] { w.motion = None; }
                 if let Some(window) = self.windows[index] {
                     self.resizing = Some(Resize {
@@ -1832,12 +1891,32 @@ impl Wm {
                         self.save_explorer_view();
                     }
                     let content_y = y + w.offset(self.settings_page);
+                    #[cfg(feature="installed-system")]
+                    if w.kind==WindowKind::Settings && self.settings_page==Page::Updater {
+                        for (i,(_,op)) in settings::update_actions().iter().enumerate() {
+                            if settings::update_button(&settings::content(&w),i).contains(x,content_y) {
+                                if *op=="repository" && crate::setup::session_owner() {
+                                    if let Some(url)=option_env!("VORYAEL_PACKAGE_REPOSITORY") {
+                                        self.open_window(WindowKind::Browser);
+                                        native_browser::input(native_browser::event::NAVIGATE,0,0,0,url);
+                                        invalidate();
+                                        return Action::None;
+                                    }
+                                }
+                                crate::updater::run(op);
+                            }
+                        }
+                    }
+                    if w.kind == WindowKind::Settings && self.settings_page == Page::Devices
+                        && settings::ble_button(&settings::content(&w)).contains(x, content_y) {
+                        let _ = crate::xhci::bluetooth::scan();
+                    }
                     if w.kind == WindowKind::Monitor && monitor::pause_button(&w).contains(x, content_y) {
                         self.monitor.toggle_pause();
                     }
                     if w.kind == WindowKind::Settings && self.settings_page == Page::About
                         && settings::copy_button(&settings::content(&w)).contains(x, content_y) {
-                        crate::clipboard::set(concat!(env!("ZENITH_RELEASE_ASCII"), "\nKernel: ",
+                        crate::clipboard::set(concat!(env!("VORYAEL_RELEASE_ASCII"), "\nKernel: ",
                             env!("CARGO_PKG_VERSION"), "\nArchitecture: x86_64"));
                         crate::notifications::post("Settings", "System information copied");
                         self.copied_until = timer::ticks() + 200;
@@ -1932,14 +2011,24 @@ impl Wm {
 
     fn launch(&mut self, app: usize) -> Action {
         match app {
+            #[cfg(feature="installed-system")]
+            0 => return Action::Foreground("terminal"),
+            #[cfg(not(feature="installed-system"))]
             0 => self.open_window(WindowKind::Terminal),
             1 => self.open_window(WindowKind::Monitor),
             2 => self.open_window(WindowKind::Settings),
             3 => self.open_window(WindowKind::About),
-            4 => return Action::Installer,
+            4 => return Action::Disks,
             5 => self.open_window(WindowKind::Browser),
             6 => {
                 if self.find(WindowKind::Files).is_none() { self.files.refresh(); }
+                self.open_window(WindowKind::Files);
+            }
+            #[cfg(feature="installed-system")]
+            7=>return Action::Foreground("code untitled.txt"),
+            #[cfg(feature="installed-system")]
+            8=>{
+                self.files.choose_photo();
                 self.open_window(WindowKind::Files);
             }
             _ => {}
@@ -2155,7 +2244,7 @@ impl Wm {
             x + 42,
             y + (TITLEBAR_H as i32 - GLYPH_HEIGHT as i32) / 2,
             help.as_ref().map_or(x + w as i32 - 160, |r| r.x - 4),
-            if window.kind == WindowKind::Monitor && self.monitor.paused { "Paused - Zenith Monitor" } else { window.kind.title() },
+            if window.kind == WindowKind::Monitor && self.monitor.paused { "Paused - Voryael Monitor" } else { window.kind.title() },
             title_color,
         );
 
@@ -2409,7 +2498,7 @@ impl Wm {
     ) {
         let stride = self.width;
         let height = frame.len() / stride;
-        zenith_ui::paint::panel(frame,stride,Rect::new(x,y,w,h),design::PANEL_RADIUS,CARD_LINE,CARD_BG);
+        voryael_ui::paint::panel(frame,stride,Rect::new(x,y,w,h),design::PANEL_RADIUS,CARD_LINE,CARD_BG);
         fill(
             frame,
             stride,
@@ -2830,8 +2919,8 @@ impl Wm {
         rounded_rect(frame,stride,height,x,top,window.w-48,124,14,TITLE_ACTIVE);
         logo::draw(frame,stride,height,center-29,top+2,58);
         let y = top + 78;
-        draw_text_centered(frame,stride,height,center,y-19,"ZenithOS",FG);
-        draw_text_centered(frame,stride,height,center,y+10,concat!("v", env!("CARGO_PKG_VERSION"), " - ", env!("ZENITH_CODENAME")),self.accent);
+        draw_text_centered(frame,stride,height,center,y-19,"Voryael",FG);
+        draw_text_centered(frame,stride,height,center,y+10,concat!("v", env!("CARGO_PKG_VERSION"), " - ", env!("VORYAEL_CODENAME")),self.accent);
         draw_text_centered(
             frame,
             stride,
@@ -2858,7 +2947,7 @@ impl Wm {
 
         let rows = [
             ("Kernel", env!("CARGO_PKG_VERSION")),
-            ("Codename", env!("ZENITH_CODENAME")),
+            ("Codename", env!("VORYAEL_CODENAME")),
             ("Boot", boot.as_str()),
             ("Display", ""),
             ("Memory", memory.as_str()),
@@ -3106,7 +3195,7 @@ impl Wm {
             panel.x + 56,
             panel.y + 18,
             version_x - 12,
-            concat!(env!("ZENITH_CODENAME"), "   /   Launchpad"),
+            concat!(env!("VORYAEL_CODENAME"), "   /   Launchpad"),
             FG,
         );
         draw_text(
@@ -3477,6 +3566,7 @@ pub fn snap_key(key: Key) -> bool {
     let Some(i) = wm.top_visible() else { return false; };
     let mut w = wm.windows[i].unwrap();
     let current = w.bounds();
+    if w.tile.is_some(){return true}
     w.settle();
     if key == Key::Down {
         if !w.maximized { return false; }
@@ -3683,7 +3773,7 @@ fn draw_button(
 ) {
     let colors = design::ControlColors::resolve(selected, hovered, accent);
     let size = frame.len().min(stride.saturating_mul(height));
-    zenith_ui::paint::panel(&mut frame[..size],stride,*rect,design::CONTROL_RADIUS,colors.rim,colors.surface);
+    voryael_ui::paint::panel(&mut frame[..size],stride,*rect,design::CONTROL_RADIUS,colors.rim,colors.surface);
     let text_width = ui_art::text_width(label);
     let text_x = rect.x + (rect.w as i32 - text_width) / 2;
     draw_text(
@@ -3733,7 +3823,7 @@ fn fill_wallpaper(buffer: &mut [u32], width: usize, height: usize, artwork: pref
     }
 
     dither(buffer, width, height);
-    let label = concat!("Zenith   /   ",env!("ZENITH_CODENAME"));
+    let label = concat!("Voryael   /   ",env!("VORYAEL_CODENAME"));
     let right = 61+ui_art::text_width(label);
     rounded_rect(buffer,width,height,16,12,(right-16+14) as usize,36,17,0x182036);
     logo::draw(buffer,width,height,23,14,31);

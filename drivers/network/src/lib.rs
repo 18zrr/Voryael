@@ -1,4 +1,4 @@
-//! Network Driver for Zenith OS
+//! Network Driver for Voryael
 //!
 //! Implements support for ethernet and wireless network interfaces.
 
@@ -7,6 +7,8 @@
 
 #[macro_use]
 extern crate alloc;
+
+pub mod wpa2;
 
 use alloc::string::String;
 use alloc::vec::Vec;

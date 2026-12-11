@@ -1,6 +1,7 @@
 # Boot Process
 
-Zenith OS supports four verified boot paths.
+Voryael supports PVH direct load, disk images for BIOS and UEFI, and a
+dual-firmware Live ISO. See the [rebrand test record](../overhaul-progress.md).
 
 ## 1. QEMU PVH direct load
 
@@ -14,7 +15,7 @@ Run with `cd kernel && make qemu`.
 
 ## 2. Limine BIOS disk image
 
-`build_image.sh` creates `zenith.img`:
+`build_image.sh` creates `voryael.img`:
 
 - MBR disk with a FAT16 partition containing `limine-bios.sys`, `limine.conf`,
   and the native Limine kernel.
@@ -22,14 +23,17 @@ Run with `cd kernel && make qemu`.
 
 ## 3. Limine UEFI disk image
 
-`build_uefi_image.sh` creates `zenith-uefi.img` with an EFI System Partition
+`build_uefi_image.sh` creates `voryael-uefi.img` with an EFI System Partition
 containing `/EFI/BOOT/BOOTX64.EFI`, the config, and the kernel. Tested with OVMF.
 
 ## 4. Bootable ISO
 
 `build_iso.sh` uses `pycdlib` to create an ISO9660 image with Limine's
-`limine-bios-cd.bin` as an El Torito no-emulation boot image. The v0.5.0
-Live ISO is padded to 128 MiB and loads Browser on its graphical entries.
+`limine-bios-cd.bin` and `limine-uefi-cd.bin` as El Torito no-emulation boot
+images. The default ISO starts the installer kernel with the offline disk
+image as a module. Its second entry runs the same installer at 800×600;
+the third is read-only diagnostics and omits the payload. The
+separately built `--live` image loads Browser on its graphical entries.
 
 ## Native Limine protocol
 
@@ -47,7 +51,7 @@ not replace CR3; it uses Limine's mappings and HHDM directly.
 ## Boot splash
 
 After the framebuffer is initialised, `framebuffer::splash_init()` paints a
-Deepin-inspired boot screen: a framed logo, the `ZENITH OS` title, a tagline and
+Deepin-inspired boot screen: a framed logo, the `VORYAEL` title, a tagline and
 a progress bar. `splash_step()` updates the status text and progress as real
 subsystems initialise; the finished splash is held briefly, then `wm::init()`
 sets up the compositor and `boot_complete()` switches the screen to the
@@ -63,7 +67,7 @@ sequence.
 3. Filesystem support (`fs::init`).
 4. Interrupts, PIC, PIT; then enables interrupts.
 5. Drivers: PCI, e1000, network stack setup, USB, NVIDIA probing.
-6. Zenith FS and read-only filesystem probes.
+6. Voryael FS and read-only filesystem probes.
 7. ACPI and ATA.
 8. Cooperative scheduler with the shell and heartbeat tasks.
 

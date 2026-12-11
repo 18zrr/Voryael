@@ -1,4 +1,4 @@
-//! Zenith OS kernel.
+//! Voryael kernel.
 //!
 //! The Rust side is a static library. The assembly entry point in
 //! `src/arch/x86_64/startup.s` sets up long mode and calls `kernel_main`.
@@ -11,15 +11,23 @@ extern crate alloc;
 pub mod acpi;
 pub mod allocator;
 pub mod ata;
+mod block;
+mod nvme;
+mod xhci;
 mod clipboard;
 mod notifications;
 pub mod diagnostics;
+mod crash;
 pub mod display;
 pub mod e1000;
+mod wifi;
 pub mod font;
 pub mod framebuffer;
 pub mod fs;
-pub mod installer;
+#[cfg(feature = "accounts")]
+mod setup;
+#[cfg(feature = "installed-system")]
+mod updater;
 pub mod interrupt;
 pub mod io;
 pub mod keyboard;
@@ -36,6 +44,7 @@ pub mod process;
 pub mod rtc;
 pub mod start_menu;
 pub mod sync;
+mod smp;
 pub mod syscalls;
 pub mod task;
 pub mod timer;
@@ -86,7 +95,19 @@ fn test_demand_page() {
 #[no_mangle]
 pub extern "C" fn kernel_main() -> ! {
     diagnostics::init();
-    diagnostics::println("Zenith OS kernel initialized successfully!");
+    #[cfg(feature = "installer-media")]
+    if !matches!(limine::cmdline(), "installer" | "installer ax211-fw" | "installer safe ax211-fw" | "installer diagnostics") {
+        diagnostics::println("Installer boot configuration refused");
+        loop { unsafe { core::arch::asm!("cli; hlt"); } }
+    }
+    #[cfg(feature = "installed-system")]
+    if !matches!(limine::cmdline(), "installed browser-app zenapp-document" |
+        "installed browser-app zenapp-document ax211-fw" |
+        "installed safe browser-app zenapp-document ax211-fw") {
+        diagnostics::println("Installed boot configuration refused");
+        loop { unsafe { core::arch::asm!("cli; hlt"); } }
+    }
+    diagnostics::println("Voryael Kernel initialized successfully!");
 
     let mode = limine::boot_mode();
     diagnostics::puts("[boot] limine active=");
@@ -105,7 +126,7 @@ pub extern "C" fn kernel_main() -> ! {
 
     if mode == limine::BootMode::Recovery {
         framebuffer::recovery_start();
-        diagnostics::println("Zenith OS recovery console");
+        diagnostics::println("Voryael recovery console");
         diagnostics::println("Graphical desktop disabled by the boot entry.");
     } else {
         framebuffer::splash_init();
@@ -114,7 +135,6 @@ pub extern "C" fn kernel_main() -> ! {
 
     limine::report_memory_map();
     memory::init_memory_management();
-    paging::init_paging();
     process::init_process_manager();
     if limine::cmdline().split_ascii_whitespace().any(|arg| arg == "elfcheck") {
         process::check_boot_images();
@@ -124,8 +144,11 @@ pub extern "C" fn kernel_main() -> ! {
         framebuffer::splash_step("Setting up interrupts...", 32);
     }
     #[cfg(feature = "native-run")]
-    let native_run = limine::is_active() && limine::cmdline().split_ascii_whitespace()
-        .any(|s| matches!(s, "runelf" | "zenapp"));
+    let app_mode = limine::cmdline().split_ascii_whitespace()
+        .any(|s| matches!(s, "voryael-app" | "zenapp"));
+    #[cfg(feature = "native-run")]
+    let native_run = limine::is_active() && (app_mode || limine::cmdline()
+        .split_ascii_whitespace().any(|s| s == "runelf"));
     if limine::is_active() {
         native::init_segments();
     }
@@ -143,6 +166,14 @@ pub extern "C" fn kernel_main() -> ! {
         framebuffer::splash_step("Detecting hardware...", 58);
     }
     pci::scan();
+    wifi::init();
+    #[cfg(feature = "installer-media")]
+    {
+        usb::detect();
+        acpi::init();
+        xhci::init();
+        setup::installer();
+    }
     display::init();
     e1000::init();
     net::init(e1000::mac());
@@ -151,13 +182,30 @@ pub extern "C" fn kernel_main() -> ! {
     if mode != limine::BootMode::Recovery {
         framebuffer::splash_step("Mounting filesystems...", 84);
     }
-    fs::init();
     acpi::init();
+    smp::init(mode);
+    xhci::init();
+    block::init();
+    #[cfg(not(feature = "installed-system"))]
+    fs::init();
+    #[cfg(feature = "installed-system")]
+    setup::login();
+    if limine::cmdline().split_ascii_whitespace().any(|arg| arg == "panic-test") {
+        panic!("redaction-canary");
+    }
+    if limine::cmdline().split_ascii_whitespace().any(|arg| arg == "exception-test") {
+        unsafe { core::arch::asm!("ud2", options(noreturn)); }
+    }
+    if limine::cmdline().split_ascii_whitespace().any(|arg| arg == "coretest") {
+        smp::exercise();
+    }
     ata::probe();
     syscalls::init();
     #[cfg(feature = "native-run")]
-    if native_run {
-        native::boot(limine::cmdline().split_ascii_whitespace().any(|s| s == "zenapp"));
+    if limine::is_active() && limine::cmdline().split_ascii_whitespace().any(|a| a == "ipc-pair") {
+        native::ipc::boot();
+    } else if native_run {
+        native::boot(app_mode);
     }
 
     if mode == limine::BootMode::Recovery {
@@ -181,7 +229,7 @@ pub extern "C" fn kernel_main() -> ! {
     while timer::ticks() < splash_end {
         core::hint::spin_loop();
     }
-    diagnostics::println("Zenith OS: starting scheduler...");
+    diagnostics::println("Voryael: starting scheduler...");
 
     // Full boot logs stay on COM1 serial; only now is the desktop painted and
     // on-screen console output enabled.
@@ -298,9 +346,4 @@ pub unsafe extern "C" fn memset(
 
 /// Panic handler for the kernel.
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    diagnostics::puts("KERNEL PANIC\n");
-    loop {
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack)) }
-    }
-}
+fn panic(info: &PanicInfo) -> ! { crash::panic(info) }

@@ -35,6 +35,33 @@ const STATUS_DRQ: u8 = 1 << 3;
 const STATUS_ERR: u8 = 1 << 0;
 const STATUS_DF: u8 = 1 << 5;
 
+/// Read the IDENTIFY LBA28 capacity before mounting a whole foreign volume.
+pub(crate) fn capacity()->Option<usize>{
+    identify().map(|(count, _, _)| count)
+}
+
+/// Read LBA28 size and the word-swapped ATA model and serial strings.
+pub(crate) fn identify()->Option<(usize, alloc::string::String, alloc::string::String)>{
+    unsafe{
+        if !wait_not_busy(){return None;}
+        outb(DRIVE_HEAD,0xa0);
+        settle_bus();
+        outb(COMMAND,0xec);
+        wait_phase(true).ok()?;
+        let mut words=[0u16;256];
+        for word in &mut words{*word=inw(DATA);}
+        wait_phase(false).ok()?;
+        if words[49]&(1<<9)==0 || (words[106] & 0xd000 == 0x5000 && words[117..119] != [256, 0]) {return None;}
+        let sectors=(u32::from(words[61])<<16)|u32::from(words[60]);
+        if sectors == 0 || sectors > 1<<28 {return None;}
+        let text = |s: &[u16]| -> alloc::string::String {
+            let bytes: alloc::vec::Vec<_> = s.iter().flat_map(|w| w.to_be_bytes()).collect();
+            alloc::string::String::from_utf8_lossy(&bytes).trim_matches([' ', '\0']).into()
+        };
+        Some((sectors as usize,text(&words[27..47]),text(&words[10..20])))
+    }
+}
+
 unsafe fn settle_bus() {
     for _ in 0..4 { inb(ALT_STATUS); }
 }

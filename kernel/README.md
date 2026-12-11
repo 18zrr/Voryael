@@ -1,6 +1,6 @@
-# Zenith OS Kernel
+# Voryael Kernel
 
-This directory contains the core kernel implementation for Zenith OS.
+This directory contains the core kernel implementation for Voryael.
 
 ## Modules Implemented
 

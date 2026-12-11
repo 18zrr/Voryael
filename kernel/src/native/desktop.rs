@@ -1,7 +1,7 @@
 //! Browser process and surface broker. Only the desktop task enters this
 //! process. Timer interrupts return to that task even if web content spins.
 use super::{enter, prepare, zen_threads, zenapp, Space, BOOT_NETWORK, BROKER_FRAME, RESUME, SPACE};
-use crate::{diagnostics, interrupt::{InterruptFrame, UserFrame}, limine, net::streams::Streams, sync::SpinLock, timer};
+use crate::{diagnostics, interrupt::InterruptFrame, limine, net::streams::Streams, sync::SpinLock, timer};
 use alloc::{collections::VecDeque, string::String, vec::Vec};
 use core::{ptr::addr_of_mut, sync::atomic::{AtomicBool, Ordering}};
 
@@ -10,7 +10,7 @@ pub(crate) mod event;
 
 struct Process {
     entry: (u64, u64, u64),
-    resume: usize,
+    resume: Option<super::ipc::Context>,
     streams: Streams,
     profile: super::profile::Profile,
 }
@@ -60,7 +60,7 @@ pub(crate) fn open_document(path: &str) -> Result<(), &'static str> {
     let data = crate::fs::volume(|vol| {
         let id = vol.resolve(path)?;
         let (size, dir) = vol.stat(id)?;
-        if dir || size > 1024 * 1024 { return Err(zenith_fs::FsError::InvalidPath); }
+        if dir || size > 1024 * 1024 { return Err(voryael_fs::FsError::InvalidPath); }
         vol.read(id)
     }).map_err(|_| "Cannot open document (1 MiB maximum)")?;
     let name = alloc::format!("/opened/{}.html", w.documents.len() + 1);
@@ -105,7 +105,7 @@ pub(crate) fn chrome<R>(f: impl FnOnce(&str, usize, usize, &str, Option<&str>) -
 
 /// Blit the last complete frame, clipped to the composited desktop. While a
 /// resize is in flight, the most recent committed surface remains visible.
-pub(crate) fn draw(dst: &mut [u32], stride: usize, rect: zenith_ui::geometry::Rect) {
+pub(crate) fn draw(dst: &mut [u32], stride: usize, rect: voryael_ui::geometry::Rect) {
     let slot = WINDOW.lock();
     let Some(w) = slot.as_ref() else { return };
     let (width, height) = w.frame_size;
@@ -186,18 +186,18 @@ fn window_call(w: &mut Window, space: &mut Space, f: &InterruptFrame) -> i64 {
             let Some(data) = space.data(f.rsi, f.rdx as usize) else { return -14 };
             let name = core::str::from_utf8(name).unwrap();
             crate::fs::volume(|vol| {
-                if matches!(vol.resolve("Downloads"), Err(zenith_fs::FsError::FileNotFound)) {
+                if matches!(vol.resolve("Downloads"), Err(voryael_fs::FsError::FileNotFound)) {
                     vol.create("Downloads", true)?;
                 }
                 for suffix in 0..64 {
                     let path = if suffix == 0 { alloc::format!("Downloads/{name}") }
                                else { alloc::format!("Downloads/{suffix}-{name}") };
-                    if matches!(vol.resolve(&path), Err(zenith_fs::FsError::FileNotFound)) {
+                    if matches!(vol.resolve(&path), Err(voryael_fs::FsError::FileNotFound)) {
                         vol.create_with_data(&path, data)?;
                         return Ok(());
                     }
                 }
-                Err(zenith_fs::FsError::DiskFull)
+                Err(voryael_fs::FsError::DiskFull)
             }).map_or(-5, |()| 0)
         }
         69 => {
@@ -226,23 +226,20 @@ pub(crate) fn tick() {
     let mut p = match w.process.take() {
         Some(p) => p,
         None => match prepare(true) {
-            Ok(entry) => Process { entry, resume: 0, streams: Streams::default(), profile: super::profile::Profile::new() },
+            Ok(entry) => Process { entry, resume: None, streams: Streams::default(), profile: super::profile::Profile::new() },
             Err(error) => { super::release(); w.error = Some(error); crate::wm::invalidate(); return; }
         },
     };
     let start = timer::ticks();
     p.streams.poll();
     for _ in 0..32 {
-        if p.resume != 0 {
-            // Only native trap frames can set RESUME. They remain on the
-            // separate RSP0 stack until the corresponding process is entered.
-            let fx = unsafe { &mut *(p.resume as *mut [u8; 512]) };
-            let user = unsafe { &mut *((p.resume + 512) as *mut UserFrame) };
-            if !zen_threads::resume_network(user, fx, &p.streams) { break; }
+        if let Some(ctx) = p.resume.as_mut() {
+            if !zen_threads::resume_network(&mut ctx.user, &mut ctx.fx, &p.streams) { break; }
         }
         RUNNING.store(true, Ordering::Relaxed);
         BOOT_NETWORK.store(true, Ordering::Relaxed);
-        let status = enter(p.entry, true, p.resume, u64::MAX);
+        let resume=p.resume.as_mut().map_or(0, |c| c as *mut _ as usize);
+        let status = enter(p.entry, true, resume, u64::MAX);
         BOOT_NETWORK.store(false, Ordering::Relaxed);
         RUNNING.store(false, Ordering::Relaxed);
         if status != 514 {
@@ -255,7 +252,7 @@ pub(crate) fn tick() {
             crate::wm::invalidate();
             return;
         }
-        p.resume = RESUME.swap(0, Ordering::Relaxed);
+        let frame_start = RESUME.swap(0, Ordering::Relaxed);
         let frame = BROKER_FRAME.swap(0, Ordering::Relaxed) as *mut InterruptFrame;
         if let Some(f) = unsafe { frame.as_mut() } {
             let space = unsafe { &mut *addr_of_mut!(SPACE) };
@@ -265,6 +262,9 @@ pub(crate) fn tick() {
                 _ => p.profile.call(space, f).unwrap_or_else(|e| e),
             } as u64;
         }
+        // The BSP entry stack is shared with foreground SDK processes.
+        // Copy after broker calls have written their return value.
+        p.resume = Some(unsafe { (frame_start as *const super::ipc::Context).read() });
         if timer::ticks() != start { break; }
     }
     w.process = Some(p);

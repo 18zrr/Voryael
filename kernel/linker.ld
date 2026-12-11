@@ -1,4 +1,4 @@
-/* Linker script for Zenith OS kernel (x86_64 physical load at 0x100000) */
+/* Linker script for Voryael kernel (x86_64 physical load at 0x100000) */
 
 ENTRY(_start)
 
@@ -21,7 +21,15 @@ SECTIONS
     } :note
 
     .text : ALIGN(4096) {
+        __text_start = .;
         *(.text .text.*)
+        __text_end = .;
+    } :text
+
+    .note.gnu.build-id : ALIGN(4) {
+        __build_note = .;
+        *(.note.gnu.build-id)
+        __build_note_end = .;
     } :text
 
     .rodata : ALIGN(4096) {

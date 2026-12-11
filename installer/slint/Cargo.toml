@@ -1,0 +1,12 @@
+[package]
+name = "voryael-install-ui"
+version.workspace = true
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["compat-1-18", "renderer-software", "libm", "unsafe-single-threaded"] }
+
+[build-dependencies]
+slint-build = "=1.19.1"

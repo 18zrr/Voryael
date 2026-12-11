@@ -1,15 +1,15 @@
-# Browser on the ZenithOS Live ISO
+# Browser on the Voryael Live ISO
 
 Open **Start → Browser**, type `browser` in Terminal, or enter a web address
-in **Zenith Search** (Super+Space). Explorer opens `.html` and `.htm` files in
+in **Voryael Search** (Super+Space). Explorer opens `.html` and `.htm` files in
 Browser. The graphical BIOS Live ISO contains the executable, start page and
 license archive. Boot it with a CPU exposing RDRAND and an e1000 NIC:
 
 ```sh
-qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -boot d -cdrom zenith.iso
+qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -boot d -cdrom voryael-v0.6.0-eclipse-x86_64-live.iso
 ```
 
-Attach a writable Zenith FS data disk for downloads and persistent bookmarks
+Attach a writable Voryael FS data disk for downloads and persistent bookmarks
 and history. Without one, the browser can still browse and use a session
 profile. The text recovery entry and the separate disk-image builds do not
 load the Browser modules.
@@ -32,7 +32,7 @@ registers a sanitized Fira Sans font and uses FreeType to rasterize glyphs.
 The window manager draws the controls, delivers input and presents the
 selected WebView's pixels. There is no host display service or Linux guest.
 
-* **Network:** Servo uses Hyper, Tokio and Mio on Zenith TCP and DNS through
+* **Network:** Servo uses Hyper, Tokio and Mio on Voryael TCP and DNS through
   the guest NIC. TLS uses AWS-LC, guest entropy, guest UTC and the bundled
   WebPKI roots. Correct guest time matters. Only screenshot-test boots accept
   a separately granted test CA. Updating the default roots requires a rebuild.
@@ -69,8 +69,8 @@ standard library and C/C++ sysroot are patched. A source-keyed ELF and
 matching `notices.zip` are cached under `target/browser`.
 
 ```sh
-./build_iso.sh
-python3 tools/test_servo_desktop.py zenith.iso             # requires QEMU and Pillow
+./build_iso.sh --live
+python3 tools/test_servo_desktop.py voryael-v0.6.0-eclipse-x86_64-live.iso  # requires QEMU and Pillow
 python3 tools/test_stylo_port.py --test-webview /path/to/servo-checkout
 ```
 
@@ -85,7 +85,7 @@ peer supplies content; the guest computes and renders the result.
 The desktop test drives QEMU's keyboard and pointer and checks the **actual
 desktop framebuffer**. It also examines the guest data disk for downloaded
 bytes and the SQLite rows, reopens a bookmark after reboot, and checks that
-the same action works without a disk. It opens a URL from Zenith Search with
+the same action works without a disk. It opens a URL from Voryael Search with
 Browser closed, scrolls the page down and up, and checks that a newly loaded
 page honors the desktop's reduced-motion setting. A public-network check
 with the same kernel and Browser executable loaded

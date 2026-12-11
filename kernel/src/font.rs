@@ -13,7 +13,7 @@ pub const COL_PITCH: usize = 10;
 /// Vertical advance between text rows.
 pub const ROW_PITCH: usize = 20;
 
-pub use zenith_ui::paint::blend;
+pub use voryael_ui::paint::blend;
 
 /// Alpha coverage for ASCII 0-127. Zero is transparent, 255 is opaque.
 pub static FONT: [[[u8; GLYPH_WIDTH]; GLYPH_HEIGHT]; 128] = [

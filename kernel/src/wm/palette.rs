@@ -36,7 +36,7 @@ impl Search {
     }
 
     fn add(&mut self, label: &str, item: Item) {
-        if let Some(score) = zenith_ui::search::score(label, &self.query[..self.len]) {
+        if let Some(score) = voryael_ui::search::score(label, &self.query[..self.len]) {
             self.results[self.count] = (score, item);
             self.count += 1;
         }
@@ -49,7 +49,7 @@ impl Search {
             self.add(name, Item::App(i));
         }
         self.add("Control Center", Item::Control);
-        for (page, name) in settings::PAGES {
+        for &(page, name) in settings::PAGES {
             self.add(page.search_name(name), Item::Page(page));
         }
         for (i, (name, _)) in files.iter().take(FILE_LIMIT).enumerate() {
@@ -96,8 +96,8 @@ impl Confirmation {
     fn question(self) -> &'static str {
         match self {
             Self::Session(0) => "Log out of this workspace?",
-            Self::Session(1) => "Restart ZenithOS?",
-            Self::Session(_) => "Shut down ZenithOS?",
+            Self::Session(1) => "Restart Voryael?",
+            Self::Session(_) => "Shut down Voryael?",
             Self::ClearHistory => "Clear notification history?",
         }
     }
@@ -252,7 +252,7 @@ impl Wm {
             }
         } else if let Some(search) = &self.search {
             let panel = self.overlay_panel(false);
-            self.card(f, panel.x, panel.y, panel.w, panel.h, "Zenith Search");
+            self.card(f, panel.x, panel.y, panel.w, panel.h, "Voryael Search");
             let left = panel.x + 16;
             rounded_rect(f, w, h, left, panel.y + 42, panel.w - 32, 38, 7, SEARCH_BG);
             let query = core::str::from_utf8(&search.query[..search.len]).unwrap_or("");

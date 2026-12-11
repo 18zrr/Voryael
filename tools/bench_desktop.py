@@ -5,18 +5,21 @@ import re
 import tempfile
 import time
 from pathlib import Path
+from data_image import create_data_image
 
 from test_desktop_polish import boot
 
 
-def measure(iso, count_frames):
+def measure(iso, count_frames, virtio=False):
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         disk = work / "data.img"
-        with disk.open("wb") as image:
-            image.truncate(64 << 20)
-        with boot(iso, work, disk) as desktop:
-            desktop.enter("display 1280x800")
+        create_data_image(disk, 64)
+        gpu = ["-device", "virtio-gpu-pci,xres=1280,yres=800"] if virtio else []
+        with boot(iso, work, disk, gpu) as desktop:
+            desktop.enter("gpu on" if virtio else "display 1280x800")
+            if virtio:
+                assert b"VirtIO desktop 1280x800" in (work / "serial").read_bytes()
             desktop.launch("settings")
             desktop.move(12, 90)
             tid = desktop.cmd("query-cpus-fast")[0]["thread-id"]
@@ -50,7 +53,8 @@ def measure(iso, count_frames):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--frames", action="store_true", help="also read Nebula's cursor-only frame counter")
+    parser.add_argument("--virtio", action="store_true", help="same 1280x800 scene on a secondary VirtIO GPU")
     parser.add_argument("iso", nargs="+", type=Path)
     args = parser.parse_args()
     for path in args.iso:
-        measure(path.resolve(), args.frames)
+        measure(path.resolve(), args.frames, args.virtio)

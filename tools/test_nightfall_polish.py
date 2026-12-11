@@ -7,15 +7,16 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from release_metadata import live_iso
+from data_image import create_data_image
 from release_metadata import metadata
 
 
 def run(iso):
-    with tempfile.TemporaryDirectory(prefix="zenith-polish-") as temp:
+    with tempfile.TemporaryDirectory(prefix="voryael-polish-") as temp:
         work = Path(temp)
         disk = work / "data.img"
-        with disk.open("wb") as image:
-            image.truncate(64 << 20)
+        create_data_image(disk, 64)
         for second in (False, True):
             log = work / f"serial-{second}"
             qmp = work / "qmp"
@@ -36,7 +37,7 @@ def run(iso):
                             time.sleep(.1)
                         raise AssertionError(f"Missing {text!r}\n{log.read_text(errors='replace')[-3000:]}")
 
-                    wait("zenith> ")
+                    wait("voryael> ")
                     with socket.socket(socket.AF_UNIX) as sock:
                         sock.settimeout(10)
                         sock.connect(str(qmp))
@@ -103,7 +104,7 @@ def run(iso):
                                 keys("ctrl-tab", "shift-f1", *"terminal", "ret")
                                 text("echo clip")
                                 keys("ctrl-v", "ret")
-                                wait("cliporiginal\nzenith>")
+                                wait("cliporiginal\nvoryael>")
                                 expect_command("cat moved/note", "original")
                                 expect_command("cat renamed", "replacementdraft")
                             else:
@@ -119,7 +120,7 @@ def run(iso):
                                 wait("(firmware clock)")
                                 shell("version")
                                 version, codename = metadata()
-                                wait(f"ZenithOS v{version} - {codename} (x86_64, Limine)")
+                                wait(f"Voryael v{version} - {codename} (x86_64, Limine)")
                             # Reopen Settings on the second boot. Starting at
                             # 1 s, two successive increments must save 2 then 5;
                             # a loader falling back to defaults would save 2 twice.
@@ -159,4 +160,4 @@ def run(iso):
 
 
 if __name__ == "__main__":
-    run(Path(sys.argv[1] if len(sys.argv) > 1 else "zenith.iso").resolve())
+    run(Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else live_iso())

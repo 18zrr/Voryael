@@ -4,6 +4,6 @@ use mediaplayer::MediaPlayer;
 
 fn main() {
     let _player = MediaPlayer::new();
-    println!("Media Player for Zenith OS");
+    println!("Media Player for Voryael");
     println!("Usage: media [command] [arguments]");
 }

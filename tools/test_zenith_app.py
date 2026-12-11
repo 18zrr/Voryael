@@ -19,8 +19,8 @@ def main():
         flags = ["cc", "-static", "-nostdlib", "-no-pie", "-ffreestanding", "-fno-stack-protector",
                  "-mno-red-zone", "-I", str(ROOT / "userland/include"), "-o", str(binary)]
         subprocess.run([*flags, str(ROOT / "userland/examples/system_info.c")], check=True)
-        run(work, [("app", binary)], [f"ZenithOS v{version} — {codename}", "[runelf] status=0"],
-            entry="zenapp", kernel=kernel)
+        run(work, [("app", binary)], [f"Voryael v{version} — {codename}", "[runelf] status=0"],
+            entry="voryael-app", kernel=kernel)
         # An application's explicit abort must end that process, not the OS.
         src = work / "abort.c"
         src.write_text("void _start(void) { __builtin_trap(); }\n")

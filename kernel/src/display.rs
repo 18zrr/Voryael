@@ -13,6 +13,9 @@
 //! driver. The preferred timing in firmware EDID is informational only.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+pub(crate) mod gpu;
+pub(crate) mod intel;
+mod queue;
 
 use crate::io::{inw, outw};
 use crate::pci;
@@ -131,9 +134,14 @@ pub fn available() -> bool {
     AVAILABLE.load(Ordering::Acquire)
 }
 
+pub(crate) fn present(frame: &[u32], stride: usize, rect: voryael_ui::geometry::Rect) {
+    if gpu::active() { gpu::paint(frame,stride,rect); }
+    else { framebuffer::present_view(frame,stride,rect,0); }
+}
+
 /// Human-readable backend description for the Settings card.
 pub fn backend_name() -> &'static str {
-    if available() {
+    if gpu::active() {"VirtIO scanout"} else if available() {
         "Bochs VBE"
     } else {
         "Firmware only"
@@ -202,6 +210,7 @@ fn program_mode(width: usize, height: usize) -> bool {
 /// the dimensions and pitch reported to the compositor change. On failure the
 /// previous mode is restored and a description is returned for the UI.
 pub fn set_mode(width: usize, height: usize) -> Result<(), &'static str> {
+    if gpu::active(){return Err("Disable VirtIO desktop before changing firmware mode")}
     if !available() {
         return Err("This display has no guest mode-setting driver");
     }

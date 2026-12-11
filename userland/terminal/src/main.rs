@@ -1,7 +1,7 @@
-//! Main entry point for the Zenith OS terminal.
+//! Main entry point for the Voryael terminal.
 //!
 //! Host-side harness: the library itself is `no_std` and will be driven by the
-//! Zenith OS console once kernel integration is in place.
+//! Voryael console once kernel integration is in place.
 
 #![deny(warnings)]
 
@@ -12,7 +12,7 @@ use terminal::Terminal;
 fn main() {
     let mut terminal = Terminal::new();
 
-    println!("Welcome to Zenith OS Terminal");
+    println!("Welcome to Voryael Terminal");
     println!("Type 'help' for available commands, 'exit' to quit.");
 
     let stdin = io::stdin();

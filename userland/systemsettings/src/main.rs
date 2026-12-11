@@ -4,6 +4,6 @@ use systemsettings::SystemSettings;
 
 fn main() {
     let _settings = SystemSettings::new();
-    println!("System Settings for Zenith OS");
+    println!("System Settings for Voryael");
     println!("Usage: settings [command] [arguments]");
 }

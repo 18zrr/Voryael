@@ -34,13 +34,14 @@ For 4K in QEMU, provide enough virtual video memory:
 
 ```sh
 qemu-system-x86_64 -m 512 -vga std -global VGA.vgamem_mb=64 \
-  -cdrom zenith.iso -boot d
+  -cdrom voryael.iso -boot d
 ```
 
 The kernel reserves a 128 MiB heap. Its three full-screen compositor surfaces
 are allocated once at 4K size (about 95 MiB total), so changing resolution
 does not allocate or leak memory. Higher resolutions increase CPU rendering
-cost, and the UI currently has no HiDPI scaling.
+cost. The optional firmware/VirtIO desktop has [per-output integer scale
+controls](../../INTERFACES.md#graphics-controls) in the terminal.
 
 ### Physical PCs
 
@@ -54,7 +55,7 @@ The boot menu offers three startup modes:
 
 | Entry | Requested framebuffer mode |
 | --- | --- |
-| Zenith OS | 1920×1080 (Full HD), or your configured custom default |
+| Voryael | 1920×1080 (Full HD), or your configured custom default |
 | Safe graphics | 800×600 |
 | Text recovery console | 1024×768 |
 

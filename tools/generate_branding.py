@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Derive Zenith OS branding assets from the master artwork.
+"""Derive Voryael branding assets from the unchanged master artwork.
 
 The source is the supplied four-pointed spark: assets/branding/zenith-logo-source.png.
 Everything else is generated from it so the kernel, boot splash and Limine

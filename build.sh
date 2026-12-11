@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build all Zenith OS userland applications in one workspace build.
+# Build all Voryael userland applications in one workspace build.
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -9,7 +9,7 @@ if ! command -v cargo >/dev/null 2>&1; then
     exit 1
 fi
 
-echo "Building Zenith OS applications..."
+echo "Building Voryael applications..."
 cargo build --release \
     -p filemanager \
     -p systemsettings \

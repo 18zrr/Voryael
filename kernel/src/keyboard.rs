@@ -141,7 +141,7 @@ impl UsbKeys {
 struct Input {
     modifiers: Modifiers,
     ps2_modifiers: u8,
-    usb: [UsbKeys; crate::usb::MAX_DEVICES],
+    usb: [UsbKeys; crate::usb::MAX_DEVICES + crate::xhci::SLOTS],
     ps2_keys: [u64; 4], // normal and E0-prefixed set-1 keys, excluding modifiers
     super_tap: bool,
     extended: bool,
@@ -188,7 +188,7 @@ static INPUT: SpinLock<Input> = SpinLock::new(Input {
         scroll: false,
     },
     ps2_modifiers: 0,
-    usb: [UsbKeys::EMPTY; crate::usb::MAX_DEVICES],
+    usb: [UsbKeys::EMPTY; crate::usb::MAX_DEVICES + crate::xhci::SLOTS],
     ps2_keys: [0; 4],
     super_tap: false,
     extended: false,
@@ -234,7 +234,19 @@ fn char_of(key: Key) -> Option<u8> {
     }
 }
 
+#[cfg(feature = "accounts")]
+pub(crate) static COLEMAK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 fn emit(key: Key, pressed: bool, repeat: bool, modifiers: Modifiers) {
+    #[cfg(feature = "accounts")]
+    let key = if COLEMAK.load(core::sync::atomic::Ordering::Relaxed) {
+        const FROM: &[u8] = b"qwertyuiopasdfghjkl;zxcvbnmQWERTYUIOPASDFGHJKL:ZXCVBNM";
+        const TO: &[u8] = b"qwfpgjluy;arstdhneiozxcvbkmQWFPGJLUY:ARSTDHNEIOZXCVBKM";
+        match key {
+            Key::Char(c) => Key::Char(FROM.iter().position(|v| *v==c).map_or(c,|i|TO[i])),
+            other => other,
+        }
+    } else {key};
     let event = KeyEvent {
         key,
         pressed,
@@ -831,9 +843,9 @@ pub fn usb_present() -> bool {
 }
 
 /// Mark a USB HID keyboard as enumerated, before its first report arrives.
-pub fn usb_ready() {
+pub(crate) fn set_usb_present(present:bool) {
     crate::interrupt::without_interrupts(|| {
-        INPUT.lock().usb_keyboard = true;
+        INPUT.lock().usb_keyboard = present;
     });
 }
 

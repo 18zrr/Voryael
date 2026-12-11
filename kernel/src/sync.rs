@@ -12,6 +12,12 @@ pub struct SpinLock<T> {
 unsafe impl<T: Send> Sync for SpinLock<T> {}
 
 impl<T> SpinLock<T> {
+    /// Short critical section shared with an interrupt handler. Mask locally
+    /// before acquiring; release the lock before restoring the caller's IF.
+    pub fn with_irqs_masked<R>(&self, op: impl FnOnce(&mut T) -> R) -> R {
+        crate::interrupt::without_interrupts(|| op(&mut self.lock()))
+    }
+
     /// Create a new unlocked lock around `value`.
     pub const fn new(value: T) -> Self {
         SpinLock {

@@ -1,4 +1,4 @@
-# Makefile for Zenith OS
+# Makefile for Voryael
 
 TARGET := x86_64-unknown-none
 

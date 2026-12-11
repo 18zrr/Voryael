@@ -1,0 +1,89 @@
+import { Theme } from "../styling.slint";
+import { StyledButton } from "../components/styled-button.slint";
+import { StyledTextInput } from "../components/styled-text-input.slint";
+
+
+export component TextInputPopup inherits Rectangle {
+    in property <string> title;
+    in property <string> hint;
+    in property <string> input-text;
+    in property <bool> is-password: false;
+    in property <bool> popup-visible;
+
+    callback confirmed(string);
+    callback closed();
+
+    if popup-visible: Rectangle {
+        background: #00000080;
+        width: 100%;
+        height: 100%;
+
+        TouchArea {
+            clicked => { closed(); }
+            scroll-event(e) => { return accept; }
+        }
+
+        FocusScope {
+            width: 100%;
+            height: 100%;
+            key-pressed(e) => { if e.text == Key.Escape { root.closed(); return accept; } return reject; }
+            Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: min(560px, parent.width - 40px);
+                height: self.preferred-height;
+                background: Theme.c.mantle;
+                border-radius: Theme.radius-md;
+                border-color: Theme.c.surface1;
+                border-width: 1px;
+                accessible-role: groupbox;
+                accessible-label: root.title;
+
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: Theme.spacing-md;
+
+                    Text {
+                        text: root.title;
+                        color: Theme.c.text;
+                        font-size: 24px;
+                        font-weight: FontWeight.semi-bold;
+                    }
+
+                    Text { text: root.hint; color: Theme.c.subtext0; wrap: word-wrap; }
+                    input := StyledTextInput {
+                        is-password: root.is-password;
+                        font-size: Theme.font-base;
+                        text: root.input-text;
+                        border-color: Theme.c.text;
+                        height: 40px;
+                        accessible-label: root.title;
+
+                        accepted(val) => { root.confirmed(val); }
+                    }
+
+                    init => { input.focus-input(); }
+
+                    HorizontalLayout {
+                        spacing: Theme.spacing-sm;
+                        alignment: end;
+
+                        StyledButton {
+                            label: "Cancel";
+                            height: 40px;
+                            outlined: true;
+                            clicked => { root.closed(); }
+                        }
+
+                        StyledButton {
+                            label: "Save";
+                            height: 40px;
+                            style: Theme.button-primary;
+                            clicked => { root.confirmed(input.text); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

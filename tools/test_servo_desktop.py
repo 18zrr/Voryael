@@ -2,6 +2,7 @@
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from data_image import create_data_image
 import tempfile
 import threading
 import time
@@ -64,17 +65,18 @@ def enter_address(vm, shortcut, address):
     vm.keys(shortcut, *(names.get(c, c) for c in address), "ret")
 
 
-def exercise(iso, work, memory):
+def exercise(iso, work, memory, cpus=1):
+    machine = ["-m", str(memory), "-cpu", "max", "-smp", str(cpus)]
     disk = work / "scratch.img"
-    with disk.open("wb") as file:
-        file.truncate(32 << 20)
+    create_data_image(disk, 32)
     with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         server.counts = {}
         server.waiting, server.resume = threading.Event(), threading.Event()
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
-            with boot(iso, work, disk, ["-m", str(memory), "-cpu", "max"], nic="user,model=e1000") as vm:
+            with boot(iso, work, disk, machine, nic="user,model=e1000") as vm:
+                assert f"[smp] online={cpus}\n" in (work / "serial").read_text() or cpus == 1
                 started = time.monotonic()
                 vm.launch("browser")
                 expect_page(vm, (25, 32, 51))
@@ -148,7 +150,7 @@ def exercise(iso, work, memory):
                     assert db.execute(f"SELECT count(*) FROM {table} WHERE url=?", (address,)).fetchone() == (1,)
             print("PASS: downloaded bytes and persisted bookmark/history on the guest volume")
             for attached in (disk, None):
-                with boot(iso, work, attached, ["-m", str(memory), "-cpu", "max"], nic="user,model=e1000") as vm:
+                with boot(iso, work, attached, machine, nic="user,model=e1000") as vm:
                     vm.launch("browser")
                     expect_page(vm, (25, 32, 51))
                     if attached is None:
@@ -160,7 +162,7 @@ def exercise(iso, work, memory):
                     vm.keys("tab", "ret")
                     expect_page(vm, (165, 50, 69))
             print("PASS: saved bookmark reopened after reboot and in a diskless session")
-            with boot(iso, work, None, ["-m", str(memory), "-cpu", "max"], nic="user,model=e1000") as vm:
+            with boot(iso, work, None, machine, nic="user,model=e1000") as vm:
                 address = f"http://10.0.2.2:{server.server_port}/preferences"
                 enter_address(vm, "meta_l-spc", address)
                 x, y = expect_page(vm, (255, 0, 102))
@@ -183,6 +185,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
     parser.add_argument("--memory", type=int, default=512)
+    parser.add_argument("--cpus", type=int, default=1)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work:
-        exercise(args.iso.resolve(), Path(work), args.memory)
+        exercise(args.iso.resolve(), Path(work), args.memory, args.cpus)

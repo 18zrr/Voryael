@@ -23,10 +23,10 @@ def resolution(value: str) -> str:
 
 def configure(text: str, mode: str) -> str:
     # Change only the first (normal) entry. Preserve safe/recovery presets.
-    pattern = r"(?m)(^/Zenith OS\n(?:(?!^/).*\n)*?    resolution: )[^\n]+"
+    pattern = r"(?m)(^/(?:Voryael|Zenith OS)\n(?:(?!^/).*\n)*?    resolution: )[^\n]+"
     updated, count = re.subn(pattern, lambda m: m[1] + mode, text, count=1)
     if count != 1:
-        raise ValueError("normal /Zenith OS entry with resolution not found")
+        raise ValueError("normal Voryael boot entry with resolution not found")
     return updated
 
 

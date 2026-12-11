@@ -9,7 +9,7 @@ text rendering bug.
 Fix: **press F12 once** in the VM. The first press applies a 180° rotation;
 further presses cycle through mirror-X, flip-Y, and normal, printing the active
 mode each time. For a permanent setting, rebuild with
-`ZENITH_FB_FLIP=xy ./build_iso.sh`. See [Graphics](Graphics.md).
+`VORYAEL_FB_FLIP=xy ./build_iso.sh`. See [Graphics](Graphics.md).
 
 ## The mouse does not move the cursor
 
@@ -42,12 +42,12 @@ one is present. Output is always mirrored to COM1 serial, so a kernel booted wit
 
 ## ISO will not boot
 
-- Confirm `./build_iso.sh` completed and `zenith.iso` exists.
+- Confirm `./build_iso.sh` completed and `voryael.iso` exists.
 - The v0.5.0 Live ISO is intentionally padded to 128 MiB; removing the padding
   can make SeaBIOS/QEMU fail to read it. Use the provided script.
-- Boot with `-cdrom zenith.iso -boot d`. If ATAPI is slow, give the VM more time
+- Boot with `-cdrom voryael.iso -boot d`. If ATAPI is slow, give the VM more time
   before expecting the shell prompt.
-- The disk images (`zenith.img`, `zenith-uefi.img`) are the primary tested
+- The disk images (`voryael.img`, `voryael-uefi.img`) are the primary tested
   targets if ISO booting is unreliable in a particular VM.
 
 ## Limine tools not found

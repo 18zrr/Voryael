@@ -1,9 +1,71 @@
-# Zenith OS Design Decisions
+# Voryael Design Decisions
 
 ## Overview
-This document records key architectural and implementation decisions made during the development of Zenith OS. Each decision is documented with its rationale, alternatives considered, and current status.
+This document records key architectural and implementation decisions made during the development of Voryael. Each decision is documented with its rationale, alternatives considered, and current status.
 
 ## Core Technology Choices
+
+### Compile the installer views; replace the Linux controllers
+
+For Eclipse, compile Archinstall-ZFS Slint sources into the installer kernel
+using Slint's GPLv3 option and software renderer. Keep Slint state on the BSP.
+Only the existing native storage controller can write an installation target;
+events during a scan/copy/readback update the view or cancel before account
+publication. This keeps the installed shell, login, package subsystem and
+desktop independent of Slint. [Source revisions and limits](docs/eclipse-installer.md).
+
+### Install apps with the system; execute them in private address spaces
+
+Bundle system app bytes with the installed kernel so authentication, signed
+system updates and system-only rollback work on existing disk layouts. Keep
+optional external executables in signed regular-file packages. Removing a
+system app changes its launch selection in the existing alternating receipts;
+it never runs package hooks or extracts into a profile. No change to boot
+module ordering, version, hardware target or installer desktop is necessary.
+
+### Gate radio availability on the data path
+
+The host's AX211 PCI/subsystem pair selects the first bring-up target.
+Recognizing that pair or parsing its runtime and PNVM cannot register a
+smoltcp interface. Neither file intake nor a WPA2 key-exchange test proves
+that a radio installed keys or can pass traffic. Keep Ethernet as the only
+network backend until radio and security gates pass. USB HCI version and
+advertising reports are likewise separate from pairing and profile support.
+See the [wireless stage ledger](docs/overhaul-progress.md#stage-wireless-and-bluetooth).
+
+### Setup and login use separate kernel builds
+
+A runtime window or an editable menu flag cannot establish installer or
+login isolation. Use separate entry paths and keep the interactive Live
+kernel as a developer fallback. Limit the first install layout to a
+fully verified blank disk of a known size. Store the credential verifier
+outside all user mounts and publish it last. Each UID owns one bounded v5
+volume; legacy desktop callers keep their paths without sharing another
+user's profile. An interrupted install is never silently resumed on a
+possibly unrelated target.
+
+### Rebirth hardware: keep writes on a fixed boot target
+
+The kernel mounts existing volumes only. ATA remains the default so a new PCI
+device cannot silently become the system disk; NVMe requires both a PCI
+function and a namespace. A failed selection or uncertain completion must
+not trigger a retry on another disk. The host can explicitly format a new
+fixture file through the same v5 formatter. The original mounted-volume
+manifest writer was retired with the old installer in Eclipse. USB optical media
+provide a separate read-only source. See the [driver audit and QEMU
+results](docs/overhaul-progress.md#stage-xhci-and-nvme).
+
+### Rebirth core: keep the v1 trap stack and user contexts on the BSP
+
+The existing syscall return path has one TSS/RSP0 and one saved kernel
+stack. Letting those contexts migrate would invalidate the desktop broker
+and Servo's TLS and FX save/restore assumptions. Secondary CPUs therefore
+schedule guarded kernel workers; paired CPL3 services get distinct page
+tables and take PIT or syscall turns on the BSP. Prefer Limine MP startup
+to a new real-mode trampoline. Keep panic output allocation-free and
+symbolize against the linked ELF offline. The
+[core-stage ledger](docs/overhaul-progress.md#stage-core-architecture)
+records the upstream revisions, alternatives and tested limits.
 
 ### Decision 1: Rust as Primary Language
 - **Status**: Implemented 
@@ -35,7 +97,19 @@ This document records key architectural and implementation decisions made during
 
 ## Filesystem Design Choices
 
-### Decision 5: Custom Zenith FS Development 
+### Rebirth storage: retain v5 and defer persistent snapshots
+
+V5 already stages metadata and can publish replacement extents transactionally.
+A write-through cache and an additional journal CRC fit the existing format.
+Persistent snapshots would need versioned roots, durable ownership for shared
+extents, space reservation and safe reclamation across generations. An older
+v5 allocator could reuse blocks still referenced by a snapshot. RedoxFS's
+rotating headers belong to a different format and do not resolve that issue.
+Do not expose snapshot/restore, silently convert media or change the magic.
+A future incompatible format needs explicit opt-in, an independently verified
+offline backup, a separate destination and a tested route back to the original.
+
+### Decision 5: Custom Voryael FS Development
 - **Status**: Planned
 - **Rationale**: Need for complete control over file organization, performance optimization, and data integrity features.
 - **Alternatives Considered**: Existing filesystems (complex licensing, less control)
@@ -46,7 +120,7 @@ This document records key architectural and implementation decisions made during
 - **Status**: Planned
 - **Rationale**: Compatibility for boot media and user data interchange.
 - **Alternatives Considered**: Other filesystems (complexity, licensing)
-- **Implementation**: Add FAT32 driver alongside Zenith FS
+- **Implementation**: Add FAT32 driver alongside Voryael FS
 - **Status**: Future development
 
 ## Graphics Architecture Decisions
@@ -161,7 +235,7 @@ This document records key architectural and implementation decisions made during
   display flips invalidate the full presentation.
 - **Rationale**: Aurora's 1280×800 pointer benchmark spent most of a vCPU moving
   only a cursor. The retained-scene path avoids a full desktop traversal there.
-  Shared integer drawing and motion in `zenith_ui` need no GPU, scheduler change,
+  Shared integer drawing and motion in `voryael_ui` need no GPU, scheduler change,
    filesystem format change or additional full-size buffer.
 
 ### Decision 20: Port Servo at the native userspace boundary
@@ -188,3 +262,33 @@ This document records key architectural and implementation decisions made during
   under a separate `BrowserData` grant, with exclusive handles and rollback
   journals. Give the JS interpreter private, non-executable anonymous pages;
   its protection calls cannot modify code, heap or stack mappings.
+
+### Decision 21: Voryael identity over the existing storage and app ABI
+
+- **Decision**: Brand new builds as Voryael without changing the release
+  series, filesystem layout or v1 binary ABI. Prefer the new desktop
+  preference path and retain the legacy file for booting old media.
+- **Distribution**: Name new artifacts `voryael-*`; preserve previously
+  published assets and tags. Use both Limine El Torito entries for new
+  Live ISOs.
+- **Repository**: Keep the existing origin until separately approved.
+  Configuration and the rename checklist are in [the progress ledger](docs/overhaul-progress.md).
+
+### Decision 22: trial a copy of an installed VM; publish packages by bank
+
+Existing single-ESP installations have no spare boot slot. Keep an
+unchanged active image throughout a system trial; bind approval to the
+candidate and baseline, then replace the stopped image atomically. Save
+previous system files separately so recovery preserves newer user data.
+Package sets fit in the reserved, initially blank account-partition
+extension. Flush the inactive bank before publishing a checksummed commit
+receipt. Neither procedure repartitions a user's disk. Host-only signing
+and role-specific public delegation keep private keys out of the kernel.
+
+### Decision 23: keep firmware console and native rendering independent of GPU tests
+
+Only claim a secondary modern VirtIO GPU for scanout; keep the boot adapter
+available for login, installer and recovery. Preserve the CPU scene on every
+backend. A fenced VirGL resource test is a separate capability from desktop
+acceleration. Intel plane inspection and the boot-gated offscreen BLT
+exercise use one exact device ID; neither enables physical modesetting.

@@ -56,7 +56,7 @@ pub(crate) fn accounting() -> ([u64; MAX_TASKS], [bool; MAX_TASKS]) {
 }
 
 extern "C" {
-    fn switch_context(old_rsp: *mut u64, new_rsp: u64);
+    pub(crate) fn switch_context(old_rsp: *mut u64, new_rsp: u64);
 }
 
 static mut RSPS: [u64; MAX_TASKS] = [0; MAX_TASKS];
@@ -217,40 +217,62 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
     };
 
     match command {
+        #[cfg(feature="installed-system")]
+        "run" => if let Err(e)=crate::native::ipc::foreground::run(args.unwrap_or("")){
+            diagnostics::println(e);
+        },
+        #[cfg(feature = "installed-system")]
+        "pkg" => diagnostics::println(&crate::updater::run(args.unwrap_or("status"))),
+        #[cfg(feature = "installed-system")]
+        "logout" => crate::acpi::restart(),
+        #[cfg(feature = "installed-system")]
+        "lock" => crate::setup::lock(),
+        #[cfg(feature = "installed-system")]
+        "disks" => { crate::setup::disks(); crate::wm::invalidate(); }
         "help" => {
             diagnostics::println("Available commands:");
+            #[cfg(feature="installed-system")]
+            diagnostics::println("  run       terminal, code FILE, photos BMP, lua/python/wasm FILE, echo, upper, sample");
             diagnostics::println("  help      show this list");
+            #[cfg(feature = "installed-system")]
+            diagnostics::println("  pkg       signed package status, list, install and remove");
             diagnostics::println("  keybinds  list keyboard shortcuts by app");
             diagnostics::println("  browser   open the native web browser");
             diagnostics::println("  sysinfo   system overview");
             diagnostics::println("  pci       list PCI devices");
             diagnostics::println("  mem       memory summary");
             diagnostics::println("  net       network status");
-            diagnostics::println("  gpu       detected GPU");
+            diagnostics::println("  gpu       detected GPU; status, on, extend, left/right, head N, 1x/2x, clear, off");
+            diagnostics::println("  tile      on, off, float, gap 0..48, status");
             diagnostics::println("  acpi      ACPI table pointer");
             diagnostics::println("  history   recent commands");
             diagnostics::println("  version   show OS version");
-            diagnostics::println("  about     about Zenith OS");
+            diagnostics::println("  about     about Voryael");
             diagnostics::println("  echo      print text");
             diagnostics::println("  uptime    seconds since boot");
             diagnostics::println("  clear     clear the screen");
             diagnostics::println("  flip      change display orientation");
             diagnostics::println("  display   show or set WIDTHxHEIGHT");
             diagnostics::println("  pointer   mouse cursor position");
-            diagnostics::println("  install   graphical installation wizard");
-            diagnostics::println("  shutdown  power off ZenithOS");
-            diagnostics::println("  restart   reboot ZenithOS");
+            diagnostics::println("  shutdown  power off Voryael");
+            diagnostics::println("  devices   USB reports, NVMe transfers and PCI interrupts");
+            diagnostics::println("  nvmecheck read namespace boundaries without writing");
+            diagnostics::println("  restart   reboot Voryael");
             diagnostics::println("  date      firmware wall-clock date and time");
             diagnostics::println("  meminfo   memory summary (alias of mem)");
             diagnostics::println("  tasks     kernel task IDs and cumulative TSC time");
             diagnostics::println("  frames    compositor ticks, frames, cursor-only frames and pixels sent");
+            diagnostics::println("  ble [scan]   USB HCI status or five-second passive scan");
             diagnostics::println("  pwd       current directory (/)");
-            diagnostics::println("  ls [path] list a Zenith FS directory");
+            diagnostics::println("  mounts    list mounted paths and permissions");
+            diagnostics::println("  ls [path] list a directory");
             diagnostics::println("  mkdir path / touch path   create folder / file");
             diagnostics::println("  cat path  print a file (up to 64 KiB)");
+            diagnostics::println("  put path text / rename path basename / rm path / sync path");
             diagnostics::println("F1 opens the Start menu; F12 changes display orientation.");
         }
         "keybinds" => diagnostics::puts(include_str!("../../docs/keybinds.txt")),
+        "coretest" => crate::smp::exercise(),
         "frames" => {
             let (ticks, frames, cursor, pixels) = crate::wm::frame_stats();
             for (key, value) in [("ticks=", ticks), (" frames=", frames), (" cursor=", cursor), (" pixels=", pixels)] {
@@ -261,7 +283,7 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
         }
         "browser" => crate::wm::open_browser(),
         "sysinfo" => {
-            diagnostics::println(env!("ZENITH_RELEASE_ASCII"));
+            diagnostics::println(env!("VORYAEL_RELEASE_ASCII"));
             diagnostics::puts("boot: ");
             diagnostics::println(if crate::limine::is_active() { "Limine native" } else { "PVH direct" });
             let (width, height) = crate::framebuffer::dimensions();
@@ -288,34 +310,24 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             diagnostics::puts("  link: ");
             diagnostics::println(if crate::e1000::link_up() { "up" } else { "down" });
         }
-        "pci" => {
-            let mut count = 0u64;
-            for bus in 0..8u8 {
-                for slot in 0..32u8 {
-                    let ids = crate::pci::read(bus, slot, 0, 0);
-                    let vendor = ids & 0xFFFF;
-                    if vendor == 0xFFFF {
-                        continue;
-                    }
-                    let class = crate::pci::read(bus, slot, 0, 8) >> 24;
-                    diagnostics::puts("  ");
-                    diagnostics::put_hex(bus as u64);
-                    diagnostics::puts(":");
-                    diagnostics::put_hex(slot as u64);
-                    diagnostics::puts(" vendor=");
-                    diagnostics::put_hex(vendor as u64);
-                    diagnostics::puts(" device=");
-                    diagnostics::put_hex((ids >> 16) as u64);
-                    diagnostics::puts(" class=");
-                    diagnostics::put_hex(class as u64);
-                    diagnostics::puts("\n");
-                    count += 1;
-                }
+        "pci" => crate::pci::scan(),
+        "devices" => {
+            crate::xhci::report();
+            let (reads,writes,flushes)=crate::nvme::counts();
+            diagnostics::puts("[nvme] reads/writes/flushes=");
+            diagnostics::put_dec(reads);
+            diagnostics::puts("/");
+            diagnostics::put_dec(writes);
+            diagnostics::puts("/");
+            diagnostics::put_dec(flushes);
+            diagnostics::puts(" IRQs NVMe/xHCI=");
+            for counter in &crate::interrupt::DEVICE_IRQS {
+                diagnostics::put_dec(counter.load(core::sync::atomic::Ordering::Relaxed) as u64);
+                diagnostics::puts(" ");
             }
-            diagnostics::puts("pci devices: ");
-            diagnostics::put_dec(count);
             diagnostics::puts("\n");
         }
+        "nvmecheck" => diagnostics::println(crate::nvme::check().err().unwrap_or("NVMe range and boundary reads passed")),
         "mem" | "meminfo" => {
             let (regions, usable) = crate::limine::memory_summary();
             diagnostics::puts("usable memory: ");
@@ -326,6 +338,16 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             diagnostics::put_dec(regions);
             diagnostics::println(" regions");
         }
+        "ble" => {
+            if args == Some("scan") {
+                if let Err(e) = crate::xhci::bluetooth::scan() { diagnostics::println(e); return; }
+            }
+            let (state, count, _) = crate::xhci::bluetooth::status();
+            diagnostics::puts(state);
+            diagnostics::puts("; advertising reports: ");
+            diagnostics::put_dec(count.into());
+            diagnostics::puts("\n");
+        }
         "net" => {
             diagnostics::puts("mac: ");
             print_mac(crate::e1000::mac());
@@ -335,10 +357,25 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             print_ip(crate::net::our_ip());
             diagnostics::puts("\ngateway: ");
             print_ip(crate::net::gateway());
+            diagnostics::puts("\ndns: ");
+            if let Some(ip) = crate::net::primary_dns() {
+                print_ip(ip);
+            } else {
+                diagnostics::puts("not configured");
+            }
             diagnostics::puts("\n");
-            diagnostics::println("note: transmit works; RX is not validated");
+            let wifi = crate::wifi::snapshot();
+            diagnostics::puts("Wi-Fi (PCI; no active driver): ");
+            diagnostics::println(wifi.adapter);
+            diagnostics::puts("AX200 firmware: ");
+            diagnostics::println(wifi.firmware);
+            diagnostics::puts("AX211 files: ");
+            diagnostics::println(wifi.ax211_files);
         }
-        "gpu" => match crate::nvidia::detected() {
+        "gpu" if args.is_some_and(|s|s.starts_with("intel-")) => {
+            diagnostics::println(&crate::display::intel::command(args.unwrap()).unwrap_or_else(alloc::string::String::from));
+        }
+        "gpu" if args.is_none() => match crate::nvidia::detected() {
             Some(info) => {
                 diagnostics::puts("gpu: ");
                 diagnostics::println(crate::nvidia::region_name(info.device));
@@ -378,9 +415,9 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
                 }
             }
         }
-        "version" => diagnostics::println(concat!(env!("ZENITH_RELEASE_ASCII"), " (x86_64, Limine)")),
+        "version" => diagnostics::println(concat!(env!("VORYAEL_RELEASE_ASCII"), " (x86_64, Limine)")),
         "about" => {
-            diagnostics::println("Zenith OS - an independent x86_64 operating");
+            diagnostics::println("Voryael - an independent x86_64 operating");
             diagnostics::println("system written in Rust and assembly.");
         }
         "echo" => {
@@ -421,33 +458,33 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             }
             diagnostics::println(&alloc::format!("Kernel heap bytes: {} / {}", crate::allocator::used(), crate::allocator::HEAP_SIZE));
         }
-        "ls" | "mkdir" | "touch" | "cat" => {
-            let path = args.unwrap_or("").trim();
-            let result = crate::fs::volume(|fs| {
+        "mounts"=>crate::fs::show_mounts(),
+        "ls" => match crate::fs::list(args.unwrap_or("").trim()) {
+            Ok(entries) => for (name, directory) in entries {
+                diagnostics::puts(&name);
+                diagnostics::println(if directory { "/" } else { "" });
+            },
+            Err(e) => diagnostics::println(&alloc::format!("ls: {e}")),
+        },
+        "mkdir" | "touch" | "cat" | "put" | "rename" | "rm" | "sync" => {
+            use voryael_fs::{FsError,vfs::Edit};
+            let args=args.unwrap_or("").trim();
+            let (path,value)=if matches!(command,"put"|"rename"){args.split_once(' ').unwrap_or((args,""))}else{(args,"")};
+            let write=!matches!(command,"cat"|"sync");
+            let result = crate::fs::at(path,write,|fs,path| {
+                if write && path.is_empty(){return Err(FsError::InvalidPath);}
                 match command {
-                    "ls" => {
-                        for (name, directory) in fs.list(if path.is_empty() { "/" } else { path })? {
-                            diagnostics::puts(&name);
-                            diagnostics::println(if directory { "/" } else { "" });
-                        }
-                    }
-                    "mkdir" | "touch" => {
-                        if path.is_empty() { return Err(zenith_fs::FsError::InvalidPath); }
-                        if command == "touch" {
-                            match fs.resolve(path) {
-                                Ok(id) if !fs.stat(id)?.1 => return Ok(()),
-                                Ok(_) => return Err(zenith_fs::FsError::InvalidPath),
-                                Err(zenith_fs::FsError::FileNotFound) => {}
-                                Err(e) => return Err(e),
-                            }
-                        }
-                        fs.create_path(path, command == "mkdir")?;
-                    }
+                    "mkdir"=>fs.edit(path,Edit::Mkdir)?,
+                    "touch"=>fs.edit(path,Edit::Touch)?,
+                    "put"=>fs.edit(path,Edit::Write(value.as_bytes()))?,
+                    "rename"=>fs.edit(path,Edit::Rename(value))?,
+                    "rm"=>fs.edit(path,Edit::Delete)?,
+                    "sync"=>fs.sync()?,
                     _ => {
-                        let id = fs.resolve(path)?;
-                        let (size, directory) = fs.stat(id)?;
-                        if directory { return Err(zenith_fs::FsError::InvalidPath); }
-                        let data = fs.read_range(id, 0, 65536)?;
+                        let file=fs.open(path)?;
+                        if file.is_directory {return Err(FsError::InvalidPath);}
+                        let size=file.size;
+                        let data=fs.preview(&file)?;
                         for b in data {
                             diagnostics::putc(if b == b'\n' || b == b'\t' || (32..=126).contains(&b) { b } else { b'.' });
                         }
@@ -460,6 +497,8 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             if let Err(e) = result { diagnostics::println(&alloc::format!("{command}: {e}")); }
         }
         "flip" => crate::framebuffer::cycle_orientation(),
+        "gpu" => diagnostics::println(&crate::display::gpu::command(args.unwrap_or("status")).unwrap_or_else(alloc::string::String::from)),
+        "tile" => diagnostics::println(&crate::wm::tiling::command(args.unwrap_or("status"))),
         "display" => match args {
             Some(text) => match crate::display::parse(text) {
                 Some((width, height)) => match crate::wm::apply_display(width, height) {
@@ -498,12 +537,6 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             diagnostics::put_dec(y.max(0) as u64);
             diagnostics::puts("\n");
         }
-        "install" => {
-            crate::mouse::flush_events();
-            crate::installer::run();
-            crate::mouse::flush_events();
-            crate::wm::invalidate();
-        }
         other => {
             diagnostics::puts("unknown command: ");
             diagnostics::println(other);
@@ -516,9 +549,9 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
 fn shell_task() {
     const CAPACITY: usize = 16;
 
-    diagnostics::println(concat!(env!("ZENITH_RELEASE_ASCII"), " - interactive shell"));
+    diagnostics::println(concat!(env!("VORYAEL_RELEASE_ASCII"), " - interactive shell"));
     diagnostics::println("Type 'help' for available commands.");
-    diagnostics::puts("zenith> ");
+    diagnostics::puts("voryael> ");
 
     let mut line = [0u8; 128];
     let mut length = 0usize;
@@ -535,6 +568,9 @@ fn shell_task() {
             ($action:expr) => { match $action {
                 crate::wm::Action::Shutdown => crate::acpi::shutdown(),
                 crate::wm::Action::Restart => crate::acpi::restart(),
+                #[cfg(feature = "installed-system")]
+                crate::wm::Action::Logout => crate::acpi::restart(),
+                #[cfg(not(feature = "installed-system"))]
                 crate::wm::Action::Logout => {
                     line.fill(0);
                     length=0;
@@ -542,16 +578,32 @@ fn shell_task() {
                     history_len=0;
                     history_index=0;
                     crate::framebuffer::clear_screen();
-                    diagnostics::puts("zenith> ");
+                    diagnostics::puts("voryael> ");
                 }
-                crate::wm::Action::Installer => run_installer(),
+                crate::wm::Action::Disks => inspect_disks(),
+                #[cfg(feature="installed-system")]
+                crate::wm::Action::Foreground(app) => if let Err(e)=crate::native::ipc::foreground::run(app){
+                    diagnostics::println(e);
+                },
                 crate::wm::Action::DisplayMode(w,h) => { let _=crate::wm::apply_display(w,h); }
                 crate::wm::Action::None => {}
             } };
         }
         dispatch!(crate::wm::pump());
+        #[cfg(feature="installed-system")]
+        {
+            crate::updater::poll();
+            if let Some((app,path))=crate::wm::take_selected_app(){
+                if let Err(e)=crate::native::ipc::foreground::open_document(app,&path){diagnostics::println(e);}
+            }
+        }
 
         while let Some(event) = keyboard::take_event() {
+            #[cfg(feature = "installed-system")]
+            if event.pressed && event.super_key && event.key == keyboard::Key::Char(b'l') {
+                crate::setup::lock();
+                continue;
+            }
             if !event.pressed {
                 crate::wm::browser_key(event);
                 continue;
@@ -593,7 +645,18 @@ fn shell_task() {
                 crate::wm::cycle_window(event.shift);
                 continue;
             }
-            if event.ctrl && event.alt && crate::wm::snap_key(event.key) { continue; }
+            if event.ctrl && event.alt {
+                let action = match event.key {
+                    keyboard::Key::Char(b't') => Some("toggle"),
+                    keyboard::Key::Char(b'f') => Some("float"),
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    if !event.repeat { crate::wm::tiling::command(action); }
+                    continue;
+                }
+                if crate::wm::snap_key(event.key) { continue; }
+            }
             if crate::wm::settings_navigation(event) { continue; }
             if crate::wm::monitor_key(event) { continue; }
             if crate::wm::browser_key(event) {
@@ -628,7 +691,7 @@ fn shell_task() {
                             length += 1;
                         }
                         line[..length].copy_from_slice(&history[history_index][..length]);
-                        redraw_line("zenith> ", core::str::from_utf8(&line[..length]).unwrap_or(""));
+                        redraw_line("voryael> ", core::str::from_utf8(&line[..length]).unwrap_or(""));
                     }
                 }
                 keyboard::Key::Down => {
@@ -639,14 +702,23 @@ fn shell_task() {
                             length += 1;
                         }
                         line[..length].copy_from_slice(&history[history_index][..length]);
-                        redraw_line("zenith> ", core::str::from_utf8(&line[..length]).unwrap_or(""));
+                        redraw_line("voryael> ", core::str::from_utf8(&line[..length]).unwrap_or(""));
                     } else if history_index < history_len {
                         history_index = history_len;
                         length = 0;
-                        redraw_line("zenith> ", "");
+                        redraw_line("voryael> ", "");
                     }
                 }
                 keyboard::Key::PageUp => crate::framebuffer::scroll_lines(10),
+                #[cfg(feature="installed-system")]
+                keyboard::Key::Tab => {
+                    if let Some(prefix)=core::str::from_utf8(&line[..length]).ok().and_then(|s|s.strip_prefix("run ")){
+                        if let Some(name)=crate::native::ipc::foreground::complete(prefix){
+                            line[4..4+name.len()].copy_from_slice(name.as_bytes());length=4+name.len();
+                            redraw_line("voryael> ",core::str::from_utf8(&line[..length]).unwrap());
+                        }
+                    }
+                }
                 keyboard::Key::PageDown => crate::framebuffer::scroll_lines(-10),
                 keyboard::Key::Enter => {
                     diagnostics::puts("\n");
@@ -669,7 +741,7 @@ fn shell_task() {
                         execute_command(command, &history, history_len);
                         length = 0;
                     }
-                    diagnostics::puts("zenith> ");
+                    diagnostics::puts("voryael> ");
                 }
                 keyboard::Key::Backspace => {
                     if length > 0 {
@@ -695,7 +767,7 @@ fn shell_task() {
                 keyboard::Key::Char(b'c') if event.ctrl => {
                     length = 0;
                     diagnostics::println("^C");
-                    diagnostics::puts("zenith> ");
+                    diagnostics::puts("voryael> ");
                 }
                 keyboard::Key::Char(other) if (0x20..=0x7E).contains(&other) => {
                     if length + 1 < line.len() {
@@ -713,11 +785,14 @@ fn shell_task() {
     }
 }
 
-/// Run the modal installer without letting stale mouse events leak into the
-/// desktop when it returns.
-fn run_installer() {
+/// Show read-only storage information.
+fn inspect_disks() {
+    crate::display::gpu::firmware_console();
     crate::mouse::flush_events();
-    crate::installer::run();
+    #[cfg(feature = "installed-system")]
+    crate::setup::disks();
+    #[cfg(not(feature = "installed-system"))]
+    diagnostics::println(&crate::fs::inspect_gpt());
     crate::mouse::flush_events();
     crate::wm::invalidate();
 }

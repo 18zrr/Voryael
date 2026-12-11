@@ -1,0 +1,15 @@
+[package]
+name = "voryael-update"
+version.workspace = true
+edition = "2021"
+
+[features]
+host-cli = []
+
+[[bin]]
+name = "vup-verify"
+required-features = ["host-cli"]
+
+[dependencies]
+ed25519-dalek = { version = "=3.0.0", default-features = false }
+sha2 = { version = "=0.11.3", default-features = false }

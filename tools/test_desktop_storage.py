@@ -7,9 +7,11 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from release_metadata import live_iso
+from data_image import create_data_image
 
 
-def boot(iso, work, disk, second, protected=False):
+def boot(iso, work, disk, second, protected=False, prompt="voryael> "):
     log = work / f"serial-{disk.stem}-{int(second)}"
     monitor = work / "qmp"
     args = ["qemu-system-x86_64", "-m", "512", "-display", "none", "-nic", "none",
@@ -28,7 +30,7 @@ def boot(iso, work, disk, second, protected=False):
                     time.sleep(.1)
                 raise RuntimeError(f"Missing {text!r}\n" + log.read_text(errors="replace")[-2000:])
 
-            wait_log("zenith> ")
+            wait_log(prompt)
             if protected:
                 wait_log("unrecognized data disk; leaving it untouched")
                 return
@@ -72,12 +74,11 @@ def boot(iso, work, disk, second, protected=False):
 
 
 if __name__ == "__main__":
-    iso = Path(sys.argv[1] if len(sys.argv) > 1 else "zenith.iso").resolve()
+    iso = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else live_iso()
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         disk = work / "data.img"
-        with disk.open("wb") as image:
-            image.truncate(64 << 20)
+        create_data_image(disk, 64)
         for second in (False, True):
             boot(iso, work, disk, second)
         # File data is not journaled: the second copy must have been read

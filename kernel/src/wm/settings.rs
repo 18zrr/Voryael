@@ -11,9 +11,11 @@ pub(super) enum Page {
     Input,
     Network,
     About,
+    #[cfg(feature="installed-system")]
+    Updater,
 }
 
-pub(super) const PAGES: [(Page, &str); 8] = [
+pub(super) const PAGES: &[(Page, &str)] = &[
     (Page::System, "System"),
     (Page::Display, "Display"),
     (Page::Appearance, "Style"),
@@ -22,6 +24,8 @@ pub(super) const PAGES: [(Page, &str); 8] = [
     (Page::Input, "Input"),
     (Page::Network, "Network"),
     (Page::About, "About"),
+    #[cfg(feature="installed-system")]
+    (Page::Updater, "Updater"),
 ];
 
 impl Page {
@@ -59,7 +63,7 @@ pub(super) fn content(window: &Window) -> Window {
         }
     } else {
         Window {
-            y: window.y + 72,
+            y: window.y + (PAGES.len().div_ceil(4) * 34 + 4) as i32,
             ..*window
         }
     }
@@ -81,10 +85,12 @@ pub(super) fn content_height(window: &Window, page: Page) -> usize {
         Page::Appearance => 418,
         Page::Display => DISPLAY_CARD_H,
         Page::Storage => 162,
-        Page::Devices => 150,
+        Page::Devices => 238,
         Page::About => 180,
         Page::Input => 116,
-        Page::Network => 166,
+        Page::Network => 264,
+        #[cfg(feature="installed-system")]
+        Page::Updater => 308,
     };
     let body_top = window.y + TITLEBAR_H as i32;
     let tabs_bottom = tab(window, PAGES.len() - 1).y + 28;
@@ -98,6 +104,32 @@ pub(super) fn interval_button(window: &Window) -> Rect {
 
 pub(super) fn copy_button(window: &Window) -> Rect {
     Rect::new(window.x + 30, window.y + TITLEBAR_H as i32 + 148, 220, 28)
+}
+
+pub(super) fn ble_button(window: &Window) -> Rect {
+    Rect::new(window.x + 30, window.y + TITLEBAR_H as i32 + 200, 202, 28)
+}
+
+#[cfg(feature = "installed-system")]
+pub(super) fn update_button(w: &Window, i: usize) -> Rect {
+    let width = (w.w - 66) / 2;
+    let x = w.x + 30 + (i % 2 * (width + 6)) as i32;
+    let y = w.y + TITLEBAR_H as i32 + 148 + (i / 2 * 34) as i32;
+    Rect::new(x, y, width, 28)
+}
+
+#[cfg(feature = "installed-system")]
+pub(super) fn update_actions() -> &'static [(&'static str, &'static str)] {
+    if crate::updater::in_trial() {
+        &[("Verify release", "release"), ("Approve boot", "approve"), ("Cancel trial", "reject")]
+    } else {
+        &[
+            ("Profile bundle", "check"), ("USB bundle", "usb"),
+            ("Apply staged set", "commit"), ("Cancel", "cancel"),
+            ("Login checks", "auto"), ("Downloads bundle", "downloads"),
+            ("Repository (HTTPS)", "repository"),
+        ]
+    }
 }
 
 impl Wm {
@@ -159,11 +191,25 @@ impl Wm {
         let left = x + 14;
         let right = x + width as i32 - 14;
         match self.settings_page {
+            #[cfg(feature = "installed-system")]
+            Page::Updater => {
+                self.card(f, x, y, width, 308, "Voryael Updater");
+                let (state, notes) = crate::updater::summary();
+                let mode = if crate::updater::in_trial() { "System boot review" } else { "Signed package sets" };
+                draw_text(f, self.width, height, left, y + 40, right, &crate::updater::version(), FG);
+                draw_text(f, self.width, height, left, y + 64, right, &state, FG);
+                draw_text(f, self.width, height, left, y + 88, right, &notes, MUTED);
+                draw_text(f, self.width, height, left, y + 112, right, mode, MUTED);
+                for (i, (label, _)) in update_actions().iter().enumerate() {
+                    let r = update_button(&w, i);
+                    draw_button(f, self.width, height, &r, label, false, r.contains(mx,my), self.accent);
+                }
+            }
             Page::Appearance => self.draw_appearance(f, &w, mx, my),
             Page::Display => self.draw_display(f, &w, mx, my),
             Page::Input => self.draw_input(f, &w),
             Page::About => {
-                self.card(f, x, y, width, 180, "About ZenithOS");
+                self.card(f, x, y, width, 180, "About Voryael");
                 draw_text(
                     f,
                     self.width,
@@ -171,7 +217,7 @@ impl Wm {
                     left,
                     y + 42,
                     right,
-                    env!("ZENITH_RELEASE_ASCII"),
+                    env!("VORYAEL_RELEASE_ASCII"),
                     FG,
                 );
                 self.monitor_row(f, left, y + 72, right, "Kernel", env!("CARGO_PKG_VERSION"));
@@ -235,8 +281,8 @@ impl Wm {
                     left,
                     y + 42,
                     right,
-                    "ATA primary",
-                    if crate::ata::present() {
+                    if crate::block::selected_nvme() {"Selected NVMe namespace"} else {"ATA primary"},
+                    if crate::block::present() {
                         "Detected"
                     } else {
                         "Not detected"
@@ -268,17 +314,30 @@ impl Wm {
                         );
                     }
                 } else {
-                    self.monitor_row(f, left, y + 68, right, "Zenith FS", "Not mounted");
+                    self.monitor_row(f, left, y + 68, right, "Voryael FS", "Not mounted");
                 }
             }
             Page::Devices => {
-                self.card(f, x, y, width, 150, "Devices");
+                self.card(f, x, y, width, 238, "Devices");
                 self.monitor_row(f, left, y + 42, right, "Display", display::backend_name());
                 self.monitor_row(f, left, y + 68, right, "Pointer", mouse::source());
                 self.monitor_row(f, left, y + 94, right, "GPU counters", "Unavailable");
+                let (state, reports, can_scan) = crate::xhci::bluetooth::status();
+                self.monitor_row(f, left, y + 120, right, "Bluetooth", state);
+                let mut count = TextBuffer::new();
+                count.push_dec(reports.into());
+                self.monitor_row(f, left, y + 146, right, "LE reports", count.as_str());
+                if can_scan {
+                    let r = ble_button(&w);
+                    draw_button(f, self.width, height, &r, "Passive scan (5 s)", false, r.contains(mx,my), self.accent);
+                }
             }
             Page::Network => {
-                self.card(f, x, y, width, 166, "Network");
+                self.card(f, x, y, width, 264, "Network & Internet");
+                let wifi = crate::wifi::snapshot();
+                self.monitor_row(f, left, y + 172, right, "Wi-Fi PCI", wifi.adapter);
+                self.monitor_row(f, left, y + 198, right, "AX211 files", wifi.ax211_files);
+                self.monitor_row(f, left, y + 224, right, "Radio", "No active Wi-Fi driver");
                 let mac = e1000::mac();
                 if mac == [0; 6] {
                     self.monitor_row(f, left, y + 42, right, "Interface", "No e1000 detected");
@@ -291,14 +350,22 @@ impl Wm {
                         "e1000 link",
                         if e1000::link_up() { "Up" } else { "Down" },
                     );
-                    let mut ip = TextBuffer::new();
-                    for (i, octet) in crate::net::our_ip().iter().enumerate() {
-                        if i != 0 {
-                            ip.push(b'.');
+                    for (offset, label, address) in [
+                        (68, "IPv4", Some(crate::net::our_ip())),
+                        (120, "Gateway", Some(crate::net::gateway())),
+                        (146, "DNS", crate::net::primary_dns()),
+                    ] {
+                        let mut ip = TextBuffer::new();
+                        if let Some(address) = address.filter(|ip| *ip != [0; 4]) {
+                            for (i, octet) in address.iter().enumerate() {
+                                if i != 0 { ip.push(b'.'); }
+                                ip.push_dec(u64::from(*octet));
+                            }
+                        } else {
+                            ip.push_str("Not configured");
                         }
-                        ip.push_dec(u64::from(*octet));
+                        self.monitor_row(f, left, y + offset, right, label, ip.as_str());
                     }
-                    self.monitor_row(f, left, y + 68, right, "IPv4", ip.as_str());
                     let mut addr = TextBuffer::new();
                     for (i, byte) in mac.iter().enumerate() {
                         if i != 0 {

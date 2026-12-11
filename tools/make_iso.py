@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a BIOS-bootable ISO9660 image with Limine using pycdlib."""
+"""Build a Limine ISO9660 image, with optional UEFI El Torito support."""
 import os
 import sys
 
@@ -8,27 +8,26 @@ import pycdlib
 
 def build(output, files):
     iso = pycdlib.PyCdlib()
-    iso.new(interchange_level=4, sys_ident="ZENITH", vol_ident="ZENITH_OS")
+    iso.new(interchange_level=4, sys_ident="VORYAEL", vol_ident="VORYAEL")
 
     for name, path in files:
         iso.add_file(path, "/" + name.upper() + ";1")
 
-    boot_entry = next(((name, path) for name, path in files
-                       if name == "limine-bios-cd.bin"), None)
-    if boot_entry is None:
+    names = {name for name, _ in files}
+    if "limine-bios-cd.bin" not in names:
         raise RuntimeError("limine-bios-cd.bin not provided")
-    _, boot_host_path = boot_entry
-    boot_iso_path = "/" + "limine-bios-cd.bin".upper() + ";1"
 
     # Limine's stage-1 loader loads the rest of itself from the CD; xorriso
     # does this with -no-emul-boot -boot-load-size 4 -boot-info-table.
     iso.add_eltorito(
-        boot_iso_path,
+        "/LIMINE-BIOS-CD.BIN;1",
         media_name="noemul",
         boot_load_size=4,
         boot_info_table=True,
         platform_id=0,
     )
+    if "limine-uefi-cd.bin" in names:
+        iso.add_eltorito("/LIMINE-UEFI-CD.BIN;1", efi=True)
     iso.write(output)
     iso.close()
 
