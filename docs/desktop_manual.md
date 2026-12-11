@@ -99,7 +99,7 @@ boot mode, memory and available display/pointer information.
 
 ## Voryael Explorer
 
-![Explorer in grid view, with folder navigation, file-type labels and a marked file](nebula-explorer.png)
+![Explorer listing the home folder, with file-type labels and a selected entry](eclipse-files.png)
 
 The launcher still accepts `file`. Click **+** or press Ctrl+T to open a directory tab. Ctrl+Tab /
 Ctrl+Shift+Tab switches, and Ctrl+W closes one (up to four). Click a breadcrumb

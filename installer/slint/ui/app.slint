@@ -23,6 +23,7 @@ export component Installer inherits Window {
     in property <string> detail;
     in property <bool> editing;
     in property <bool> secret;
+    in property <string> confirm-label: "Continue";
     in property <bool> diagnostics;
     in property <[string]> actions;
     callback action(int);
@@ -42,6 +43,7 @@ export component Installer inherits Window {
     }
     if root.editing: TextInputPopup {
         popup-visible: true; title: root.heading; hint: root.detail; is-password: root.secret;
+        confirm-label: root.confirm-label;
         confirmed(text) => { root.answer(text); }
         closed => { root.cancel(); }
     }

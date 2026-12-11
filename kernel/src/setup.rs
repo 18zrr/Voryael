@@ -130,7 +130,7 @@ fn install(ui: &mut ui::Ui) -> Result<(), &'static str> {
             "Escriba el numero de serie del disco:"
         )
     );
-    if ui.input(1, "Select disk", &plan, false)?.as_slice() != target.2.as_bytes() {
+    if ui.input(1, "Select disk", &plan, false, "Select")?.as_slice() != target.2.as_bytes() {
         return Err("Target not selected");
     }
     loop {
@@ -172,6 +172,7 @@ fn install(ui: &mut ui::Ui) -> Result<(), &'static str> {
                 )
             },
             false,
+            "Continue",
         )?;
         if slot == 1 && name.is_empty() {
             break;
@@ -194,6 +195,7 @@ fn install(ui: &mut ui::Ui) -> Result<(), &'static str> {
                 "Clave: entre 12 y 64 caracteres",
             ),
             true,
+            "Continue",
         )?;
         if password.len() < 12
             || password.as_slice()
@@ -203,6 +205,7 @@ fn install(ui: &mut ui::Ui) -> Result<(), &'static str> {
                         "Confirm password",
                         language("Repeat password", "Repita la clave"),
                         true,
+                        "Continue",
                     )?
                     .as_slice()
         {
@@ -238,6 +241,7 @@ fn install(ui: &mut ui::Ui) -> Result<(), &'static str> {
                 )
             ),
             false,
+            "Erase disk",
         )?
         .as_slice()
         != b"ERASE"
@@ -435,6 +439,7 @@ pub(crate) fn installer() -> ! {
                     "USB preferences",
                     "Enter the dedicated USB profile ID",
                     false,
+                    "Continue",
                 ) else {
                     continue;
                 };

@@ -291,7 +291,7 @@ new corruption; they do not repair files damaged by previous builds.
   kind columns. About and the welcome screen share the refreshed visual style.
 - System version labels now follow the kernel package version.
 
-[Desktop preview](docs/nightfall-desktop.png)
+[Desktop preview](docs/eclipse-desktop.png)
 
 # ZenithOS v0.2.0 — Horizon
 

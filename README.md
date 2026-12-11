@@ -6,7 +6,7 @@ journaled filesystem (**Voryael FS v5**) and a custom graphical environment
 (**Voryael UI**, with the **Afterglow** theme). Nothing runs on a compatibility
 layer: the desktop, the apps and the installer are native Voryael programs.
 
-![Voryael Search over the desktop in QEMU at 1280×800](docs/nebula-search.png)
+![Voryael Eclipse desktop with the Afterglow theme](docs/eclipse-desktop.png)
 
 **Eclipse** is the 0.6.x codename. Release identity is derived from
 `workspace.package.version` in `Cargo.toml` and `release-codenames.txt`; patch
@@ -50,6 +50,10 @@ qemu-system-x86_64 -m 1024 -cpu max -nic none -boot d \
 7. Remove `-boot d -cdrom …` and boot the disk. The installed system asks for
    a password before the desktop opens.
 
+| Installer start | Destructive confirmation |
+|---|---|
+| ![Installer welcome screen with media, target and network rows](docs/eclipse-installer.png) | ![Review screen asking for ERASE with the target serial and account listed](docs/eclipse-installer-review.png) |
+
 Nonblank disks are refused, and setup refuses to start when the CPU cannot
 supply hardware entropy. Accounts are published only after the readback
 verification succeeds, so an interrupted install cannot leave a login behind.
@@ -92,6 +96,10 @@ downloads. Type `keybinds` in Terminal for the full
   ELF loading, private heaps, IPC streams, notifications and exit codes.
 - **Installer** — a native graphical setup with disk inventory, serial
   confirmation, destructive-action gate, full readback and cancel support.
+
+| Voryael Search | Explorer on Voryael FS | Control Center |
+|---|---|---|
+| ![Search filtering the application list](docs/eclipse-search.png) | ![Explorer listing files with the selected entry highlighted](docs/eclipse-files.png) | ![Control Center with network state, display, motion and session actions](docs/eclipse-control-center.png) |
 
 ## Verification
 

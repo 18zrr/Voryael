@@ -9,6 +9,7 @@ export component TextInputPopup inherits Rectangle {
     in property <string> input-text;
     in property <bool> is-password: false;
     in property <bool> popup-visible;
+    in property <string> confirm-label: "Continue";
 
     callback confirmed(string);
     callback closed();
@@ -76,7 +77,7 @@ export component TextInputPopup inherits Rectangle {
                         }
 
                         StyledButton {
-                            label: "Save";
+                            label: root.confirm-label;
                             height: 40px;
                             style: Theme.button-primary;
                             clicked => { root.confirmed(input.text); }

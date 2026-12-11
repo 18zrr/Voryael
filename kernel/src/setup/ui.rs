@@ -331,6 +331,7 @@ impl Ui {
         title: &str,
         hint: &str,
         secret: bool,
+        confirm: &str,
     ) -> Result<Zeroizing<Vec<u8>>, &'static str> {
         self.reset();
         self.view.set_step(step);
@@ -338,6 +339,7 @@ impl Ui {
         self.view.set_heading(title.into());
         self.view.set_detail(hint.into());
         self.view.set_secret(secret);
+        self.view.set_confirm_label(confirm.into());
         self.view.set_editing(true);
         diagnostics::serial_puts(&alloc::format!("{title}\n"));
         let reply = self.wait(&[]);

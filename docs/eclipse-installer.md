@@ -113,7 +113,10 @@ installer at 1280×720, 1920×1080, 2560×1440 and 3840×2160, plus the
 safe-graphics and diagnostics entries at 800×600. The run records welcome,
 hover/focus, disk, target, settings, review, two progress frames and done.
 Diagnostics must leave the whole target disk zeroed; the harness asserts
-that. Current captures are in `target/eclipse-stage/visual-final/`.
+that. Current captures are in `target/eclipse-stage/visual-final/`; the
+screenshots used in the documentation and the release page are
+`docs/eclipse-installer.png` and `docs/eclipse-installer-review.png`, taken
+from the released ISO.
 
 `tools/installer_reference` compiles the unchanged upstream `app.slint` on
 the host against a static inventory, so palette, geometry and type can be
@@ -207,8 +210,8 @@ and both asset notices are present.
 |---|---|
 | `voryael-v0.6.0-eclipse-x86_64-bios.img` | `945a26ef87c360cf5e212059776e7fb1a1b448632a3829f811de666fdcd3b1b6` |
 | `voryael-v0.6.0-eclipse-x86_64-uefi.img` | `25306b978438fec8cd73ee0b1a070a254e208814a25ca388b647a4f1d9710636` |
-| `voryael-v0.6.0-eclipse-x86_64-installer.iso` | `8a2e579b2190036dc50d0db9bb913b75dc665b19fc2b72bd0a13a7e65c2aba11` |
-| `voryael-v0.6.0-eclipse-x86_64.iso` | `8a2e579b2190036dc50d0db9bb913b75dc665b19fc2b72bd0a13a7e65c2aba11` |
+| `voryael-v0.6.0-eclipse-x86_64-installer.iso` | `719d91cb06f874cd3207b7d2ff4a39294b06574d9a644bddc8ed9ef9bed5177e` |
+| `voryael-v0.6.0-eclipse-x86_64.iso` | `719d91cb06f874cd3207b7d2ff4a39294b06574d9a644bddc8ed9ef9bed5177e` |
 | `voryael-v0.6.0-eclipse-x86_64-live.iso` | `89d3788f4966efaf4c171600678503d65f849b5b2aa3040392e26aaa5cec2952` |
 
 The installer ISO and `voryael.iso` are the same bytes.
