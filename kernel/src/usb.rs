@@ -262,6 +262,7 @@ pub fn detect() {
                 // the UHCI register window and DMA transfers.
                 let command = pci::read(0, slot, function, 4) & 0xFFFF;
                 pci::write(0, slot, function, 4, command | 0x07);
+                pci::registry::master(pci::device::Function(0, slot, function), true);
                 // Disable PS/2 legacy emulation so HID reports reach the
                 // driver. Bits 0-3 enable legacy routing; the upper bits are
                 // write-1-to-clear status flags.

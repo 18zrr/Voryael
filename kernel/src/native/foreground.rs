@@ -1,16 +1,13 @@
 //! Foreground CPL3 jobs. Each child has private pages; the BSP broker alone
 //! owns the byte pipes, terminal endpoints and explicit document selections.
-use super::{Context, Service, ACTIVE, CAPTURE, END, PAGE, SLICE};
+use super::{Context, Service, PAGE, SLICE};
 use crate::{
     diagnostics,
     keyboard::{self, Key},
 };
 use alloc::{boxed::Box, collections::VecDeque, format, rc::Rc, string::String, vec, vec::Vec};
-use core::{
-    cell::RefCell,
-    ptr,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
-};
+use core::cell::RefCell;
+use crate::process::{Lease, ProcessState};
 
 const LIMIT: usize = 256 * 1024;
 const CHUNK: usize = 4096;
@@ -21,7 +18,6 @@ pub(crate) const TOOLS: &[&str] = &[
     "terminal", "echo", "upper", "code", "photos", "lua", "python", "wasm", "sample",
 ];
 const ARCHIVE: &[u8] = include!(concat!(env!("OUT_DIR"), "/installed-apps.rs"));
-static PID: AtomicU64 = AtomicU64::new(100);
 type Result<T> = core::result::Result<T, &'static str>;
 
 fn file(path: &str, max: usize) -> Result<Vec<u8>> {
@@ -86,7 +82,7 @@ fn key() -> i64 {
                 return CANCEL;
             }
             if e.super_key && e.key == Key::Char(b'l') {
-                crate::wm::show_app_surface(&[]);
+                crate::wm::show_app_surface(&[],None);
                 crate::setup::lock();
                 return 27;
             }
@@ -128,14 +124,8 @@ struct Document {
 }
 impl Document {
     fn select(path: &str, writable: bool) -> Result<Self> {
-        let selected = crate::fs::at(path, false, |fs, name| match fs.open(name) {
-            Ok(f) if !f.is_directory && f.size <= 65536 => Ok(Some(fs.read(&f)?)),
-            Err(voryael_fs::FsError::FileNotFound) if writable && fs.name() == "voryael-fs" => {
-                Ok(None)
-            }
-            _ => Err(voryael_fs::FsError::InvalidPath),
-        })
-        .map_err(|_| "document unavailable or too large")?;
+        let selected = crate::fs::select_document(path, writable)
+            .map_err(|_| "document unavailable or too large")?;
         Ok(Self {
             path: path.into(),
             missing: selected.is_none(),
@@ -248,6 +238,7 @@ impl Network {
     }
 }
 struct Io {
+    app_id:Option<u8>,
     args: String,
     input: Vec<u8>,
     output: VecDeque<u8>,
@@ -262,7 +253,8 @@ struct Io {
     child: Option<Box<Job>>,
     written: usize,
     overflow: bool,
-    pid: u64,
+    lease: Lease,
+    parent: u32,
 }
 impl Io {
     fn write(&mut self, p: &Service, addr: usize, n: usize) -> i64 {
@@ -330,7 +322,7 @@ impl Io {
         let Ok(line) = core::str::from_utf8(&buf[..n]) else {
             return -22;
         };
-        self.child = Some(Box::new(Job::parse(line, true).unwrap_or_else(Job::failed)));
+        self.child = Some(Box::new(Job::parse(line, self.lease.id()).unwrap_or_else(Job::failed)));
         0
     }
     fn pump_command(&mut self, p: &Service, addr: usize, n: usize) -> i64 {
@@ -370,7 +362,11 @@ impl Io {
         );
         match f.rax {
             0 => 1,
-            17 => self.pid as i64,
+            17 => self.lease.id() as i64,
+            86 => self.parent as i64,
+            93 | 94 => super::super::identity(),
+            95 | 96 => crate::timer::time(f.rdi, f.rax == 96)
+                .map_or_else(|e| e, |ns| ns.min(i64::MAX as u64) as i64),
             38 => {
                 if self.reader.is_some() {
                     -29
@@ -400,7 +396,7 @@ impl Io {
                 if let Err(e) = transfer(p, a, &mut rgba, false) {
                     return e;
                 }
-                crate::wm::show_app_surface(&rgba);
+                crate::wm::show_app_surface(&rgba,self.app_id);
                 0
             }
             79 if self.window => key(),
@@ -440,6 +436,7 @@ impl Process {
         paths: &[&str],
         input: Vec<u8>,
         tty: bool,
+        parent: u32,
         grants: Grants,
     ) -> Result<Self> {
         let service = executable(name)?;
@@ -463,9 +460,12 @@ impl Process {
         } else {
             input
         };
-        let pid = PID.fetch_add(1, Relaxed);
+        let label = TOOLS.iter().copied().find(|t| *t == name).unwrap_or("signed package");
+        let lease = Lease::new(label, parent, super::super::identity())?;
+        let pid = lease.id();
         diagnostics::serial_puts(&format!("[app] launch pid={pid} {name}\n"));
         let io = Io {
+            app_id:match name{"terminal"=>Some(0),"code"=>Some(7),"photos"=>Some(8),_=>None},
             args: args.into(),
             input,
             output: VecDeque::new(),
@@ -483,7 +483,8 @@ impl Process {
             child: None,
             written: 0,
             overflow: false,
-            pid,
+            lease,
+            parent,
         };
         Ok(Self {
             service,
@@ -502,39 +503,33 @@ impl Process {
                 .as_ref()
                 .is_some_and(|c| c.user.regs.rax == 83)
     }
-    fn turn(&mut self) -> Result<bool> {
+    fn runnable(&self) -> Result<bool> {
+        if self.exited || self.blocked { return Ok(false); }
+        if self.calls >= 200_000 { return Err("app syscall budget exhausted"); }
+        Ok(true)
+    }
+    fn complete(&mut self, status: Option<u64>) -> Result<bool> {
         if self.exited {
             return Ok(false);
         }
         let p = &mut self.service;
-        if !self.blocked {
-            if self.calls >= 200_000 {
-                return Err("app syscall budget exhausted");
-            }
-            let resume = p.saved.as_mut().map_or(0, |c| c as *mut Context as usize);
-            let fs = super::super::USER_FS.swap(0, Relaxed);
-            ACTIVE.store(true, Relaxed);
-            let status = super::super::enter(
-                (p.entry, END as u64 - 8, p.pages.root.physical() as u64),
-                true,
-                resume,
-                u64::MAX,
-            );
-            ACTIVE.store(false, Relaxed);
-            super::super::USER_FS.store(fs, Relaxed);
-            if status != SLICE {
+        if let Some(result) = status {
+            if result != SLICE {
                 return Err("app entry failed");
             }
-            p.saved = Some(unsafe { (*ptr::addr_of!(CAPTURE)).assume_init_read() });
             self.calls += 1;
         }
         let ctx = p.saved.as_ref().unwrap();
         match ctx.user.regs.vector {
-            32 => {
+            32 | 242 => {
                 self.ticks += 1;
                 if self.ticks >= 500 {
                     return Err("app CPU budget exhausted");
                 }
+            }
+            256 if matches!(ctx.user.regs.rax, 97..=99) => {
+                let result = p.placement(ctx.user.regs.rax, ctx.user.regs.rdi);
+                p.saved.as_mut().unwrap().user.regs.rax = result as u64;
             }
             256 if ctx.user.regs.rax == 1 => {
                 if self.io.overflow {
@@ -544,6 +539,7 @@ impl Process {
                     return Err("app returned failure");
                 }
                 self.exited = true;
+                self.io.lease.state(ProcessState::Terminated);
                 if let Some(r) = &self.io.reader {
                     r.borrow_mut().reader_closed = true;
                 }
@@ -556,7 +552,10 @@ impl Process {
                 if result == CANCEL {
                     return Err("foreground cancelled");
                 }
-                self.blocked = result == WAIT;
+                if self.blocked != (result == WAIT) {
+                    self.blocked = result == WAIT;
+                    self.io.lease.state(if self.blocked { ProcessState::Waiting } else { ProcessState::Running });
+                }
                 if !self.blocked {
                     p.saved.as_mut().unwrap().user.regs.rax = result as u64;
                 }
@@ -564,7 +563,7 @@ impl Process {
             _ => {
                 diagnostics::serial_puts(&format!(
                     "[app] fault pid={} vector={} rip={:#x}\n",
-                    self.io.pid, ctx.user.regs.vector, ctx.user.regs.rip
+                    self.io.lease.id(), ctx.user.regs.vector, ctx.user.regs.rip
                 ));
                 return Err("app fault");
             }
@@ -575,7 +574,7 @@ impl Process {
 impl Drop for Process {
     fn drop(&mut self) {
         if self.io.window {
-            crate::wm::show_app_surface(&[]);
+            crate::wm::show_app_surface(&[],None);
         }
     }
 }
@@ -587,7 +586,8 @@ struct Job {
     done: bool,
 }
 impl Job {
-    fn parse(line: &str, tty: bool) -> Result<Self> {
+    fn parse(line: &str, parent: u32) -> Result<Self> {
+        let tty = parent != 0;
         let (pipeline, dest) = line
             .split_once('>')
             .map_or((line, None), |(p, d)| (p, Some(d.trim())));
@@ -632,6 +632,7 @@ impl Job {
                 &paths,
                 input,
                 tty && processes.is_empty() && source.is_none(),
+                parent,
                 grants,
             )?;
             if let Some(prev) = processes.last_mut() {
@@ -661,8 +662,15 @@ impl Job {
     }
     fn turn(&mut self) -> Result<bool> {
         let mut progress = false;
-        for child in &mut self.processes {
-            progress |= child.turn()?;
+        let mut actors = [const { None }; 4];
+        assert!(self.processes.len() <= actors.len());
+        for (slot, child) in actors.iter_mut().zip(&mut self.processes) {
+            if child.runnable()? { *slot = Some(&mut child.service); }
+        }
+        let (results, _) = Service::batch(actors);
+        // All roots are inactive. Pipe callbacks run strictly in stage order.
+        for (child, result) in self.processes.iter_mut().zip(results) {
+            progress |= child.complete(result)?;
         }
         let finished = self.processes.iter().all(|p| p.exited);
         let output = &mut self.processes.last_mut().unwrap().io.output;
@@ -710,7 +718,7 @@ pub(crate) fn complete(prefix: &str) -> Option<&'static str> {
 }
 /// Open an Explorer-selected path as data (never reparse it as a command).
 pub(crate) fn open_document(name: &str, path: &str) -> Result<()> {
-    let process = Process::new(name, path, &[path], Vec::new(), false, Grants::default())?;
+    let process = Process::new(name, path, &[path], Vec::new(), false, 0, Grants::default())?;
     Job {
         processes: vec![process],
         dest: None,
@@ -721,5 +729,5 @@ pub(crate) fn open_document(name: &str, path: &str) -> Result<()> {
 }
 /// Execute a user-entered foreground pipeline from the installed shell.
 pub(crate) fn run(line: &str) -> Result<()> {
-    Job::parse(line, false)?.finish()
+    Job::parse(line, 0)?.finish()
 }

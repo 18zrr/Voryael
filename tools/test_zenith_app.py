@@ -6,6 +6,7 @@ from pathlib import Path
 from release_metadata import metadata
 from servo_network_test import verify_tcp_descriptors
 from test_native_run import ROOT, run
+from data_image import create_data_image
 
 
 def main():
@@ -14,6 +15,7 @@ def main():
         work = Path(tmp)
         kernel = work / "kernel.bin"
         subprocess.run(["make", "-C", str(ROOT / "kernel"), "image-limine", f"LIMINE_IMAGE={kernel}",
+                        f"BUILD_DIR={work}/objects",
                         "CARGO_BUILD_FLAGS=--locked --features native-run"], check=True)
         binary = work / "app"
         flags = ["cc", "-static", "-nostdlib", "-no-pie", "-ffreestanding", "-fno-stack-protector",
@@ -64,6 +66,12 @@ void _start(void) {
         document.write_bytes(b"abc")
         run(work, [("app", binary), ("doc", document)], ["[runelf] status=0"],
             entry="zenapp", mode="zenapp-document", kernel=kernel)
+        disk = work / "qa.img"
+        create_data_image(disk, 32)
+        subprocess.run([*flags, ROOT / "tools/fixtures/async_read.c"], check=True)
+        run(work, [("app", binary)], ["[runelf] status=13"], entry="zenapp", kernel=kernel)
+        run(work, [("app", binary)], ["async read passed", "[runelf] status=0"],
+            entry="zenapp", mode="zenapp-profile", kernel=kernel, disk=disk, cpus=4)
         subprocess.run([*flags, ROOT / "userland/browser/port/libc-probe/tcp.c"], check=True)
         verify_tcp_descriptors(work, binary, kernel)
 

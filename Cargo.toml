@@ -12,8 +12,10 @@ members = [
     "drivers/keyboard",
     "drivers/hid",
     "drivers/network",
+    "drivers/network/wlan",
     "drivers/storage",
     "filesystem/voryael-fs",
+    "filesystem/voryael-fs/ext4-core",
     "gui/voryael-ui",
     "userland/terminal",
     "userland/filemanager",
@@ -25,7 +27,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 repository = "https://github.com/18zrr/Voryael"
 
 [profile.dev]

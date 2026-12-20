@@ -13,9 +13,9 @@ pub const APPS: &[(&str, u32)] = &[
     ("Disks", 0x00FF_BA8C),
     ("Browser", 0x008B_D7ED),
     ("Explorer - File Manager", 0x00ED_CC8B),
-    #[cfg(feature="installed-system")]
+    #[cfg(feature = "installed-system")]
     ("Code", 0x00AD_DDD8),
-    #[cfg(feature="installed-system")]
+    #[cfg(feature = "installed-system")]
     ("Photos", 0x00DE_9CAF),
 ];
 
@@ -23,6 +23,9 @@ pub const APP_COUNT: usize = APPS.len();
 const SEARCH_CAPACITY: usize = 16;
 
 struct State {
+    group: usize,
+    recent: [usize; 5],
+    pins: voryael_ui::dock::model::Order,
     session: Option<usize>,
     open: bool,
     selection: usize,
@@ -32,6 +35,9 @@ struct State {
 }
 
 static STATE: SpinLock<State> = SpinLock::new(State {
+    group: 0,
+    recent: [usize::MAX; 5],
+    pins: voryael_ui::dock::model::Order::DEFAULT,
     session: None,
     open: false,
     selection: 0,
@@ -40,14 +46,41 @@ static STATE: SpinLock<State> = SpinLock::new(State {
     search_len: 0,
 });
 
+/// Ordered filters are reset each time the launcher opens.
+pub const GROUPS: [&str; 5] = ["All", "Pinned", "Recent", "Work", "System"];
+pub fn group() -> usize {
+    STATE.lock().group
+}
+/// Change the category without reusing a stale result index.
+pub fn filter(group: usize) {
+    let mut s = STATE.lock();
+    s.group = group % GROUPS.len();
+    s.selection = 0;
+    s.first_row = 0;
+    s.session = None;
+}
+/// Keep a bounded, session-only launch history.
+pub fn launched(id: usize) {
+    let mut s = STATE.lock();
+    let end = s.recent.iter().position(|&i| i == id).unwrap_or(4);
+    s.recent[..=end].rotate_right(1);
+    s.recent[0] = id;
+}
+/// Forget launches when the desktop is revoked.
+pub fn forget() {
+    STATE.lock().recent.fill(usize::MAX);
+}
+
 /// Whether the Start menu is currently visible.
 pub fn is_open() -> bool {
     STATE.lock().open
 }
 
-/// Open the Start menu with a clean search field.
-pub fn open() {
+/// Snapshot the dock at activation, including pointer reorders.
+pub fn open(pins: voryael_ui::dock::model::Order) {
     let mut state = STATE.lock();
+    state.pins = pins;
+    state.group = 0;
     state.session = None;
     state.open = true;
     state.selection = 0;
@@ -60,27 +93,34 @@ pub fn close() {
     STATE.lock().open = false;
 }
 
-/// Toggle the menu. Returns the new open state.
-pub fn toggle() -> bool {
+/// Keep the current query, but never leave a dead selection after unpinning.
+pub fn update_pins(pins: voryael_ui::dock::model::Order) {
     let mut state = STATE.lock();
-    state.open = !state.open;
-    if state.open {
-        state.session = None;
-        state.selection = 0;
-        state.first_row = 0;
-        state.search = [0; SEARCH_CAPACITY];
-        state.search_len = 0;
+    state.pins = pins;
+    if state.group == 1 {
+        let count = ranked(&state, &mut [0; APP_COUNT]);
+        state.selection = state.selection.min(count.saturating_sub(1));
+        if count == 0 {
+            state.first_row = 0;
+        }
     }
-    state.open
 }
 
 fn ranked(state: &State, out: &mut [usize; APP_COUNT]) -> usize {
     let query = &state.search[..state.search_len];
-    let mut scores = [0; APP_COUNT];
+    let mut scores = [(0, 0); APP_COUNT];
     let mut count = 0;
     for (index, (name, _)) in APPS.iter().enumerate() {
+        let order = match state.group {
+            1 => state.pins.ids().iter().position(|&i| i as usize == index),
+            2 => state.recent.iter().position(|&i| i == index),
+            3 if matches!(index, 1..=4) => None,
+            4 if !matches!(index, 1..=4) => None,
+            _ => Some(index),
+        };
+        let Some(order) = order else { continue };
         if let Some(score) = voryael_ui::search::score(name, query) {
-            scores[index] = score;
+            scores[index] = (score, order);
             out[count] = index;
             count += 1;
         }
@@ -100,8 +140,12 @@ pub fn selection() -> usize {
     STATE.lock().selection
 }
 
-pub fn session() -> Option<usize> { STATE.lock().session }
-pub fn focus_session(index: Option<usize>) { STATE.lock().session = index; }
+pub fn session() -> Option<usize> {
+    STATE.lock().session
+}
+pub fn focus_session(index: Option<usize>) {
+    STATE.lock().session = index;
+}
 
 /// Copy the current search query and its length.
 pub fn search_text() -> ([u8; SEARCH_CAPACITY], usize) {
@@ -124,17 +168,23 @@ pub fn move_selection(delta: isize, cols: usize, rows: usize) {
 }
 
 /// First visible application row in the Launchpad grid.
-pub fn first_row() -> usize { STATE.lock().first_row }
+pub fn first_row() -> usize {
+    STATE.lock().first_row
+}
 
 /// Scroll complete tile rows while keeping keyboard activation on-screen.
 pub fn scroll(lines: i32, cols: usize, rows: usize, count: usize) -> bool {
     let mut state = STATE.lock();
     let max = count.div_ceil(cols).saturating_sub(rows);
     let row = (state.first_row as i32 - lines).clamp(0, max as i32) as usize;
-    if row == state.first_row { return false; }
+    if row == state.first_row {
+        return false;
+    }
     state.first_row = row;
     if count != 0 {
-        state.selection = state.selection.clamp(row * cols, ((row + rows) * cols).min(count) - 1);
+        state.selection = state
+            .selection
+            .clamp(row * cols, ((row + rows) * cols).min(count) - 1);
     }
     true
 }

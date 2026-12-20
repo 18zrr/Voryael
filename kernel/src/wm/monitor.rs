@@ -4,7 +4,12 @@ use crate::task::{self, IDLE_TASK, TASK_NAMES};
 const SAMPLES: usize = 60;
 
 pub(super) fn pause_button(window: &Window) -> Rect {
-    Rect::new(window.x + window.w as i32 - 118, window.y + TITLEBAR_H as i32 + 224, 88, 28)
+    Rect::new(
+        window.x + window.w as i32 - 118,
+        window.y + TITLEBAR_H as i32 + 224,
+        88,
+        28,
+    )
 }
 
 pub(super) struct Monitor {
@@ -17,13 +22,16 @@ pub(super) struct Monitor {
     count: usize,
     share: [u8; TASK_NAMES.len()],
     live: [bool; TASK_NAMES.len()],
-    volume_kib: Option<(usize, usize)>,
+    pub(super) volume_kib: Option<(usize, usize)>,
     query: [u8; 24],
     query_len: usize,
     searching: bool,
 }
 
 impl Monitor {
+    pub(super) fn latest_cpu(&self) -> Option<u8> {
+        (self.count > 0).then_some(self.cpu[SAMPLES - 1])
+    }
     fn reset_history(&mut self) {
         self.count = 0;
         self.previous = None;
@@ -56,7 +64,9 @@ impl Monitor {
     }
 
     pub(super) fn update(&mut self, now: u64, visible: bool, seconds: u8) -> bool {
-        if self.paused { return false; }
+        if self.paused {
+            return false;
+        }
         if !visible {
             self.previous = None;
             self.count = 0;
@@ -70,7 +80,7 @@ impl Monitor {
         let (runtime, live) = task::accounting();
         self.live = live;
         self.volume_kib = crate::fs::volume(|fs| {
-            let sb = fs.superblock();
+            let sb = fs.space()?;
             Ok((
                 sb.free_blocks * sb.block_size / 1024,
                 sb.total_blocks * sb.block_size / 1024,
@@ -106,6 +116,12 @@ impl Wm {
         let m = &self.monitor;
         let title = if m.searching || m.query_len > 0 {
             "Find tasks:"
+        } else if width < 420 {
+            if self.prefs.sort_cpu {
+                "Tasks   /   CPU"
+            } else {
+                "Tasks   /   ID"
+            }
         } else {
             match (self.prefs.sort_cpu, self.prefs.sort_desc) {
                 (false, false) => "ID ascending | S: column  D: direction",
@@ -124,14 +140,19 @@ impl Wm {
                 y + 12,
                 right,
                 core::str::from_utf8(&m.query[..m.query_len]).unwrap_or(""),
-                FG,
+                self.colors.fg,
             );
         }
         let mut order: [usize; TASK_NAMES.len()] = core::array::from_fn(|i| i);
         if self.prefs.sort_cpu {
             order.sort_unstable_by(|&a, &b| {
                 let cmp = m.share[a].cmp(&m.share[b]);
-                (if self.prefs.sort_desc { cmp.reverse() } else { cmp }).then(a.cmp(&b))
+                (if self.prefs.sort_desc {
+                    cmp.reverse()
+                } else {
+                    cmp
+                })
+                .then(a.cmp(&b))
             });
         } else if self.prefs.sort_desc {
             order.reverse();
@@ -170,13 +191,22 @@ impl Wm {
         }
         for (row, (samples, label, color)) in [
             (&m.cpu, "CPU busy", self.accent),
-            (&m.heap, "Kernel heap", STATUS_OK),
+            (&m.heap, "Kernel heap", self.colors.good),
         ]
         .iter()
         .enumerate()
         {
             let gy = y + 112 + row as i32 * 48;
-            draw_text(frame, self.width, h, left, gy, right, label, MUTED);
+            draw_text(
+                frame,
+                self.width,
+                h,
+                left,
+                gy,
+                right,
+                label,
+                self.colors.muted,
+            );
             if m.count != 0 {
                 let mut value = TextBuffer::new();
                 value.push_dec(samples[SAMPLES - 1] as u64);
@@ -189,7 +219,7 @@ impl Wm {
                     gy + 19,
                     right,
                     value.as_str(),
-                    FG,
+                    self.colors.fg,
                 );
             }
             let chart_x = left + 115;
@@ -201,7 +231,7 @@ impl Wm {
                 &samples[SAMPLES - m.count..],
                 SAMPLES,
                 *color,
-                SEARCH_BG,
+                self.colors.well,
             );
         }
         let r = pause_button(window);
@@ -213,8 +243,26 @@ impl Wm {
         } else {
             stamp.push_str("pending");
         }
-        draw_text(frame, self.width, h, left, r.y + 4, r.x - 4, stamp.as_str(), MUTED);
-        draw_button(frame, self.width, h, &r, if m.paused { "Resume" } else { "Pause" }, false, false, self.accent);
+        draw_text(
+            frame,
+            self.width,
+            h,
+            left,
+            r.y + 4,
+            r.x - 4,
+            stamp.as_str(),
+            self.colors.muted,
+        );
+        draw_button(
+            frame,
+            self.width,
+            h,
+            &r,
+            if m.paused { "Resume" } else { "Pause" },
+            false,
+            false,
+            self.colors,
+        );
         self.card(frame, x, y + 256, width, 122, "Mounted storage");
         let mut value = TextBuffer::new();
         if let Some((free, total)) = m.volume_kib {
@@ -225,7 +273,14 @@ impl Wm {
         } else {
             value.push_str("Not mounted");
         }
-        self.monitor_row(frame, left, y + 300, right, "Voryael FS v5", value.as_str());
+        self.monitor_row(
+            frame,
+            left,
+            y + 300,
+            right,
+            crate::fs::account_label(),
+            value.as_str(),
+        );
         let (read, written) = crate::block::sector_counts();
         let mut io = TextBuffer::new();
         io.push_dec(read);
@@ -239,6 +294,22 @@ impl Wm {
             "Sectors read / written",
             io.as_str(),
         );
+        if let Some((free, total)) = m.volume_kib {
+            let track = (right - left).max(0) as usize;
+            rounded_rect(
+                frame,
+                self.width,
+                h,
+                left,
+                y + 358,
+                track,
+                6,
+                3,
+                self.colors.well,
+            );
+            let used = track * total.saturating_sub(free) / total.max(1);
+            rounded_rect(frame, self.width, h, left, y + 358, used, 6, 3, self.accent);
+        }
     }
 }
 
@@ -271,10 +342,14 @@ pub fn key(event: KeyEvent) -> bool {
             }
         }
         Key::Char(b' ') if !event.ctrl && !event.alt => {
-            if !event.repeat { m.toggle_pause(); }
+            if !event.repeat {
+                m.toggle_pause();
+            }
         }
         Key::Char(b'r') if !event.ctrl && !event.alt => {
-            if !event.repeat { m.reset_history(); }
+            if !event.repeat {
+                m.reset_history();
+            }
         }
         Key::Char(b's' | b'd') if !event.ctrl && !event.alt => {
             if !event.repeat {

@@ -10,6 +10,7 @@ extern crate alloc;
 pub mod chart;
 pub mod geometry;
 pub mod design;
+pub mod dock;
 pub mod motion;
 pub mod paint;
 pub mod search;
@@ -36,9 +37,9 @@ impl Theme {
     pub const DARK: Self = Self {
         wallpaper_top: 0x000B152D,
         wallpaper_bottom: 0x00AB829A,
-        window: 0x0012192A,
-        title_bar: 0x00252E48,
-        taskbar: 0x00192034,
+        window: 0x0016141F,
+        title_bar: 0x00332949,
+        taskbar: 0x00201B31,
         accent: 0x00BAAAFF,
         text: 0x00F2F4FF,
         muted: 0x00B3BED4,
@@ -515,3 +516,7 @@ mod tests {
         assert_eq!(manager.surface().get(0, 47), Theme::DARK.taskbar);
     }
 }
+
+pub mod layout;
+pub mod gestures;
+pub mod style;

@@ -3,15 +3,35 @@
 Voryael supports PVH direct load, disk images for BIOS and UEFI, and a
 dual-firmware Live ISO. See the [rebrand test record](../overhaul-progress.md).
 
+The [Pulsar development installer ISO](../filesystem-overhaul-progress.md#pulsar-kernel-media)
+uses Limine, BIOS boot and the FAT32 ESP. Setup moves GPT 5 (ESP) and
+GPT 6 (ext4 root) together to make room for the profiles on larger disks.
+The installed kernel checks both GPT copies against the selected disk capacity,
+opens the UUID-selected GPT 6 root, verifies `/etc/accounts` and authenticates
+before opening the selected profile by GPT slot and expected filesystem
+UUID. A verified `VINITEXT`/`VOOBE001` pair opens first-run setup instead
+of login. Enrollment publishes `VROOTEXT`/`VACCEXT4` before the owner's
+desktop opens. Missing or invalid records never request new credentials.
+The desktop sees that profile at `/`. The earlier v5 layout requires
+a matching older kernel or a separate copy-based migration.
+
 ## 1. QEMU PVH direct load
 
 - `kernel/src/arch/x86_64/startup.s` contains a Xen PVH ELF note
   (`XEN_ELFNOTE_PHYS32_ENTRY`).
 - QEMU loads the ELF at its linked address and enters in 32-bit protected mode.
 - The trampoline sets up a GDT, enables PAE/SSEFXSR/long mode, installs identity
-  page tables, sets a stack at `0x400000`, and calls Rust `kernel_main`.
+  page tables, switches to a 512 KiB stack reserved in the ELF's BSS and
+  calls Rust `kernel_main`. A one-page fault probe at virtual 4 GiB uses a
+  separate directory above the low identity map. Both the stack and probe
+  backing move with the linked image.
+- Direct PVH uses the 80×25 VGA text buffer. The check reads `kstats`
+  from the guest's text cells as well as serial. On graphical boots
+  the kernel sends visible output to Terminal or the recovery renderer
+  and skips the VGA text buffer. COM1 carries the full boot log.
 
-Run with `cd kernel && make qemu`.
+Run with `make -C kernel qemu` (512 MiB) or use the automated `--pvh`
+[kernel check](Build-System.md#kernel-checkpoints).
 
 ## 2. Limine BIOS disk image
 
@@ -44,31 +64,41 @@ separately built `--live` image loads Browser on its graphical entries.
 - HHDM
 - RSDP
 - memory map
+- executable addresses, modules, SMP and firmware inventory
 
-The responses are parsed by `kernel/src/limine.rs`. On this path the kernel does
-not replace CR3; it uses Limine's mappings and HHDM directly.
+Limine's root remains available for AP startup. The kernel installs a
+private CR3 with the HHDM offset preserved, low identity aliases removed
+and executable mappings protected. See [Memory Management](Memory-Management.md).
 
 ## Boot splash
 
 After the framebuffer is initialised, `framebuffer::splash_init()` paints a
 Deepin-inspired boot screen: a framed logo, the `VORYAEL` title, a tagline and
 a progress bar. `splash_step()` updates the status text and progress as real
-subsystems initialise; the finished splash is held briefly, then `wm::init()`
-sets up the compositor and `boot_complete()` switches the screen to the
-desktop. No artificial work is inserted — the progress reflects the actual boot
-sequence.
+subsystems initialise. After `wm::init()` sets up the compositor the
+finished splash stays visible for 80 PIT ticks, with interrupts enabled.
+`boot_complete()` switches the screen to the desktop.
 
 ## Kernel entry
 
-`kernel_main()` initialises, in order:
+`kernel_main()` initializes, in order:
 
-1. Serial, VGA, and framebuffer consoles.
-2. Page tables and demand-page test region.
-3. Filesystem support (`fs::init`).
-4. Interrupts, PIC, PIT; then enables interrupts.
-5. Drivers: PCI, e1000, network stack setup, USB, NVIDIA probing.
-6. Voryael FS and read-only filesystem probes.
-7. ACPI and ATA.
-8. Cooperative scheduler with the shell and heartbeat tasks.
+1. COM1, display discovery and selection of framebuffer or VGA text,
+   boot-entry validation and early paging.
+2. Physical memory and process tracking; on Limine, BSP state, privilege
+   stacks, syscall MSRs and the protected supervisor root.
+3. IDT, PIC, PS/2 and PIT, then interrupts. `init_platform` discovers ACPI
+   tables, starts eligible APs and configures interrupt routing before PCI
+   discovery, DMA policy, wireless inventory, USB and Ethernet.
+4. On installer media, privileged setup. Try continues with a temporary
+   volume. Display, networking and block initialization follow the selected
+   boot path. Installed systems enroll or authenticate before mounting the
+   private desktop profile and applying the account's network preference.
+5. After optional development probes, finish the splash with interrupt
+   waits and start the [preemptible desktop tasks](Scheduling.md).
+
+KVM/OVMF optical qualification uses a VirtIO-SCSI CD to avoid intermittent
+pre-kernel ATAPI delays. Firmware loads the image; installed disks use the
+native controller selected at setup. See [troubleshooting](Troubleshooting.md#iso-will-not-boot).
 
 See [Kernel](Kernel.md) for subsystem details.

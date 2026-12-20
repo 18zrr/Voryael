@@ -1,5 +1,51 @@
 # Status
 
+Current development identity is **Voryael v0.7.0 — Pulsar**.
+
+[DONE] The [kernel matrix](../overhaul-progress.md#pulsar-kernel-checkpoints)
+passed direct PVH text boot, BIOS and OVMF, 1–32 virtual CPUs, native and
+compatibility thread migration, frame reclamation, interrupt routing and
+crash recovery checks. The locked workspace passed 185 tests; the opt-in
+FAT recovery case passed separately. See [current installation and Live
+media](../filesystem-overhaul-progress.md#pulsar-kernel-media).
+
+[PARTIAL] The [matched KVM comparison](../overhaul-progress.md#current-kvm-results)
+shows lower costs for scalar calls, the standard spawn/join test, IPC
+and the full map/use/discard cycle. First access and voluntary yields
+were slower. See [thread stack costs](../overhaul-progress.md#thread-creation-and-stack-size),
+[installed process setup](../overhaul-progress.md#installed-process-setup),
+[service placement](../overhaul-progress.md#message-placement),
+[TCG scaling and idle time](../overhaul-progress.md#current-tcg-scaling),
+[installed ext4](../overhaul-progress.md#installed-ext4-transactions) and
+[desktop measurements](../overhaul-progress.md#current-installed-desktop).
+
+[PARTIAL] Independent foreground processes run concurrently. Threads in
+one address space take turns. Intel VT-d is qualified on a limited QEMU
+Q35 configuration; AMD IVRS is detected without enabling translation.
+Physical SMP, DMA isolation and power management remain [UNTESTED].
+
+[DONE] QEMU VirtIO-Net, E1000 and E1000e: DHCP, link recovery, TCP/UDP
+and Browser HTTPS. [PARTIAL] Intel Wi-Fi station port, masked joins and
+encrypted profiles. [BLOCKED] Physical radio acceptance needs a dedicated
+boot or assigned adapter. See the [network ledger](../wifi.md).
+
+[DONE] [Settings → Dock](../desktop_manual.md#dock), shared Launchpad pins,
+Explorer groups, adaptive glass and motion profiles passed [installed QEMU
+checks](../visual-overhaul-progress.md#pulsar-native-dock). Browser supplies
+live preview pixels; other window cards show placement and state.
+
+See the [desktop verification record](../visual-overhaul-progress.md) for
+the desktop baseline, hardware boundaries and performance measurements.
+The [filesystem transition](../filesystem-overhaul-progress.md) records
+the current ext4 development installer ISO, checksums and remaining release gates.
+The [standalone installer](../../README.md#install-voryael) prepares a
+blank disk; installed first boot creates the accounts. QEMU coverage
+includes primary ATA, ICH9 AHCI port 0 and NVMe namespace 1.
+[BUG] An initial OVMF/KVM NVMe boot failed before kernel entry.
+Fresh installations passed with multi-thread TCG and with KVM host CPU
+affinity. See the [disk-only probes](../filesystem-overhaul-progress.md#nvme-firmware-investigation).
+Physical devices, VirtualBox and VMware remain [UNTESTED].
+
 Published release: **[Voryael v0.6.0 — Eclipse](https://github.com/18zrr/Voryael/releases/tag/v0.6.0)**.
 The previous release is ZenithOS v0.5.0 — Nebula.
 See [release identity](Release-Identity.md) and the root `STATUS.md` for
@@ -47,8 +93,9 @@ loader runs out of high memory before the kernel starts. The ISO is padded to
   [Graphics](Graphics.md).
 - **Desktop**: a software compositor with a cached wallpaper and full-screen
   RAM frame, a window manager (focus/raise, drag, resize, minimise, maximise,
-  close), taskbar with live clock, searchable Start menu, and four built-in
-  windows (Terminal, System Monitor, Settings, About). See
+  close), configurable dock and status bar, searchable Launchpad, and seven
+  window kinds (Terminal, Monitor, Settings, About, Browser, Explorer and
+  Control Center). See
   [Graphics](Graphics.md).
 - **Input**: PS/2 keyboard, IRQ12 PS/2 mouse and polled USB HID boot-protocol
   mouse, all with a queued event stream. Typing goes to the focused window; the

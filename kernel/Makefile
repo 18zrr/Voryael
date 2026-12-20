@@ -28,7 +28,7 @@ all: $(KERNEL_NAME)
 # Build a linked kernel image using the host static library. This is the image
 # used by the Limine boot-image script when the bare-metal target is absent.
 image:
-	@RUSTFLAGS="$(KERNEL_RUSTFLAGS)" $(CARGO) build -p voryael-kernel --release
+	@RUSTFLAGS="$(KERNEL_RUSTFLAGS)" $(CARGO) build -p voryael-kernel --release $(CARGO_BUILD_FLAGS)
 	@mkdir -p $(BUILD_DIR)
 	$(AS) $(ASFLAGS) $(ARCH_DIR)/startup.s -o $(BUILD_DIR)/startup.o
 	$(AS) $(ASFLAGS) $(ARCH_DIR)/interrupts.s -o $(BUILD_DIR)/interrupts.o
@@ -67,17 +67,11 @@ $(KERNEL_NAME): build-rust $(OBJS)
 	$(LD) -n -T linker.ld $(OBJS) $(WORKSPACE_TARGET)/libvoryael_kernel.a -o $@
 	@echo "Kernel image: $@"
 
-# Smoke-test in QEMU. Falls back to the host-built static library when the
-# bare-metal target is unavailable, which is enough to validate the boot path.
-qemu:
-	@RUSTFLAGS="$(KERNEL_RUSTFLAGS)" $(CARGO) build -p voryael-kernel --release
-	@mkdir -p $(BUILD_DIR)
-	$(AS) $(ASFLAGS) $(ARCH_DIR)/startup.s -o $(BUILD_DIR)/startup.o
-	$(AS) $(ASFLAGS) $(ARCH_DIR)/interrupts.s -o $(BUILD_DIR)/interrupts.o
-	$(AS) $(ASFLAGS) $(ARCH_DIR)/syscalls.s -o $(BUILD_DIR)/syscalls.o
-	$(LD) -n -T linker.ld $(OBJS) $(HOST_TARGET)/libvoryael_kernel.a -o $(KERNEL_NAME)
+# Interactive PVH smoke. The default 128 MiB is smaller than the image's
+# memory footprint including BSS. Use tools/check_kernel.py --pvh for CI.
+qemu: image
 	@echo "Booting $(KERNEL_NAME) in QEMU (serial + VGA console)..."
-	@timeout 8 qemu-system-x86_64 -kernel $(KERNEL_NAME) -display none -serial stdio -no-reboot || true
+	@timeout 8 qemu-system-x86_64 -m 512 -kernel $(KERNEL_NAME) -display none -serial stdio -no-reboot || test $$? -eq 124
 
 clean:
 	rm -rf $(BUILD_DIR)

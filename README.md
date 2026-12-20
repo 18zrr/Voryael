@@ -1,20 +1,68 @@
-# Voryael v0.6.0 — Eclipse
+# Voryael v0.7.0 — Pulsar
+
+**[Download Pulsar](#downloads)** · [System requirements](#pulsar-system-requirements) · [Installation](#install-voryael)
+
+**Pulsar desktop** · Super+P opens the appearance and panel editor.
+Page Up/Down switches between nine pages, including palette and RGB editing,
+motion, two panels, widget placement, shortcuts and theme exchange.
+F3 opens Control Center; the dock clock opens the calendar.
+
+**Settings → Dock** previews placement, materials, motion, hiding and pins.
+Drag to reorder, use F6 for keyboard actions or middle-click Explorer for
+another window. See the [dock guide](docs/desktop_manual.md#dock).
+
+The [development media record](docs/filesystem-overhaul-progress.md#pulsar-kernel-media)
+lists the current installer and Live builds and SHA-256 checksums.
+The offline installer prepares the disk. First boot
+creates local accounts; subsequent boots require authentication.
+Super+Tab shows workspaces and Ctrl+Alt+T switches between floating and
+scrollable layouts. See the [desktop guide](docs/desktop_manual.md),
+[Pulsar dock screenshots](docs/visual-overhaul-progress.md#pulsar-native-dock) and
+[verification log](docs/visual-overhaul-progress.md) for what is available
+in the working tree. Published artifacts below retain their original contents.
 
 Voryael is an independent x86_64 operating system written in Rust, with assembly
-for the boot entry points. It has a custom monolithic kernel, a custom
-journaled filesystem (**Voryael FS v5**) and a custom graphical environment
+for the boot entry points. It has a custom monolithic kernel, native
+filesystem drivers and a custom graphical environment
 (**Voryael UI**, with the **Afterglow** theme). Nothing runs on a compatibility
 layer: the desktop, the apps and the installer are native Voryael programs.
 
-![Voryael Eclipse desktop with the Afterglow theme](docs/eclipse-desktop.png)
+**Pulsar kernel.** QEMU runs now bring up 1–32 logical CPUs, with
+preemptible weighted queues, thread affinity, concurrent foreground
+pipelines and reclaimable demand-paged memory. Open the system console
+with **Super+Enter** and use `kstats` for CPU, process and frame counters
+or `devices` for driver and DMA status. See the [kernel benchmarks and
+verification record](docs/overhaul-progress.md#pulsar-kernel-checkpoints).
 
-**Eclipse** is the 0.6.x codename. Release identity is derived from
+**Pulsar ext4 installer.** `./build_iso.sh` builds
+`voryael-v0.7.0-pulsar-x86_64-installer.iso`. For new installs, setup creates
+an ext4 system partition and a separate ext4 volume for each account, using
+the native Rust driver and JBD2 recovery. Limine uses the FAT32 boot partition.
+Existing v5 disks require separate copy-based migration.
+See the [compatibility matrix, recovery instructions and verification record](docs/filesystem-overhaul-progress.md).
+
+![Pulsar desktop with the Nightfall landscape, workspace selector and floating dock](docs/screenshots/visual-overhaul/dock-desktop.png)
+
+[Grouped Explorer windows](docs/screenshots/visual-overhaul/dock-groups.png) ·
+[Browser preview](docs/screenshots/visual-overhaul/dock-preview.png) ·
+[Liquid Glass settings](docs/screenshots/visual-overhaul/dock-liquid.png) ·
+[Earlier status panel and widgets](docs/screenshots/visual-overhaul/advanced-custom.png)
+
+**Pulsar** is the 0.7.x codename. Release identity is derived from
 `workspace.package.version` in `Cargo.toml` and `release-codenames.txt`; patch
 releases keep their series codename. See [release policy](AGENTS.md).
 
 ## Downloads
 
-Published release: **[Voryael v0.6.0 — Eclipse](https://github.com/18zrr/Voryael/releases/tag/v0.6.0)**
+**[Voryael v0.7.0 — Pulsar](https://github.com/18zrr/Voryael/releases/tag/v0.7.0)**
+
+| Download | Size | Purpose |
+|---|---|---|
+| [Installer ISO](https://github.com/18zrr/Voryael/releases/download/v0.7.0/voryael-v0.7.0-pulsar-x86_64-installer.iso) | 256 MiB | Offline installation on a blank disk |
+| [Live ISO](https://github.com/18zrr/Voryael/releases/download/v0.7.0/voryael-v0.7.0-pulsar-x86_64-live.iso) | 128 MiB | Try the desktop without installing |
+| [SHA256SUMS](https://github.com/18zrr/Voryael/releases/download/v0.7.0/voryael-v0.7.0-pulsar-SHA256SUMS) | 213 B | Checksums for both ISOs |
+
+### Previous release: Voryael v0.6.0 — Eclipse
 
 | File | Size | Purpose |
 |---|---|---|
@@ -27,46 +75,80 @@ Published release: **[Voryael v0.6.0 — Eclipse](https://github.com/18zrr/Vorya
 All five images are on the
 [v0.6.0 release page](https://github.com/18zrr/Voryael/releases/tag/v0.6.0).
 
+## Pulsar system requirements
+
+For a first QEMU installation, use **4 vCPUs, 2 GiB RAM, an 8 GiB blank
+ATA disk, VGA and SeaBIOS**. Choose `-cpu max` so the guest sees RDRAND.
+
+| Component | Requirement | Recommended for QEMU |
+|---|---|---|
+| Processor | 1 x86_64 CPU with RDRAND | 4 vCPUs |
+| Memory | 1 GiB for installation | 2–4 GiB |
+| Storage | Blank 192 MiB–50 GiB disk, 512-byte logical sectors | 8–16 GiB ATA primary master |
+| Firmware | BIOS or UEFI | SeaBIOS |
+| Graphics | Linear framebuffer | VGA |
+| Input | Keyboard and mouse | PS/2 |
+| Network | Optional for offline setup | E1000 |
+
+Earlier UEFI disk images booted with 512 MiB. That figure is **not a
+verified minimum for the current Pulsar kernel**. Testing used QEMU;
+physical hardware remains unverified. See [controller and device
+limits](#requirements-and-limits) before choosing a disk.
+
 ## Install Voryael
 
-The installer is offline and needs a **blank 192 MiB ATA primary master with a
-printable serial**. Create the target, then boot the ISO:
+See the [installer and first-run screenshots](docs/visual-overhaul-progress.md#standalone-setup-and-first-run).
+
+The Pulsar ext4 installer needs a **blank 192 MiB to 50 GiB disk** with
+a model and serial. Start with a disposable ATA primary master. The new
+NVMe namespace 1 and ICH9 AHCI port 0 paths require a stable PCI address.
+Setup gives the extra space to your
+account, or splits it between two accounts. For example, create a 1 GiB
+target and boot the local installer once. For the maximum size, replace
+`1024 << 20` with `50 << 30` in the disk creation command. A decimal
+50 GB disk also fits. The installer does not resize an existing installation.
 
 ```sh
-python3 -c 'with open("voryael-target.img", "xb") as f: f.truncate(192 << 20)'
-qemu-system-x86_64 -m 1024 -cpu max -nic none -boot d \
-  -cdrom voryael-v0.6.0-eclipse-x86_64-installer.iso \
+python3 -c 'with open("voryael-target.img", "xb") as f: f.truncate(1024 << 20)'
+qemu-system-x86_64 -m 1024 -cpu max -nic none -boot once=d \
+  -cdrom voryael-v0.7.0-pulsar-x86_64-installer.iso \
   -drive if=none,id=target,file=voryael-target.img,format=raw \
   -device ide-hd,drive=target,bus=ide.0,unit=0,serial=target01
 ```
 
-1. **Get Started** opens the disk inventory.
-2. Select the target and type its serial (the inventory shows the real serial).
-3. Choose the keyboard layout and the account-prompt language.
-4. Create one or two local accounts.
-5. Review the target, then type `ERASE` to confirm.
-6. Setup scans every sector for existing data, copies the offline payload,
-   flushes it and verifies it by reading it back.
-7. Remove `-boot d -cdrom …` and boot the disk. The installed system asks for
-   a password before the desktop opens.
+1. Select **Install Voryael**. **Try Voryael** opens a temporary desktop
+   with RAM-backed storage. **Power & tools** includes shutdown and restart.
+2. Select English or Spanish, test US QWERTY or Colemak and choose region,
+   UTC offset and clock format. Ethernet starts automatically. For a VM,
+   replace `-nic none` above with `-nic user,model=virtio-net-pci`. **Continue
+   offline** works without a NIC. [Intel Wi-Fi](docs/wifi.md) is experimental.
+3. Choose **Select disk** or press **Enter**. Use **Rescan** for detection
+   errors. Tab/arrows move focus, Enter activates and Esc goes back.
+4. Choose one or two private volumes. Manual mode sets the second volume's
+   size in whole MiB. Both must be at least 16 MiB. Existing partitions
+   cannot be resized, overwritten or used for a side-by-side installation.
+5. Review the target and layout, then type `ERASE` to confirm.
+6. Setup scans every sector for existing data, adjusts the GPT, verifies
+   the boot payload and provisions the ext4 volumes. Larger targets take
+   longer because setup reads the whole disk and rechecks the profiles.
+   The earlier, pre-OOBE 50 GB UEFI installation took about 51 minutes in QEMU.
+7. Remove the ISO and boot the disk. First run creates the local accounts
+   (4–16 printable ASCII characters per new password), names the computer,
+   previews wallpaper and accent, and sets automatic Ethernet after login.
+   **Start Voryael** opens the owner's desktop. Later boots require login.
 
-| Installer start | Destructive confirmation |
-|---|---|
-| ![Installer welcome screen with media, target and network rows](docs/eclipse-installer.png) | ![Review screen asking for ERASE with the target serial and account listed](docs/eclipse-installer-review.png) |
-
-Nonblank disks are refused, and setup refuses to start when the CPU cannot
-supply hardware entropy. Accounts are published only after the readback
-verification succeeds, so an interrupted install cannot leave a login behind.
-
-The ISO menu also offers **safe graphics** (800×600) and **read-only
-diagnostics**, which can inspect the machine but cannot write to a target.
-The installer interface adapts from 1280×720 up to 3840×2160.
+The installer checks hardware entropy before writes. Interruptions during
+copy can be retried with the identical ISO, disk, split and fresh `ERASE`
+confirmation. Unrecognized or partially formatted disks are refused. See
+[recovery](docs/filesystem-overhaul-progress.md#installer-and-recovery-guide)
+and the [Chromium source and licensing record](installer/slint/README.md).
+Safe graphics (800×600) and read-only diagnostics remain Limine entries.
 
 ## Try the Live desktop
 
 ```sh
 qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -boot d \
-  -cdrom voryael-v0.6.0-eclipse-x86_64-live.iso
+  -cdrom voryael-v0.7.0-pulsar-x86_64-live.iso
 ```
 
 Choose **Start → Browser**, or type `browser` in Terminal. Use **Ctrl+L** to
@@ -101,7 +183,7 @@ downloads. Type `keybinds` in Terminal for the full
 |---|---|---|
 | ![Search filtering the application list](docs/eclipse-search.png) | ![Explorer listing files with the selected entry highlighted](docs/eclipse-files.png) | ![Control Center with network state, display, motion and session actions](docs/eclipse-control-center.png) |
 
-## Verification
+## Eclipse verification
 
 The v0.6.0 release was built with `cargo build --workspace --locked` and
 `cargo test --workspace --locked`: **61 tests passed, 0 failed**.
@@ -125,20 +207,28 @@ The full record, hashes and limits are in the
 
 ## Requirements and limits
 
-- **Install target:** one blank 192 MiB ATA primary master with a printable
-  serial. NVMe installation and manual partitioning are not supported.
-- **CPU:** x86_64 with RDRAND; 1 GiB RAM for the installer, 512 MiB is the
-  verified UEFI minimum for the disk images.
+- **Pulsar install target:** a blank ATA primary master, one NVMe controller
+  with namespace 1, or Intel ICH9 AHCI port 0. Use 512-byte logical sectors,
+  a printable model and serial, and 192–51,200 MiB. Keep the PCI address
+  stable between installation and boot. Manual mode changes the private
+  profile split only. Published Eclipse requires a blank 192 MiB ATA disk.
+- **CPU:** QEMU tests brought up 1–32 logical CPUs. See the
+  [Pulsar system requirements](#pulsar-system-requirements) for memory sizing.
 - **Graphics:** the desktop needs a linear framebuffer. Emulated VGA and VirtIO
   scanout are tested; native physical modesetting and monitor refresh control
   are unverified.
 - **USB:** UHCI and xHCI; EHCI is not initialised. USB storage is limited to
   xHCI bulk-only media, LUN zero.
-- **Scheduling** is cooperative, with no APIC preemption.
-- **Foreign filesystems** are read-only; FAT32 edits are bounded to provisioned
-  media.
-- **Networking** covers Ethernet (DHCP, DNS, TCP) and Wi-Fi inventory. A
-  physical Wi-Fi link is not yet verified.
+- **Scheduling:** up to four independent user address spaces execute per
+  wave. Threads sharing an address space can migrate at traps and run
+  one at a time. Devices and desktop services run on the boot processor.
+- **DMA isolation:** Intel VT-d is qualified on a restricted QEMU Q35
+  configuration. AMD IVRS and unsupported combinations report no OS isolation.
+- **Storage:** new installed profiles use writable ext4/JBD2. External
+  inspection is read-only except for specifically provisioned writable media.
+- **Networking** in Pulsar: QEMU VirtIO-Net, E1000 and E1000e passed DHCP,
+  DNS, TCP and Browser HTTPS. Intel Gen3 association, WPA2/WPA3 and radio
+  recovery still need [physical verification](docs/wifi.md).
 - The Live image has no login; installed systems require a non-root account.
 - Portable **Disks** information is read-only; there is no partitioning tool in
   the installed desktop.
@@ -219,7 +309,7 @@ All crates are members of one Cargo workspace rooted at `Cargo.toml`.
 | [Applications](docs/applications.md) | App inventory, runtimes and source decisions |
 | [Browser](docs/browser-port.md) | Build requirements, shortcuts and limits |
 | [Updater](docs/updater.md) | Signed updates, approval, rollback |
-| [Installer record](docs/eclipse-installer.md) | Workflow, captures, hashes, evidence |
+| [Pulsar installer](docs/filesystem-overhaul-progress.md) · [Eclipse archive](docs/eclipse-installer.md) | Workflow, recovery, hashes, evidence |
 | [Architecture](ARCHITECTURE.md) | Kernel, memory, scheduling, graphics, storage |
 | [Interfaces](INTERFACES.md) | ABI and driver contracts |
 | [Decisions](DECISIONS.md) | Recorded design choices |

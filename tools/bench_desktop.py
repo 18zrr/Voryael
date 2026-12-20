@@ -1,5 +1,5 @@
 """Compare QEMU vCPU time for idle and pointer motion on a disposable desktop."""
-import os
+from qemu_cpu import CpuTime
 import argparse
 import re
 import tempfile
@@ -22,10 +22,7 @@ def measure(iso, count_frames, virtio=False):
                 assert b"VirtIO desktop 1280x800" in (work / "serial").read_bytes()
             desktop.launch("settings")
             desktop.move(12, 90)
-            tid = desktop.cmd("query-cpus-fast")[0]["thread-id"]
-            def cpu_seconds():
-                fields = Path(f"/proc/{tid}/stat").read_text().rsplit(")", 1)[1].split()
-                return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+            cpu_seconds = CpuTime(desktop)
 
             def cursor_count():
                 desktop.launch("terminal")

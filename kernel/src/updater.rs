@@ -1,6 +1,6 @@
-//! Owner-only, offline desired-set transactions inside the reserved account
-//! partition extension. `mount_account` has validated this exact GPT extent.
-use crate::{ata, rtc, setup, sync::SpinLock};
+//! Owner-only desired-set transactions. The two independent receipt sectors
+//! select a signed bank on the system root (legacy images use raw banks).
+use crate::{block as ata, rtc, setup, sync::SpinLock};
 use alloc::{
     format,
     string::{String, ToString},
@@ -104,6 +104,7 @@ impl FileSystem for PackageFs {
 }
 
 const ROOT: Option<[u8; 32]> = include!(concat!(env!("OUT_DIR"), "/update-root.rs"));
+pub(crate) const REPOSITORY: Option<&str> = include!(concat!(env!("OUT_DIR"), "/package-url.rs"));
 const HEADER: u32 = 2049;
 const BANK: u32 = 960;
 const OTHER_HEADER: u32 = HEADER + 1 + 2 * BANK;
@@ -187,6 +188,7 @@ fn system_disabled(h:&[u8;512])->u32{
 pub(crate) fn system_enabled(index:usize)->Result<bool>{
     Ok(system_disabled(&header()?) & (1<<index)==0)
 }
+#[cfg(not(feature="ext4-qualification"))]
 fn bank(h: &[u8; 512]) -> u32 {
     HEADER + 1 + u32::from(h[8]) * BANK
 }
@@ -195,12 +197,19 @@ fn contents(h: &[u8; 512]) -> Result<Vec<u8>> {
     if size == 0 || size > MAX_PACK {
         return Err("Invalid bank length");
     }
-    let mut bytes = Vec::with_capacity(size);
-    for i in 0..size.div_ceil(512) {
-        let mut sector = [0; 512];
-        ata::read_sector(bank(h) + i as u32, &mut sector)?;
-        bytes.extend_from_slice(&sector[..(size - bytes.len()).min(512)]);
-    }
+    #[cfg(feature="ext4-qualification")]
+    let bytes=crate::fs::system(|root|root.package(h[8],size))
+        .map_err(|_|"Cannot read ext4 package bank")?;
+    #[cfg(not(feature="ext4-qualification"))]
+    let bytes = {
+        let mut bytes = Vec::with_capacity(size);
+        for i in 0..size.div_ceil(512) {
+            let mut sector = [0; 512];
+            ata::read_sector(bank(h) + i as u32, &mut sector)?;
+            bytes.extend_from_slice(&sector[..(size - bytes.len()).min(512)]);
+        }
+        bytes
+    };
     if hash(&bytes) != h[36..68] {
         return Err("Bank readback failed");
     }
@@ -273,6 +282,14 @@ pub(crate) fn poll() {
     let Some(mut job) = ui.job.take() else { return };
     let mut step = || -> Result<()> {
         let end = (job.written + 8192).min(job.data.len());
+        #[cfg(feature="ext4-qualification")]
+        {
+            if header()?!=job.review.base {return Err("Active set changed");}
+            crate::fs::system(|root|root.stage(job.review.next[8],job.written,&job.data[job.written..end]))
+                .map_err(|_|"Cannot stage ext4 package bank")?;
+            job.written=end;
+        }
+        #[cfg(not(feature="ext4-qualification"))]
         for chunk in job.data[job.written..end].chunks(512) {
             let mut sector = [0; 512];
             sector[..chunk.len()].copy_from_slice(chunk);
@@ -318,13 +335,14 @@ fn command(op: &str, ui: &mut Ui) -> Result<String> {
     if op == "status" {
         let h = header()?;
         return Ok(format!(
-            "Active package set {}; {}",
+            "Active package set {}; {}; {}",
             seq(&h),
             if ROOT.is_some() {
                 "offline channel"
             } else {
                 "no pinned root"
-            }
+            },
+            crate::net::label()
         ));
     }
     if op == "history" {
@@ -457,7 +475,7 @@ fn command(op: &str, ui: &mut Ui) -> Result<String> {
                 } else {
                     volume.create_with_data("/.update-auto", b"VUP-CHECK-1")?;
                 }
-                volume.flush()
+                volume.sync()
             })
             .map_err(|_| "Cannot change login checks")?;
             Ok(if enabled {

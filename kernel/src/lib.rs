@@ -14,16 +14,20 @@ pub mod ata;
 mod block;
 mod nvme;
 mod xhci;
+mod touch;
 mod clipboard;
 mod notifications;
 pub mod diagnostics;
 mod crash;
+mod cpu;
+mod wait;
 pub mod display;
 pub mod e1000;
 mod wifi;
 pub mod font;
 pub mod framebuffer;
 pub mod fs;
+mod ahci;
 #[cfg(feature = "accounts")]
 mod setup;
 #[cfg(feature = "installed-system")]
@@ -45,6 +49,7 @@ pub mod rtc;
 pub mod start_menu;
 pub mod sync;
 mod smp;
+mod scheduler;
 pub mod syscalls;
 pub mod task;
 pub mod timer;
@@ -79,7 +84,7 @@ fn test_demand_page() {
     if limine::is_active() {
         return;
     }
-    let page = 0x0060_0000 as *mut u32;
+    let page = page_table::DEMAND_VIRT as *mut u32;
     unsafe {
         // First write faults; the handler maps the page and the instruction
         // is retried, so the read below must return the value we wrote.
@@ -95,13 +100,20 @@ fn test_demand_page() {
 #[no_mangle]
 pub extern "C" fn kernel_main() -> ! {
     diagnostics::init();
+    diagnostics::trace::record(diagnostics::trace::Event::Boot, 0);
+    // Both entry stubs already map their boot information. Select the
+    // visible console before any clear or scroll of the legacy VGA aperture.
+    framebuffer::init();
+    diagnostics::init_console();
     #[cfg(feature = "installer-media")]
     if !matches!(limine::cmdline(), "installer" | "installer ax211-fw" | "installer safe ax211-fw" | "installer diagnostics") {
         diagnostics::println("Installer boot configuration refused");
         loop { unsafe { core::arch::asm!("cli; hlt"); } }
     }
     #[cfg(feature = "installed-system")]
-    if !matches!(limine::cmdline(), "installed browser-app zenapp-document" |
+    if !matches!(limine::cmdline().trim_end().split_once(" disk=").map_or(limine::cmdline(), |(args, target)| {
+        if target == "ata" || nvme::valid_target(target) || ahci::valid_target(target) {args} else {""}
+    }), "installed browser-app zenapp-document" |
         "installed browser-app zenapp-document ax211-fw" |
         "installed safe browser-app zenapp-document ax211-fw") {
         diagnostics::println("Installed boot configuration refused");
@@ -122,7 +134,6 @@ pub extern "C" fn kernel_main() -> ! {
 
     page_table::init();
     page_table::init_demand_page();
-    framebuffer::init();
 
     if mode == limine::BootMode::Recovery {
         framebuffer::recovery_start();
@@ -150,7 +161,10 @@ pub extern "C" fn kernel_main() -> ! {
     let native_run = limine::is_active() && (app_mode || limine::cmdline()
         .split_ascii_whitespace().any(|s| s == "runelf"));
     if limine::is_active() {
-        native::init_segments();
+        unsafe {
+            cpu::install(0);
+            page_table::protect::install();
+        }
     }
     interrupt::init();
     // The mouse is programmed with interrupts still masked, then IRQ12 is
@@ -165,29 +179,21 @@ pub extern "C" fn kernel_main() -> ! {
     if mode != limine::BootMode::Recovery {
         framebuffer::splash_step("Detecting hardware...", 58);
     }
-    pci::scan();
-    wifi::init();
+    init_platform(mode);
     #[cfg(feature = "installer-media")]
-    {
-        usb::detect();
-        acpi::init();
-        xhci::init();
-        setup::installer();
-    }
+    setup::installer();
     display::init();
-    e1000::init();
-    net::init(e1000::mac());
-    usb::detect();
+    #[cfg(not(feature="installed-system"))]
+    net::init();
     nvidia::detect();
     if mode != limine::BootMode::Recovery {
         framebuffer::splash_step("Mounting filesystems...", 84);
     }
-    acpi::init();
-    smp::init(mode);
-    xhci::init();
     block::init();
-    #[cfg(not(feature = "installed-system"))]
+    #[cfg(not(any(feature = "installed-system",feature="installer-media")))]
     fs::init();
+    #[cfg(feature="installer-media")]
+    fs::live().expect("Live RAM volume");
     #[cfg(feature = "installed-system")]
     setup::login();
     if limine::cmdline().split_ascii_whitespace().any(|arg| arg == "panic-test") {
@@ -196,11 +202,31 @@ pub extern "C" fn kernel_main() -> ! {
     if limine::cmdline().split_ascii_whitespace().any(|arg| arg == "exception-test") {
         unsafe { core::arch::asm!("ud2", options(noreturn)); }
     }
+    #[cfg(all(feature = "native-run", not(feature = "installed-system")))]
+    if limine::is_active() {
+        for arg in limine::cmdline().split_ascii_whitespace() {
+            match arg {
+                "double-fault-test" => {
+                    // The private root has no low mappings. Exception delivery
+                    // cannot push onto this stack and has to switch to IST1.
+                    unsafe { core::arch::asm!("cli", "mov rsp, 4096", "ud2", options(noreturn)); }
+                }
+                "watchdog-test" => {
+                    diagnostics::trace::progress();
+                    let start = timer::ticks();
+                    while timer::ticks().wrapping_sub(start) < 510 {
+                        unsafe { core::arch::asm!("hlt", options(nostack)) }
+                    }
+                    diagnostics::trace::report();
+                }
+                _ => {}
+            }
+        }
+    }
     if limine::cmdline().split_ascii_whitespace().any(|arg| arg == "coretest") {
         smp::exercise();
     }
     ata::probe();
-    syscalls::init();
     #[cfg(feature = "native-run")]
     if limine::is_active() && limine::cmdline().split_ascii_whitespace().any(|a| a == "ipc-pair") {
         native::ipc::boot();
@@ -227,7 +253,9 @@ pub extern "C" fn kernel_main() -> ! {
     // Hold the finished splash briefly so the boot screen is actually seen.
     let splash_end = timer::ticks() + 80;
     while timer::ticks() < splash_end {
-        core::hint::spin_loop();
+        // The PIT is live. Wait for interrupts instead of burning a CPU for
+        // the entire splash, including on single-core machines.
+        unsafe { core::arch::asm!("hlt", options(nostack)) }
     }
     diagnostics::println("Voryael: starting scheduler...");
 
@@ -237,6 +265,20 @@ pub extern "C" fn kernel_main() -> ! {
 
     task::init();
     task::start()
+}
+
+/// Establish firmware topology and interrupt destinations before any driver
+/// asks for MSI, including the installer which can stay in setup indefinitely.
+/// Missing/disabled APIC service is a supported polling configuration.
+fn init_platform(mode: limine::BootMode) {
+    acpi::init();
+    smp::init(mode);
+    pci::init();
+    pci::iommu::init();
+    wifi::init();
+    usb::detect();
+    xhci::init();
+    net::discover();
 }
 
 /// Minimal compiler-rt shim (no_std bare-metal builds have no libc).

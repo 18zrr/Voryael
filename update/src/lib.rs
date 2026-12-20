@@ -8,7 +8,9 @@ use sha2::{Digest, Sha256};
 pub const SYSTEM: u8 = 1;
 pub const PACKAGES: u8 = 2;
 pub const MAX_PACK: usize = 480 * 1024;
-pub const MAX_SYSTEM: usize = 8 << 20;
+/// The review medium holds a firmware-inclusive kernel and notices.
+/// Reserve its first sector for VUPSYS01.
+pub const MAX_SYSTEM: usize = (24 << 20) - 512;
 pub type Result<T> = core::result::Result<T, &'static str>;
 
 struct Reader<'a>(&'a [u8]);

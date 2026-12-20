@@ -11,12 +11,12 @@ limine=${LIMINE_DIR:-$(limine --print-datadir)}
 doc=${LIMINE_DOC_DIR:-$limine/../doc/limine}
 python3 tools/test_stylo_port.py --iso-browser "$@"
 browser=$(python3 tools/test_stylo_port.py --bundle-path)
-make -C kernel image-limine "LIMINE_IMAGE=$stage/system.bin" 'CARGO_BUILD_FLAGS=--locked --features installed-system'
-make -C kernel image-limine "LIMINE_IMAGE=$stage/kernel.bin" 'CARGO_BUILD_FLAGS=--locked --features installer-media'
+make -C kernel image-limine "BUILD_DIR=$stage/objects" "LIMINE_IMAGE=$stage/system.bin" \
+    'CARGO_BUILD_FLAGS=--locked --features installed-system,ext4-qualification'
 
-cargo run --quiet --locked -p voryael-fs --example data_image -- "$stage/disk.img" 192
-dd if="$stage/disk.img" of="$stage/profile" bs=1M skip=2 count=16 status=none
-dd if="$stage/profile" of="$stage/disk.img" bs=1M seek=18 conv=notrunc status=none
+# Leave the system and profile slots blank. Setup formats them with fresh
+# ext4 UUIDs and journals only after the user confirms the target disk.
+truncate -s 192M "$stage/disk.img"
 sfdisk --no-reread --wipe never --wipe-partitions never "$stage/disk.img" <<'GPT'
 label: gpt
 first-lba: 34
@@ -25,16 +25,17 @@ start=34,size=2014,type=21686148-6449-6E6F-744E-656564454649
 start=2048,size=2048,type=linux
 start=4096,size=32768,type=linux
 start=36864,size=32768,type=linux
-start=69632,size=321536,type=uefi
+start=69632,size=288768,type=uefi
+start=358400,size=32768,type=linux
 GPT
-truncate -s $((321536*512)) "$stage/esp"
+truncate -s $((288768*512)) "$stage/esp"
 mkfs.fat -F32 "$stage/esp"
 cat >"$stage/installed.conf" <<'MENU'
 timeout: 2
 /Voryael
     protocol: limine
     kernel_path: boot():/system.bin
-    cmdline: installed browser-app zenapp-document ax211-fw
+    cmdline: installed browser-app zenapp-document ax211-fw disk=ata
     module_path: boot():/browser.elf
     module_path: boot():/home.html
     module_path: boot():/ax211.ucode
@@ -43,7 +44,7 @@ timeout: 2
 /Voryael (safe graphics)
     protocol: limine
     kernel_path: boot():/system.bin
-    cmdline: installed safe browser-app zenapp-document ax211-fw
+    cmdline: installed safe browser-app zenapp-document ax211-fw disk=ata
     module_path: boot():/browser.elf
     module_path: boot():/home.html
     module_path: boot():/ax211.ucode
@@ -61,14 +62,23 @@ mcopy -i "$stage/esp" boot/firmware/iwlwifi-so-a0-gf-a0-89.ucode ::ax211.ucode
 mcopy -i "$stage/esp" boot/firmware/iwlwifi-so-a0-gf-a0.pnvm ::ax211.pnvm
 mcopy -i "$stage/esp" boot/firmware/LICENCE.iwlwifi_firmware ::iwl-license.txt
 mcopy -i "$stage/esp" LICENSES/anyOS-MIT.txt ::anyos-mit.txt
+mcopy -i "$stage/esp" LICENSES/Noctalia-MIT.txt ::noctalia.txt
+mcopy -i "$stage/esp" LICENSES/RustOS.md ::rustos.txt
+mcopy -i "$stage/esp" LICENSES/GPL-3.0.txt LICENSES/RustOS-GPL-2.0.txt ::
+mcopy -i "$stage/esp" LICENSES/chromium-oobe.txt installer/slint/COPYING installer/slint/assets/fonts/LICENSE.liberation ::
 mcopy -i "$stage/esp" userland/browser/welcome.html ::home.html
+sed -i '/cmdline: installed/s/$/                /' "$stage/installed.conf"
 mcopy -i "$stage/esp" "$stage/installed.conf" ::limine.conf
 fsck.fat -n "$stage/esp"
 dd if="$stage/esp" of="$stage/disk.img" bs=1M seek=34 conv=notrunc status=none
 limine bios-install "$stage/disk.img" 1
+sfdisk --verify "$stage/disk.img"
 python3 -c 'from pathlib import Path; import sys; from tools.system_update import provision_template; provision_template(Path(sys.argv[1]))' "$stage/disk.img"
+export VORYAEL_INSTALL_SHA256=$(sha256sum "$stage/disk.img" | cut -d' ' -f1)
+make -C kernel image-limine "BUILD_DIR=$stage/objects" "LIMINE_IMAGE=$stage/kernel.bin" \
+    'CARGO_BUILD_FLAGS=--locked --features installer-media,ext4-qualification'
 cat >"$stage/limine.conf" <<'MENU'
-timeout: 2
+timeout: 0
 /Voryael Installer
     protocol: limine
     kernel_path: boot():/kernel.bin
@@ -94,21 +104,13 @@ MENU
 python3 tools/installer_sources.py "$stage/installer-source.zip"
 python3 tools/make_iso.py "$stage/$output" "limine.conf=$stage/limine.conf" \
     "installer-source.zip=$stage/installer-source.zip" \
+    "rustos.txt=LICENSES/RustOS.md" \
+    "chromium-oobe.txt=LICENSES/chromium-oobe.txt" \
+    "noctalia.txt=LICENSES/Noctalia-MIT.txt" \
     "kernel.bin=$stage/kernel.bin" "disk.img=$stage/disk.img" "accounts.zip=$stage/accounts.zip" \
     "ax211.ucode=boot/firmware/iwlwifi-so-a0-gf-a0-89.ucode" "ax211.pnvm=boot/firmware/iwlwifi-so-a0-gf-a0.pnvm" \
     "iwl-license.txt=boot/firmware/LICENCE.iwlwifi_firmware" "anyos-mit.txt=LICENSES/anyOS-MIT.txt" \
     "limine-bios.sys=$limine/limine-bios.sys" "limine-bios-cd.bin=$limine/limine-bios-cd.bin" \
     "limine-uefi-cd.bin=$limine/limine-uefi-cd.bin" "limine-copying.txt=$doc/COPYING" "limine-thirdparty.txt=$doc/3RDPARTY.md"
-mv "$stage/$output" "$output"
 archive=${VORYAEL_ISO_ARCHIVE_DIR:-/mnt/data/Voryael-files/All-iso}
-mkdir -p "$archive"
-if [[ $(realpath "$archive") != "$PWD" ]]; then
-    cp "$output" "$archive/$output"
-fi
-for alias in "$base" voryael.iso; do
-    cp "$output" "$stage/$alias"
-    mv "$stage/$alias" "$alias"
-    if [[ $(realpath "$archive") != "$PWD" ]]; then
-        cp "$alias" "$archive/$alias"
-    fi
-done
+python3 tools/archive_iso.py "$stage/$output" "$archive"

@@ -24,7 +24,12 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 ESP = 69632 * 512
 ESP_SIZE = 321536 * 512
+EXT4_ROOT = 358400 * 512
+ROOT_SIZE = 16 << 20
 SIZE = 192 << 20
+MAX_SIZE = 50 << 30
+SYSTEM_MEDIA_SIZE = 24 << 20
+MAX_SYSTEM = SYSTEM_MEDIA_SIZE - 512  # VUPSYS01 occupies sector zero
 MARKER = b"VPKGST01" + bytes(472)
 EMPTY = MARKER + hashlib.sha256(MARKER).digest()
 SYSTEM_RECORD = 4029 * 512
@@ -68,7 +73,7 @@ def event(state, action):
     )[-32:]
 
 
-def fetch(url, dest, limit=8 << 20):
+def fetch(url, dest, limit=MAX_SYSTEM):
     u = urlsplit(url)
     if u.scheme != "https" or not u.hostname or u.username is not None or u.fragment:
         raise ValueError("use an explicit HTTPS URL without userinfo or fragment")
@@ -97,6 +102,34 @@ def fetch(url, dest, limit=8 << 20):
         conn.close()
 
 
+def extra_bytes(size):
+    """Whole MiB assigned to profiles. The backup GPT ends at the exact disk end."""
+    if not SIZE <= size <= MAX_SIZE or size % 512:
+        raise ValueError("unsupported installed disk size")
+    return ((size - SIZE) >> 20) << 20
+
+
+def profile_ranges(size, two_users, second_mib=None):
+    extra = extra_bytes(size)
+    second = ((extra >> 21) << 20) if two_users else 0
+    if second_mib is not None:
+        second = (second_mib - 16) << 20
+        if not 0 <= second <= extra or (not two_users and second):
+            raise ValueError("invalid private volume size")
+    split = (18 << 20) + extra - second
+    return [(2 << 20, split - (2 << 20)), (split, (16 << 20) + second)]
+
+
+def bound_ranges(size, account):
+    dual = bool(account[104])
+    split = None
+    if account[256:260] == b"SET1":
+        if account[202] != 1 + dual:
+            raise ValueError("invalid installed account count")
+        split = struct.unpack_from("<I", account, 304)[0]
+    return profile_ranges(size, dual, split)
+
+
 def layout(image):
     table = json.loads(subprocess.check_output(["sfdisk", "--json", image]))[
         "partitiontable"
@@ -113,18 +146,139 @@ def layout(image):
         + ["0FC63DAF-8483-4772-8E79-3D69D8477DE4"] * 3
         + ["C12A7328-F81F-11D2-BA4B-00A0C93EC93B"]
     )
+    with image.open("rb") as f:
+        f.seek(2048 * 512)
+        locator = f.read(512)
+    size = image.stat().st_size
+    if locator[:8] == b"VROOTEXT":
+        shift = extra_bytes(size)
+        expected[-1] = ((ESP + shift) // 512, (EXT4_ROOT - ESP) // 512)
+        expected.append(((EXT4_ROOT + shift) // 512, ROOT_SIZE // 512))
+        types.append(types[1])
+        # Root and ESP are independent of the split. Bound it before opening
+        # the root, then require the exact hash-bound account description.
+        if len(table["partitions"]) != 6:
+            raise ValueError("expected six partitions")
+        second = table["partitions"][3]["size"] // 2048
+        expected[2:4] = [(start // 512, length // 512)
+                         for start, length in profile_ranges(size, True, second)]
+    elif size != SIZE:
+        raise ValueError("unsupported legacy image size")
+    actual = [(p["start"], p["size"]) for p in table["partitions"]]
     if (
-        image.stat().st_size != SIZE
-        or table["label"] != "gpt"
+        table["label"] != "gpt"
         or table["sectorsize"] != 512
         or [p["type"].upper() for p in table["partitions"]] != types
-        or [(p["start"], p["size"]) for p in table["partitions"]] != expected
+        or actual != expected
     ):
         raise ValueError("unsupported installed GPT layout")
     with image.open("rb") as f:
-        f.seek(2048 * 512)
-        if f.read(8) != b"VACCOUNT":
+        if locator[:8] == b"VROOTEXT":
+            with tempfile.TemporaryDirectory(dir=image.parent) as tmp:
+                root = Path(tmp) / "system.ext4"
+                account = read_root(f, locator, root)
+                if actual[2:4] != [(start // 512, length // 512)
+                                   for start, length in bound_ranges(size, account)]:
+                    raise ValueError("profile partition split does not match accounts")
+                return (locator, digest(root), check_profiles(f, account, image.parent))
+        if locator[:8] != b"VACCOUNT":
             raise ValueError("installed accounts required")
+        return None
+
+
+def read_root(disk, locator, copy):
+    """Extract and inspect only a stopped system partition, never the active disk."""
+    disk.seek(EXT4_ROOT + extra_bytes(os.fstat(disk.fileno()).st_size))
+    data = disk.read(ROOT_SIZE)
+    uuid = locator[8:24]
+    sb = data[1024:2048]
+    if (len(data) != ROOT_SIZE or locator[:8] != b"VROOTEXT" or any(locator[56:])
+            or uuid == bytes(16) or sb[104:120] != uuid
+            or sb[120:136].rstrip(b"\0") != b"VoryaelRoot"
+            or not valid_header(sb)):
+        raise ValueError("ext4 system identity, geometry or clean state mismatch")
+    with copy.open("xb") as f:
+        f.write(data)
+    subprocess.run(["e2fsck", "-fn", copy], check=True, stdout=subprocess.PIPE)
+    info = subprocess.check_output(["debugfs", "-R", "stat /etc/accounts", copy],
+                                   env=dict(os.environ, LC_ALL="C"), text=True)
+    if (not re.search(r"Type:\s+regular\s+Mode:\s+0600\b", info)
+            or not re.search(r"User:\s+0\s+Group:\s+0\b.*Size:\s+512\b", info)
+            or not re.search(r"Links:\s+1\b", info)):
+        raise ValueError("invalid system account file")
+    account = subprocess.check_output(["debugfs", "-R", "cat /etc/accounts", copy])
+    if (len(account) != 512 or account[:8] != b"VACCEXT4" or account[240:256] != uuid
+            or hashlib.sha256(account).digest() != locator[24:56]):
+        raise ValueError("system account binding mismatch")
+    return account
+
+
+def valid_header(sb, size=ROOT_SIZE):
+    blocks = size // 4096
+    groups = (blocks + 32767) // 32768
+    ipg = (blocks if blocks <= 8192 else 8192 if groups == 1
+           else min(3072, 8192 // groups // 16 * 16))
+    return (sb[56:60] == b"\x53\xef\x01\x00"
+            and struct.unpack_from("<II", sb, 0) == (ipg * groups, blocks)
+            and struct.unpack_from("<III", sb, 32) == (32768, 32768, ipg)
+            and struct.unpack_from("<I", sb, 336)[0] == 0
+            and struct.unpack_from("<I", sb, 24)[0] == 2
+            and struct.unpack_from("<H", sb, 88)[0] == 256
+            and struct.unpack_from("<III", sb, 92) == (4, 0xc2, 0x403)
+            and struct.unpack_from("<I", sb, 224)[0] == 8)
+
+
+def copy_profile(disk, start, size, copy, fingerprint=None):
+    """Stream a bounded partition, including holes in its fingerprint."""
+    disk.seek(start)
+    with copy.open("wb") as out:
+        for pos in range(0, size, 1 << 20):
+            data = disk.read(1 << 20)
+            if len(data) != 1 << 20:
+                raise ValueError("short profile partition")
+            if fingerprint is not None:
+                fingerprint.update(data)
+            if pos == 0:
+                sb = data[1024:2048]
+            if data.count(0) != len(data):
+                out.seek(pos)
+                out.write(data)
+        out.truncate(size)
+    return sb
+
+
+def check_profiles(disk, account, parent):
+    """A boot update must preserve the exact, clean account trees it was staged against."""
+    seen = {account[240:256]}
+    fingerprint = hashlib.sha256(account)
+    with tempfile.TemporaryDirectory(dir=parent) as tmp:
+        ranges = bound_ranges(os.fstat(disk.fileno()).st_size, account)
+        for slot, (start, size) in enumerate(ranges):
+            uuid = account[208 + 16 * slot : 224 + 16 * slot]
+            if slot == 1 and not account[104]:
+                disk.seek(start)
+                data = disk.read(size)
+                fingerprint.update(data)
+                if uuid != bytes(16) or data != bytes(size):
+                    raise ValueError("unexpected data in unused profile")
+                continue
+            if not 1 <= account[8 + 96 * slot] <= 24 or uuid in seen or uuid == bytes(16):
+                raise ValueError("invalid ext4 account identity")
+            seen.add(uuid)
+            copy = Path(tmp) / "account.ext4"
+            sb = copy_profile(disk, start, size, copy, fingerprint)
+            if sb[104:120] != uuid or not valid_header(sb, size):
+                raise ValueError("ext4 profile identity, features or clean state mismatch")
+            # Only pass a private partition-sized file to offline tools. Never
+            # perform recovery on the enrolled disk as part of a boot update.
+            subprocess.run(["e2fsck", "-fn", copy], check=True, stdout=subprocess.PIPE)
+            info = subprocess.check_output(["debugfs", "-R", "stat /profile", copy],
+                                           env=dict(os.environ, LC_ALL="C"), text=True)
+            uid = 1000 + slot
+            if (not re.search(r"Type:\s+directory\s+Mode:\s+0700\b", info)
+                    or not re.search(fr"User:\s+{uid}\s+Group:\s+{uid}\b", info)):
+                raise ValueError("invalid ext4 profile root")
+    return fingerprint.digest()
 
 
 def init_store(image):
@@ -228,7 +382,50 @@ def firmware_args(mode, work):
     ]
 
 
-def trial(image, mode, timeout=60):
+def trial_drive(image, snapshot=False):
+    """Recreate the installed PCI route without accepting arbitrary QEMU options."""
+    with image.open("rb") as src:
+        src.seek(2048 * 512)
+        size = EXT4_ROOT - ESP if src.read(8) == b"VROOTEXT" else ESP_SIZE
+        src.seek(ESP + extra_bytes(image.stat().st_size))
+        with tempfile.TemporaryDirectory(dir=image.parent) as tmp:
+            esp = Path(tmp) / "esp"
+            with esp.open("xb") as dst:
+                for _ in range(size >> 20):
+                    dst.write(src.read(1 << 20))
+            if esp.stat().st_size != size:
+                raise ValueError("short trial ESP")
+            with subprocess.Popen(["mtype", "-i", esp, "::limine.conf"], stdout=subprocess.PIPE) as p:
+                menu = p.stdout.read(8193)
+                if len(menu) > 8192:
+                    p.kill()
+                    raise ValueError("oversized boot configuration")
+            if p.returncode:
+                raise ValueError("missing trial boot configuration")
+    routes = set()
+    for line in menu.splitlines():
+        if line.strip().startswith(b"cmdline:"):
+            choices = [word[5:] for word in line.split() if word.startswith(b"disk=")]
+            if len(choices) > 1:
+                raise ValueError("duplicate boot target")
+            routes.add(choices[0] if choices else b"ata")
+    if len(routes) != 1:
+        raise ValueError("ambiguous boot target")
+    route = routes.pop()
+    drive = f"file={str(image).replace(',', ',,')},format=raw" + (",snapshot=on" if snapshot else "")
+    if route == b"ata":
+        return ["-drive", drive + ",if=ide,index=0"]
+    match = re.fullmatch(rb"(nvme|ahci)@00:([01][0-9a-f])\.0/([01])", route)
+    if not match or int(match[2], 16) < 3 or (match[1] == b"nvme") != (match[3] == b"1"):
+        raise ValueError("trial requires a supported PCI disk on bus zero, function zero")
+    addr = "0x" + match[2].decode("ascii")
+    args = ["-drive", drive + ",if=none,id=system", "-device"]
+    if match[1] == b"nvme":
+        return args + [f"nvme,drive=system,serial=trial01,addr={addr}"]
+    return args + [f"ich9-ahci,id=sata,addr={addr}", "-device", "ide-hd,drive=system,bus=sata.0"]
+
+
+def trial(image, mode, timeout=90):
     args = [
         "qemu-system-x86_64",
         "-m",
@@ -244,8 +441,7 @@ def trial(image, mode, timeout=60):
         "-no-reboot",
         "-serial",
         "stdio",
-        "-drive",
-        f"file={image},if=ide,index=0,format=raw,snapshot=on",
+        *trial_drive(image, snapshot=True),
         "-boot",
         "c",
     ]
@@ -283,10 +479,11 @@ def locked_image(path):
     fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size != SIZE:
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
             raise ValueError(
-                "one explicitly selected unaliased 192 MiB regular image required"
+                "one explicitly selected unaliased regular image required"
             )
+        extra_bytes(st.st_size)
         fcntl.fcntl(
             fd,
             fcntl.F_OFD_SETLK,
@@ -300,7 +497,7 @@ def locked_image(path):
 def prepare(image, home, state, source, rollback):
     if "pending" in state:
         raise ValueError("cancel or complete the pending transaction")
-    layout(image)
+    profiles = layout(image)
     record = system_record(image)
     if record and any(
         record[k] != state[k] for k in ("sequence", "epoch", "root", "active")
@@ -325,7 +522,7 @@ def prepare(image, home, state, source, rollback):
                 fetch(source, bundle)
             else:
                 src = Path(source)
-                if not src.is_file() or src.stat().st_size > 8 << 20:
+                if not src.is_file() or src.stat().st_size > MAX_SYSTEM:
                     raise ValueError("expected bounded regular bundle")
                 shutil.copyfile(src, bundle)
             seq, epoch, expires, notes = verify_bundle(
@@ -343,11 +540,13 @@ def prepare(image, home, state, source, rollback):
         record_candidate(candidate, state, seq, epoch, active, notes)
         # Bound host FAT tools to this partition, including on corrupt input.
         spec = work / "esp"
+        esp_size = EXT4_ROOT - ESP if profiles is not None else ESP_SIZE
+        esp_start = ESP + extra_bytes(image.stat().st_size)
         with candidate.open("rb") as src, spec.open("xb") as dst:
-            src.seek(ESP)
-            for _ in range(ESP_SIZE // (64 * 1024)):
+            src.seek(esp_start)
+            for _ in range(esp_size // (64 * 1024)):
                 dst.write(src.read(64 * 1024))
-        if spec.stat().st_size != ESP_SIZE:
+        if spec.stat().st_size != esp_size:
             raise ValueError("short ESP")
         subprocess.run(["fsck.fat", "-n", spec], check=True)
         old = work / "previous"
@@ -371,11 +570,13 @@ def prepare(image, home, state, source, rollback):
             if check.read_bytes() != part:
                 raise ValueError("candidate readback failed")
         subprocess.run(["fsck.fat", "-n", spec], check=True)
-        if spec.stat().st_size != ESP_SIZE:
+        if spec.stat().st_size != esp_size:
             raise ValueError("unexpected ESP length")
         with spec.open("rb") as src, candidate.open("r+b") as dst:
-            dst.seek(ESP)
+            dst.seek(esp_start)
             shutil.copyfileobj(src, dst)
+        if profiles is not None and layout(candidate) != profiles:
+            raise ValueError("boot update changed ext4 account data")
         old.write_bytes(
             b"VORYIMG1"
             + struct.pack("<I", len(previous_files[0]))
@@ -423,7 +624,7 @@ def finalize(home, state):
 def interactive_review(home, state, display=None, qmp=None, serial=None):
     p = state["pending"]
     bundle = home / "system.vup"
-    if not p.get("bundle") or digest(bundle) != p["bundle"]:
+    if not p.get("bundle") or bundle.stat().st_size > MAX_SYSTEM or digest(bundle) != p["bundle"]:
         raise ValueError("interactive review requires the staged signed bundle")
     with tempfile.TemporaryDirectory(dir=home) as tmp:
         work = Path(tmp)
@@ -446,7 +647,8 @@ def interactive_review(home, state, display=None, qmp=None, serial=None):
                 f.seek(512)
                 with bundle.open("rb") as src:
                     shutil.copyfileobj(src, f)
-                f.truncate(16 << 20)
+                # Keep smaller candidates reviewable by the earlier kernel.
+                f.truncate(16 << 20 if f.tell() <= 16 << 20 else SYSTEM_MEDIA_SIZE)
             print(
                 "Log in as the first account, then open Settings → Updater.", flush=True
             )
@@ -460,8 +662,7 @@ def interactive_review(home, state, display=None, qmp=None, serial=None):
                 "none",
                 "-boot",
                 "c",
-                "-drive",
-                f"if=ide,index=0,file={image},format=raw",
+                *trial_drive(image),
                 "-device",
                 "qemu-xhci,id=x",
                 "-drive",

@@ -1,6 +1,6 @@
-//! Native ABI threads share one address space. All switches occur at CPL3
-//! trap boundaries on the boot CPU; no kernel stack or lock migrates.
-use super::{native_finish, rdmsr, stack_address, wrmsr, Space, DEADLINE, NX, PAGE};
+//! Native ABI threads share one address space. The BSP chooses the next
+//! thread and its allowed CPUs at a trap; no kernel stack or lock migrates.
+use super::{native_finish, rdmsr, stack_address, wrmsr, Space, ThreadContext, DEADLINE, NX, PAGE};
 use crate::{interrupt::UserFrame, timer};
 use core::arch::asm;
 use core::ptr::addr_of_mut;
@@ -13,25 +13,18 @@ const FS_BASE: u32 = 0xc0000100;
 enum State {
     Free,
     Runnable,
-    Wait { address: u64, until: u64 },
+    Wait { until: u64 },
     #[cfg(feature = "native-run")]
-    Network { interests: u16, address: u64, until: u64 },
+    Network { interests: u16, until: u64 },
     Joining { id: u64, result_ptr: u64 },
     Finished(u64),
 }
 
 #[derive(Clone, Copy)]
-struct Context {
-    frame: UserFrame,
-    fx: [u8; 512],
-    fs: u64,
-}
-
-#[derive(Clone, Copy)]
 struct Thread {
     state: State,
-    context: Option<Context>,
     id: u64,
+    affinity: u32,
     detached: bool,
     // [guard, guard+PAGE) is unmapped. No userspace stack is used by exit.
     guard: u64,
@@ -41,16 +34,25 @@ struct Thread {
 }
 
 const FREE: Thread = Thread {
-    state: State::Free, context: None, id: 0, detached: false, guard: 0, top: 0, stack_end: 0,
+    state: State::Free, id: 0, affinity: 1, detached: false, guard: 0, top: 0, stack_end: 0,
 };
 
 struct Group {
     threads: [Thread; COUNT],
+    contexts: [ThreadContext; COUNT],
     current: usize,
     last_id: u64,
+    queue: crate::scheduler::Queue<COUNT>,
+    waiters: crate::wait::Waiters<COUNT>,
+    ready: u32,
+    timed: u32,
 }
 
-static mut GROUP: Group = Group { threads: [FREE; COUNT], current: 0, last_id: 0 };
+static mut GROUP: Group = Group {
+    threads: [FREE; COUNT], contexts: [ThreadContext::EMPTY; COUNT],
+    current: 0, last_id: 0, queue: crate::scheduler::Queue::new(),
+    waiters: crate::wait::Waiters::new(), ready: 0, timed: 0,
+};
 
 // Only called from the loader with no app running, or from the native trap
 // handler with interrupts masked. Kernel-mode IRQs do not access the group.
@@ -59,11 +61,30 @@ fn group() -> &'static mut Group { unsafe { &mut *addr_of_mut!(GROUP) } }
 pub(super) fn init(initial_sp: u64) {
     let g = group();
     g.threads.fill(FREE);
+    g.contexts.fill(ThreadContext::EMPTY);
     g.current = 0;
     g.last_id = 1;
+    g.queue = crate::scheduler::Queue::new();
+    g.waiters = crate::wait::Waiters::new();
+    g.ready = 1;
+    g.timed = 0;
     g.threads[0] = Thread {
-        state: State::Runnable, id: 1, detached: true, stack_end: initial_sp + 8, ..FREE
+        state: State::Runnable, id: 1, affinity: crate::smp::online_mask(),
+        detached: true, stack_end: initial_sp + 8, ..FREE
     };
+}
+
+pub(super) fn affinity() -> u32 {
+    let g = group();
+    g.threads[g.current].affinity
+}
+
+/// Queue clock belongs to the BSP even when a borrowed CPL3 slice runs on
+/// an AP. Do not compare timestamps taken by different CPUs.
+pub(super) fn account(entering: bool) {
+    let queue = &mut group().queue;
+    let now = crate::task::timestamp();
+    if entering { queue.resume(now); } else { queue.pause(now); }
 }
 
 pub(super) fn stack_floor() -> u64 {
@@ -84,15 +105,26 @@ impl Space {
     }
 
     fn release_stack(&mut self, guard: u64, top: u64) {
-        for addr in (guard + PAGE_SIZE..top).step_by(PAGE) {
-            self.ptes[Space::index(addr).unwrap()] = 0;
-            unsafe { asm!("invlpg [{}]", in(reg) addr, options(nostack)) };
+        let first = Space::index(guard + PAGE_SIZE).unwrap();
+        let last = Space::index(top - 1).unwrap();
+        self.ptes[first..=last].fill(0);
+        if last - first < 31 {
+            for addr in (guard + PAGE_SIZE..top).step_by(PAGE) {
+                unsafe { asm!("invlpg [{}]", in(reg) addr, options(nostack)) };
+            }
         }
+        self.window.retire(first..last+1);
     }
 }
 
 impl Group {
-    fn spawn(&mut self, space: &mut Space, user: &UserFrame, fx: &[u8; 512]) -> i64 {
+    fn state(&mut self, i: usize, state: State) {
+        self.threads[i].state = state;
+        self.ready = (self.ready & !(1 << i)) | (u32::from(state == State::Runnable) << i);
+        self.timed = (self.timed & !(1 << i)) | (u32::from(matches!(state, State::Wait { .. })) << i);
+    }
+
+    fn spawn(&mut self, space: &mut Space, user: &UserFrame, fx: &crate::cpu::State) -> i64 {
         let (entry, arg, size) = (user.regs.rdi, user.regs.rsi, user.regs.rdx);
         if !Space::index(entry).is_some_and(|i| space.ptes[i] & (NX | 5) == 5) {
             return -14;
@@ -119,19 +151,21 @@ impl Group {
                 }
             }
         };
-        for addr in (guard + PAGE_SIZE..top).step_by(PAGE) {
-            space.map(addr, true, false).expect("reserved native thread stack");
-            unsafe { asm!("invlpg [{}]", in(reg) addr, options(nostack)) };
-        }
+        let first = Space::index(guard + PAGE_SIZE).unwrap();
+        let last = Space::index(top - 1).unwrap();
+        if space.fresh_writable(first..last+1).is_err() { return -12; }
         let (sp, fs) = space.init_thread_tls(top).expect("reserved native TLS");
         let mut frame = *user;
         frame.sp = sp;
         frame.regs.rip = entry;
         frame.regs.rdi = arg;
         frame.regs.rflags = 0x202;
+        self.queue.reset(slot);
+        self.contexts[slot].save(&frame, fx, fs);
+        self.ready |= 1 << slot;
         self.threads[slot] = Thread {
-            state: State::Runnable, context: Some(Context { frame, fx: *fx, fs }),
-            id, guard, top, stack_end: sp + 8, detached: false,
+            state: State::Runnable,
+            id, affinity: self.threads[self.current].affinity, guard, top, stack_end: sp + 8, detached: false,
         };
         self.last_id = id;
         id as i64
@@ -140,16 +174,18 @@ impl Group {
     fn finish(&mut self, space: &mut Space, value: u64) {
         let current = self.threads[self.current];
         if current.guard != 0 { space.release_stack(current.guard, current.top); }
-        let waiter = self.threads.iter_mut().find(|t| matches!(t.state, State::Joining { id, .. } if id == current.id));
+        let waiter = self.threads.iter().position(|t| matches!(t.state, State::Joining { id, .. } if id == current.id));
         let reap = current.detached || waiter.is_some();
-        if let Some(waiter) = waiter {
+        if let Some(i) = waiter {
+            let waiter = &mut self.threads[i];
             if let State::Joining { result_ptr, .. } = waiter.state {
                 if result_ptr != 0 && space.write(result_ptr, &value.to_ne_bytes()).is_err() {
-                    waiter.context.as_mut().unwrap().frame.regs.rax = -14i64 as u64;
+                    self.contexts[i].stopped().regs.rax = -14i64 as u64;
                 }
             }
-            waiter.state = State::Runnable;
+            self.state(i, State::Runnable);
         }
+        self.ready &= !(1 << self.current);
         self.threads[self.current] = if reap { FREE } else {
             Thread { state: State::Finished(value), id: current.id, ..FREE }
         };
@@ -168,7 +204,16 @@ impl Group {
         }
         else if detach { self.threads[i].detached = true; }
         else if i == self.current { return -35; }
-        else { self.threads[self.current].state = State::Joining { id, result_ptr }; }
+        else {
+            // Reject indirect join cycles as well as a self-join.
+            let mut cursor = i;
+            while let State::Joining { id: target, .. } = self.threads[cursor].state {
+                if target == self.threads[self.current].id { return -35; }
+                let Some(next) = self.threads.iter().position(|t| t.id == target) else { return -3 };
+                cursor = next;
+            }
+            self.state(self.current, State::Joining { id, result_ptr });
+        }
         0
     }
 
@@ -184,34 +229,36 @@ impl Group {
     }
 
     fn expire(&mut self, user: &mut UserFrame, now: u64) {
-        for (i, t) in self.threads.iter_mut().enumerate() {
-            if matches!(t.state, State::Wait { until, .. } if until <= now) {
-                t.state = State::Runnable;
-                let frame = if i == self.current { &mut *user } else { &mut t.context.as_mut().unwrap().frame };
+        let mut timed = self.timed;
+        while timed != 0 {
+            let i = timed.trailing_zeros() as usize;
+            timed &= timed - 1;
+            if matches!(self.threads[i].state, State::Wait { until, .. } if until <= now) {
+                self.waiters.remove(i);
+                self.state(i, State::Runnable);
+                let frame = if i == self.current { &mut *user } else { self.contexts[i].stopped() };
                 frame.regs.rax = -110i64 as u64;
             }
         }
     }
 
-    fn next_runnable(&self) -> Option<usize> {
-        (1..=COUNT).map(|n| (self.current + n) % COUNT)
-            .find(|&i| self.threads[i].state == State::Runnable)
+    fn next_runnable(&mut self) -> Option<usize> {
+        debug_assert_eq!(self.ready, self.threads.iter().enumerate().fold(0, |mask, (i, t)| {
+            mask | (u32::from(t.state == State::Runnable) << i)
+        }));
+        self.queue.pick_at(self.current, self.ready, crate::task::timestamp())
     }
 
-    fn select(&mut self, i: usize, user: &mut UserFrame, fx: &mut [u8; 512], fs: u64) -> u64 {
+    fn select(&mut self, i: usize, user: &mut UserFrame, fx: &mut crate::cpu::State, fs: u64) -> u64 {
         if i == self.current { return fs; }
-        let old = &mut self.threads[self.current];
-        if !matches!(old.state, State::Free | State::Finished(_)) {
-            old.context = Some(Context { frame: *user, fx: *fx, fs });
+        if !matches!(self.threads[self.current].state, State::Free | State::Finished(_)) {
+            self.contexts[self.current].save(user, fx, fs);
         }
-        let ctx = self.threads[i].context.take().unwrap();
-        *user = ctx.frame;
-        *fx = ctx.fx;
         self.current = i;
-        ctx.fs
+        self.contexts[i].restore(user, fx)
     }
 
-    fn switch(&mut self, user: &mut UserFrame, fx: &mut [u8; 512]) {
+    fn switch(&mut self, user: &mut UserFrame, fx: &mut crate::cpu::State) {
         loop {
             let now = timer::ticks();
             if now >= unsafe { DEADLINE } { unsafe { native_finish(512) }; }
@@ -231,10 +278,10 @@ impl Group {
     }
 }
 
-pub(super) fn schedule(user: &mut UserFrame, fx: &mut [u8; 512]) { group().switch(user, fx); }
+pub(super) fn schedule(user: &mut UserFrame, fx: &mut crate::cpu::State) { group().switch(user, fx); }
 
 #[cfg(feature = "native-run")]
-pub(super) fn wait_network(space: &Space, user: &mut UserFrame, fx: &mut [u8; 512]) {
+pub(super) fn wait_network(space: &Space, user: &mut UserFrame, fx: &mut crate::cpu::State) {
     let f = &mut user.regs;
     let Ok(interests) = u16::try_from(f.rdi) else { f.rax = -22i64 as u64; return };
     if f.rdx != 0 {
@@ -243,7 +290,8 @@ pub(super) fn wait_network(space: &Space, user: &mut UserFrame, fx: &mut [u8; 51
         if word != (f.r10 as u32).to_ne_bytes() { f.rax = -11i64 as u64; return; }
     }
     let g = group();
-    g.threads[g.current].state = State::Network { interests, until: f.rsi, address: f.rdx };
+    if f.rdx != 0 { g.waiters.park(g.current, f.rdx); }
+    g.state(g.current, State::Network { interests, until: f.rsi });
     // wake_u32 may wake this thread before any descriptor is ready.
     f.rax = -11i64 as u64;
     super::pause(fx);
@@ -252,7 +300,7 @@ pub(super) fn wait_network(space: &Space, user: &mut UserFrame, fx: &mut [u8; 51
 /// Poll sleeping network workers after the broker has serviced the NIC. At
 /// this point FS belongs to the kernel; only change the app's saved FS.
 #[cfg(feature = "native-run")]
-pub(super) fn resume_network(user: &mut UserFrame, fx: &mut [u8; 512],
+pub(super) fn resume_network(user: &mut UserFrame, fx: &mut crate::cpu::State,
                              streams: &crate::net::streams::Streams) -> bool {
     let g = group();
     let now = timer::ticks();
@@ -261,9 +309,11 @@ pub(super) fn resume_network(user: &mut UserFrame, fx: &mut [u8; 512],
         let State::Network { interests, until, .. } = thread.state else { continue };
         let result = streams.events(interests);
         if result == 0 && now < until { continue; }
-        let frame = if i == g.current { &mut *user } else { &mut thread.context.as_mut().unwrap().frame };
+        g.waiters.remove(i);
+        let frame = if i == g.current { &mut *user } else { g.contexts[i].stopped() };
         frame.regs.rax = result as u64;
         thread.state = State::Runnable;
+        g.ready |= 1 << i;
     }
     let Some(i) = g.next_runnable() else { return false };
     let fs = g.select(i, user, fx, super::USER_FS.load(super::Ordering::Relaxed));
@@ -271,7 +321,7 @@ pub(super) fn resume_network(user: &mut UserFrame, fx: &mut [u8; 512],
     true
 }
 
-pub(super) fn dispatch(space: &mut Space, user: &mut UserFrame, fx: &mut [u8; 512]) {
+pub(super) fn dispatch(space: &mut Space, user: &mut UserFrame, fx: &mut crate::cpu::State) {
     let g = group();
     let f = user.regs;
     let result = match f.rax {
@@ -280,13 +330,22 @@ pub(super) fn dispatch(space: &mut Space, user: &mut UserFrame, fx: &mut [u8; 51
         22 | 23 | 28 => g.join_or_detach(space, f.rdi, f.rax == 23, if f.rax == 28 { f.rsi } else { 0 }),
         24 => g.threads[g.current].id as i64,
         29 => g.stack_info(space, f.rdi, f.rsi),
+        84 => u32::try_from(f.rdi).ok().and_then(|w| g.queue.weight(g.current, w))
+            .map_or(-22, i64::from),
+        85 => g.queue.slices(g.current).min(i64::MAX as u64) as i64,
+        97 => g.threads[g.current].affinity.into(),
+        98 => match crate::smp::affinity(f.rdi) {
+            Ok(mask) => { g.threads[g.current].affinity = mask; 0 }
+            Err(e) => e,
+        },
         25 => 0, // yield
         26 => {
             if f.rdi % 4 != 0 { -22 }
             else if let Some(value) = space.data(f.rdi, 4) {
                 if value != (f.rsi as u32).to_ne_bytes() { -11 }
                 else {
-                    g.threads[g.current].state = State::Wait { address: f.rdi, until: f.rdx };
+                    g.waiters.park(g.current, f.rdi);
+                    g.state(g.current, State::Wait { until: f.rdx });
                     0
                 }
             } else { -14 }
@@ -294,17 +353,13 @@ pub(super) fn dispatch(space: &mut Space, user: &mut UserFrame, fx: &mut [u8; 51
         27 => {
             if f.rdi % 4 != 0 || !space.valid(f.rdi, 4, false) { -14 }
             else {
-                let mut woke = 0;
-                for t in g.threads.iter_mut().filter(|t| match t.state {
-                    State::Wait {address, ..} => address == f.rdi,
-                    #[cfg(feature = "native-run")]
-                    State::Network {address, ..} => address == f.rdi,
-                    _ => false,
-                }).take(f.rsi as usize) {
-                    t.state = State::Runnable;
-                    woke += 1;
+                let ready = g.waiters.wake(f.rdi, f.rsi as usize);
+                let mut wake = ready;
+                while wake != 0 {
+                    g.state(wake.trailing_zeros() as usize, State::Runnable);
+                    wake &= wake - 1;
                 }
-                woke
+                ready.count_ones() as i64
             }
         }
         _ => -38,

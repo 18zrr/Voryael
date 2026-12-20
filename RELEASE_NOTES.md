@@ -1,4 +1,107 @@
-# Voryael v0.6.0 — Eclipse
+# Voryael v0.7.0 — Pulsar
+
+[Download the installer, Live ISO and checksums](https://github.com/18zrr/Voryael/releases/tag/v0.7.0).
+See the [ext4 installer record](docs/filesystem-overhaul-progress.md#pulsar-kernel-media)
+for the current ISO checksum and the [desktop engineering log](docs/visual-overhaul-progress.md)
+for the desktop baseline, current results and remaining work.
+
+### System requirements
+
+Use an x86_64 CPU with RDRAND, 1 GiB RAM for installation, BIOS or UEFI,
+a linear framebuffer, keyboard and mouse. Networking is optional. The
+installer needs a **blank 192 MiB–50 GiB disk** with 512-byte logical
+sectors. Supported targets are ATA primary master, Intel ICH9 AHCI port 0
+or a single NVMe controller with namespace 1.
+
+**Recommended QEMU setup:** 4 vCPUs (`-cpu max`), 2 GiB RAM, an 8 GiB
+ATA disk, SeaBIOS, VGA and optional E1000 networking. Earlier UEFI disk
+images booted with 512 MiB; the current kernel has not been qualified at
+that size. Physical hardware remains unverified.
+
+### Release highlights
+
+- [DONE] The [Pulsar kernel](docs/overhaul-progress.md#pulsar-kernel-checkpoints)
+  brought up all 32 requested QEMU CPUs. Independent pipeline stages can
+  run concurrently. Added weighted preemption, thread affinity, guarded
+  CPU entry, reclaimable anonymous memory, service copy-on-write and
+  cancellable profile reads. Applications keep ABI v1.
+- [DONE] Protected kernel mappings, corrected PIT delivery, enabled
+  earlier device interrupt routing and batched ext4 and NVMe reads.
+  Virtual PIIX3 controllers can combine pairs of ATA words on writes.
+  `kstats`, `devices` and `acpi` expose runtime diagnostics. Fatal reports
+  support an optional operator-provisioned VM journal.
+- [DONE] Split the physical frame allocator into independently locked
+  banks to fix a 32-vCPU worker timeout under heavy host contention.
+  Each CPU can still allocate from the full pool.
+- [DONE] File previews and MAC address digits now appear on the active
+  system console. Graphical sessions avoid scrolling the unused VGA
+  text buffer. Direct PVH retains the VGA console.
+- [PARTIAL] Shared-root threads run one at a time. The ELF compatibility
+  subset adds polling, clocks, waits and signals. Intel VT-d translation
+  is qualified only on a restricted QEMU Q35 configuration.
+
+- [DONE] QEMU VirtIO-Net, E1000 and E1000e now share native per-interface
+  DHCP, routing, static IPv4, link recovery and diagnostics. Browser passed
+  external HTTP and certificate-verified HTTPS on all three.
+- [PARTIAL] [Intel Gen3 networking](docs/wifi.md) includes the RustOS
+  station and firmware port, offline firmware, open/WPA2/WPA3 controls,
+  private encrypted profiles and optional first-user transfer. Physical
+  association and traffic remain unverified. Firmware-inclusive system
+  updates can use the larger 24 MiB review medium.
+- [DONE] [Settings → Dock](docs/desktop_manual.md#dock) adds live layout,
+  appearance, animation, behavior and pin editing with rollback. Reorder
+  by dragging, manage a pin in Launchpad, or use F6 and Space. Open
+  additional Explorer windows with middle-click and cycle the group.
+  Profiles migrate to ZP9 when needed. The [source review](LICENSES/desktop-review.md)
+  documents the native Noctalia port and Latte-inspired motion.
+- [PARTIAL] The dock reflects native windows, modal surface commits and
+  notifications. Browser supports live previews. Other window cards use
+  geometry. Effects remain software composed.
+
+- [PARTIAL] Advanced Afterglow: six palettes, custom RGB roles, DejaVu
+  weights, configurable materials and motion, optional second panel,
+  three widget slots, corner placement, launcher categories, source
+  notification controls, compact Control Center, calendar, graphical disk map
+  and revised login, lock and native application surfaces. Added scoped
+  Settings search, four system-shell tabs and cancellable Explorer batches.
+  Fixed the dock clock straddling a mixed-scale display boundary. Horizontal
+  shell controls use one output; snapped windows use their destination.
+
+- [WIP] Standalone installer and separate first-run setup, using a
+  [pinned subset of Chromium OOBE](installer/slint/README.md) with native
+  Rust services and Slint software rendering. Try Voryael uses temporary
+  RAM storage. Setup starts Ethernet automatically and can proceed offline.
+- New first-run passwords accept 4–16 printable ASCII characters. Setup
+  retries invalid lengths and mismatched confirmations. Existing accounts
+  retain their original passwords.
+
+- [WIP] Added a native Rust ext4/JBD2 driver, read-only inspection of clean
+  journaled media, a qualification system root and private profiles, and
+  copy-only migration of stock v5 images.
+  The local installer accepts blank ATA primary masters, a single NVMe
+  controller (namespace 1) or ICH9 AHCI port 0 from 192 MiB through 50 GiB.
+  Additional space goes to one profile or is split between two. Review
+  the planned sizes before typing `ERASE`. Existing partitions are refused.
+
+- Added scrollable columns, workspace names and overview, per-app rules,
+  pinned floating windows and contact-based VirtIO gestures.
+- Added four-edge panel placement, launcher order, hiding, built-in widgets,
+  appearance previews, shortcut conflicts, theme slots and icon packs.
+- Added bounded glass caching, window masks, configurable springs, Ultra,
+  keyboard quick actions and opt-in Search history.
+- Added a VirGL scaling presenter. Scene composition remains on the CPU.
+  Installed lock clears temporary UI state and revokes secondary scanout.
+- Rebuilt the installer and installed payload as Pulsar. ISO deployment
+  verifies both destinations and retains differing development images.
+
+[DONE] Local QEMU BIOS and UEFI installations passed, including disk-only
+first run, login, private profiles and Browser. OVMF covered primary ATA,
+NVMe namespace 1 and ICH9 AHCI port 0. See the [setup screenshots](docs/visual-overhaul-progress.md#standalone-setup-and-first-run)
+and [desktop gallery](docs/visual-overhaul-progress.md#pulsar-screenshots).
+[PARTIAL] Physical input and graphics verification, independent output
+workspaces and sustained frame pacing remain open.
+
+## Voryael v0.6.0 — Eclipse
 
 Published release; the previous release is ZenithOS v0.5.0 — Nebula.
 Downloads and SHA-256 sums are on the

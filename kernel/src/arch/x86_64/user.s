@@ -1,51 +1,17 @@
-# Single-CPU CPL3 bring-up path, only linked with the native-run feature.
-.section .data
-.balign 16
-.Lgdt:
-    .quad 0, 0x00af9a000000ffff, 0x00cf92000000ffff
-    .quad 0x00cff2000000ffff, 0x00affa000000ffff
-.Ltss_desc:
-    .quad 0,0
-.Lgdtr:
-    .word 55
-    .quad .Lgdt
-.balign 16
-.Ltss:
-    .long 0
-    .quad .Lkstack_top              # RSP0
-    .zero 90
-    .word 104                       # no I/O permission bitmap
-.section .bss
-.balign 16
-    .skip 65536
-.Lkstack_top:
-.Lsaved_rsp: .quad 0
-.Lsaved_cr3: .quad 0
-.Luser_rsp: .quad 0
-.balign 16
-.Lkernel_fx: .skip 512
-.section .data
-.balign 16
+# Offsets are those of cpu::Local. GS always addresses this CPU while in
+# kernel Rust; IA32_KERNEL_GS_BASE holds it while user code runs.
+.section .rodata
+.balign 64
 .Lclean_fx:
     .word 0x037f
     .zero 22
     .long 0x1f80
-    .zero 484
+    .zero 804
 
 .section .text
 .global native_gdt
 native_gdt:
-    lea .Ltss(%rip), %rax
-    lea .Ltss_desc(%rip), %rdx
-    movw $103, (%rdx)
-    movw %ax, 2(%rdx)
-    shr $16, %rax
-    movb %al, 4(%rdx)
-    movb $0x89, 5(%rdx)
-    movb %ah, 7(%rdx)
-    shr $16, %rax
-    movl %eax, 8(%rdx)
-    lgdt .Lgdtr(%rip)
+    lgdt (%rdi)
     pushq $8
     lea .Lnew_cs(%rip), %rax
     push %rax
@@ -57,39 +23,62 @@ native_gdt:
     mov %eax, %ss
     mov $0x28, %eax
     ltr %ax
-    movw $8, limine_cs(%rip)
     ret
 
 .global native_enter
-native_enter:                       # (rip, rsp, cr3); kernel has IF masked
+native_enter:                       # (rip, rsp, cr3, resume, remote); IF masked
     push %rbp
     push %rbx
     push %r12
     push %r13
     push %r14
     push %r15
-    mov %rsp, .Lsaved_rsp(%rip)
+    mov %rsp, %gs:16
     mov %cr3, %rax
-    mov %rax, .Lsaved_cr3(%rip)
-    fxsave64 .Lkernel_fx(%rip)
+    mov %rax, %gs:24
+    fxsave64 %gs:48
     test %rcx, %rcx
     jz .Lfirst_entry
     mov %rdx, %cr3
+    # A broker can wake an AP-affine thread. Dispatch on the saved kernel
+    # stack, never using the broker's saved context as scratch stack space.
+    # native_finish may return directly to our caller on another broker trap.
+    test %r8, %r8
+    jz .Lrestore_user
+    push %rcx
+    mov %rcx, %rdi
+    call *%r8
+    pop %rcx
+.Lrestore_user:
     mov %rcx, %rsp
     mov $0x1b, %eax
     mov %eax, %ds
     mov %eax, %es
-    fxrstor64 (%rsp)
-    addq $512, %rsp
+    mov %gs:40, %eax
+    test %eax, %eax
+    jz 1f
+    xor %edx, %edx
+    xrstor64 (%rsp)
+    jmp 2f
+1:  fxrstor64 (%rsp)
+2:  addq $832, %rsp
+    swapgs
     jmp isr_restore
 .Lfirst_entry:
-    fxrstor64 .Lclean_fx(%rip)
     pushq $0x1b
     push %rsi
     pushq $0x202
     pushq $0x23
     push %rdi
     mov %rdx, %cr3
+    mov %gs:40, %eax
+    test %eax, %eax
+    jz 1f
+    xor %edx, %edx
+    xrstor64 .Lclean_fx(%rip)
+    jmp 2f
+1:  fxrstor64 .Lclean_fx(%rip)
+2:
     mov $0x1b, %eax
     mov %eax, %ds
     mov %eax, %es
@@ -108,30 +97,17 @@ native_enter:                       # (rip, rsp, cr3); kernel has IF masked
     xor %r13d, %r13d
     xor %r14d, %r14d
     xor %r15d, %r15d
+    swapgs
     iretq
-
-.global native_syscall
-native_syscall:
-    # SYSCALL does not switch stacks. FMASK has already cleared IF and DF.
-    mov %rsp, .Luser_rsp(%rip)
-    lea .Lkstack_top(%rip), %rsp
-    pushq $0x1b
-    pushq .Luser_rsp(%rip)
-    push %r11
-    pushq $0x23
-    push %rcx
-    pushq $0
-    pushq $256
-    jmp isr_common
 
 .global native_finish
 native_finish:                      # (status); no live kernel guards
     cli
     cld
-    mov .Lsaved_cr3(%rip), %rax
+    mov %gs:24, %rax
     mov %rax, %cr3
-    mov .Lsaved_rsp(%rip), %rsp
-    fxrstor64 .Lkernel_fx(%rip)
+    mov %gs:16, %rsp
+    fxrstor64 %gs:48
     mov $16, %eax
     mov %eax, %ds
     mov %eax, %es

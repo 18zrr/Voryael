@@ -1,9 +1,8 @@
 # Voryael x86_64 boot entry.
 #
 # QEMU's direct `-kernel` path enters through the PVH ABI in 32-bit protected
-# mode with paging enabled. This trampoline builds identity page tables,
-# switches to long mode, then calls the Rust kernel. Limine loads the same ELF
-# through its own protocol and ignores the Xen note.
+# mode. This trampoline builds identity page tables, switches to long mode,
+# then calls the Rust kernel. Native Limine images use limine.s instead.
 
 # Multiboot2 header, used by Limine's `multiboot2` protocol. It must be within
 # the first 32 KiB of the image and 8-byte aligned.
@@ -44,6 +43,7 @@ mb2_end:
 .extern kernel_main
 
 _start:
+    cli
     cld
 
     # Multiboot2 enters with EAX = magic and EBX = info structure address.
@@ -67,7 +67,7 @@ _start:
     # Enable PAE and SSEFXSR (XMM instructions are emitted by Rust), then
     # long mode via EFER.LME.
     mov %cr4, %eax
-    or $((1 << 5) | (1 << 9)), %eax
+    or $((1 << 5) | (1 << 9) | (1 << 10)), %eax
     mov %eax, %cr4
 
     mov $0xC0000080, %ecx
@@ -79,9 +79,10 @@ _start:
     mov $pml4, %eax
     mov %eax, %cr3
 
-    # Paging was already enabled by the PVH loader; keep it enabled.
+    # Activate the identity mapping and clear TS/EM before using the FPU.
     mov %cr0, %eax
-    or $(1 << 31), %eax
+    and $-13, %eax
+    or $((1 << 31) | 0x22), %eax
     mov %eax, %cr0
 
     # Far jump to 64-bit code selector 0x18.
@@ -89,15 +90,17 @@ _start:
 
 .code64
 enter64:
+    cld
+    fninit
+    ldmxcsr kernel_mxcsr(%rip)
     mov $0x10, %ax
     mov %ax, %ds
     mov %ax, %es
     mov %ax, %ss
 
-    # Stack at 0x400000 (above the 0x100000 image and the 0x200000-0x300000
-    # kernel heap).
-    mov $0x400000, %rsp
-    and $-16, %rsp
+    # This stack is part of the loaded image. A hard-coded low address
+    # can overwrite the kernel as text, firmware or static data grow.
+    lea boot_stack_top(%rip), %rsp
 
     call kernel_main
 
@@ -120,6 +123,7 @@ mb2_valid:    .long 0
 .balign 8
 .global limine_framebuffer_request
 .global limine_rsdp_request
+.global limine_smbios_request
 .global limine_memmap_request
 .global limine_hhdm_request
 .global limine_kernel_address_request
@@ -130,6 +134,7 @@ limine_mp_request: .quad 0,0,0,0,0,0,0
 limine_module_request: .quad 0,0,0,0,0,0,0,0
 limine_framebuffer_request: .quad 0,0,0,0,0,0
 limine_rsdp_request:        .quad 0,0,0,0,0,0
+limine_smbios_request:      .quad 0,0,0,0,0,0
 limine_memmap_request:      .quad 0,0,0,0,0,0
 limine_hhdm_request:        .quad 0,0,0,0,0,0
 limine_kernel_address_request: .quad 0,0,0,0,0,0
@@ -171,5 +176,10 @@ pd:
     .quad 0x1e7 | (i << 21)
     i = i + 1
     .endr
+
+.section .bss.boot_stack,"aw",@nobits
+.balign 4096
+    .skip 512 * 1024
+boot_stack_top:
 
 .section .note.GNU-stack,"",@progbits

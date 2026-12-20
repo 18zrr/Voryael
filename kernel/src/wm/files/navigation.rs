@@ -233,7 +233,7 @@ impl Files {
     fn crumbs(&self, w: &Window, mut visit: impl FnMut(Rect, &str, &str)) {
         let bar = Self::address(w);
         let root = Rect::new(bar.x, bar.y, 88, bar.h);
-        visit(root, "Voryael FS", "");
+        visit(root, crate::fs::account_label(), "");
         let mut right = (root.right() + self.tab.dir.split('/').filter(|s| !s.is_empty())
             .map(|s| ui_art::text_width(s) + 22).sum::<i32>()).min(bar.right()-48);
         let mut path = self.tab.dir.as_str();
@@ -291,15 +291,16 @@ impl Files {
         false
     }
 
-    pub(super) fn draw_navigation(&self, f: &mut [u32], stride: usize, h: usize, w: &Window, accent: u32) {
+    pub(super) fn draw_navigation(&self, f: &mut [u32], stride: usize, h: usize, w: &Window, palette: design::Colors) {
+        let accent = palette.accent;
         let (mx, my) = mouse::position();
         self.tab_strip(w, |r, slot, label| {
             let current = slot == Some(self.slot);
-            let surface = if current { blend(CARD_BG, accent, 35) }
-                else if r.contains(mx,my) { MENU_TILE_HOVER } else { CARD_BG };
+            let surface = if current { blend(palette.panel, accent, 35) }
+                else if r.contains(mx,my) { palette.hover } else { palette.panel };
             rounded_rect(f, stride, h, r.x, r.y, r.w, r.h, 7, surface);
             if current { fill(f,stride,h,r.x+6,r.bottom()-2,r.w-12,2,accent); }
-            draw_text(f, stride, h, r.x+10, r.y+3, r.right()-5, label, if current { FG } else { MUTED });
+            draw_text(f, stride, h, r.x+10, r.y+3, r.right()-5, label, if current { palette.fg } else { palette.muted });
         });
         for (i, label) in [
             "Back",
@@ -319,7 +320,7 @@ impl Files {
                 _ => false,
             };
             if unavailable {
-                draw_text_centered(f, stride, h, r.x+r.w as i32/2, r.y+4, label, DIM);
+                draw_text_centered(f, stride, h, r.x+r.w as i32/2, r.y+4, label, palette.muted);
                 continue;
             }
             draw_button(
@@ -330,12 +331,12 @@ impl Files {
                 label,
                 i == 2 && !self.tab.query.is_empty(),
                 r.contains(mx, my),
-                accent,
+                palette,
             );
         }
         let bar = Self::address(w);
         let editing = matches!(self.mode, Mode::Search | Mode::Location);
-        voryael_ui::paint::panel(f,stride,bar,7,if editing { accent } else { CARD_LINE }, SEARCH_BG);
+        voryael_ui::paint::panel(f,stride,bar,7,if editing { accent } else { palette.line }, palette.well);
         if editing {
             let label = if self.mode == Mode::Search { "Find:" } else { "Path:" };
             draw_text(f,stride,h,bar.x+8,bar.y+3,bar.right(),label,accent);
@@ -347,7 +348,7 @@ impl Files {
                 width -= ui_art::text_width(&field[..c.len_utf8()]);
                 field = &field[c.len_utf8()..];
             }
-            draw_text(f,stride,h,start,bar.y+3,bar.right()-5,field,FG);
+            draw_text(f,stride,h,start,bar.y+3,bar.right()-5,field,palette.fg);
             fill(f,stride,h,start+width+1,bar.y+6,1,14,accent);
             return;
         }
@@ -355,15 +356,15 @@ impl Files {
             let current = path == self.tab.dir;
             if current || r.contains(mx,my) {
                 rounded_rect(f,stride,h,r.x+2,r.y+2,r.w-4,r.h-4,5,
-                    if current { blend(SEARCH_BG,accent,27) } else { MENU_TILE_HOVER });
+                    if current { blend(palette.well,accent,27) } else { palette.hover });
             }
-            draw_text(f,stride,h,r.x+7,r.y+3,r.right()-4,label,if current { FG } else { MUTED });
+            draw_text(f,stride,h,r.x+7,r.y+3,r.right()-4,label,if current { palette.fg } else { palette.muted });
         });
         draw_text(f,stride,h,bar.right()-40,bar.y+3,bar.right()-4,"Path",accent);
     }
 
     pub(super) fn pane(&self, w: &Window) -> Window {
-        if w.w >= 700 && matches!(self.mode, Mode::Browse | Mode::Search | Mode::Location) {
+        if self.sidebar_enabled && w.w >= 700 && matches!(self.mode, Mode::Browse | Mode::Search | Mode::Location) {
             Window {
                 x: w.x + 132,
                 w: w.w - 132,
@@ -386,7 +387,7 @@ impl Files {
                 28,
             )
         };
-        visit(rect(0), "Voryael FS", Place::Path(""));
+        visit(rect(0), crate::fs::account_label(), Place::Path(""));
         let max_rows = w.h.saturating_sub(TITLEBAR_H + 96) / 32;
         let mut row = 1;
         if max_rows >= 2 && self.entries.iter().any(|(_, folder)| *folder) {

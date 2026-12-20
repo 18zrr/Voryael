@@ -1,0 +1,133 @@
+// Adapted from rust-fs-ext4 caf015b339a697936289c0b35eff540ea0c76a9b (MIT, see LICENSES/ext4-core.txt).
+//! Errors returned by the ext4rs driver.
+
+/// `#[non_exhaustive]` (#120): a new way to fail is a new variant, and without
+/// this every variant added was a break for any caller matching exhaustively.
+/// A `match` outside this crate needs a `_` arm.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// Underlying device I/O failure.
+    Io(&'static str),
+    /// Magic number mismatch — not an ext4 filesystem.
+    BadMagic { found: u16, expected: u16 },
+    /// On-disk structure failed checksum validation.
+    BadChecksum { what: &'static str },
+    /// Filesystem uses an INCOMPAT feature we don't implement.
+    UnsupportedIncompat(u32),
+    /// Filesystem uses a RO_COMPAT feature we don't implement (read-only mount required anyway).
+    UnsupportedRoCompat(u32),
+    /// Path component or inode not found.
+    NotFound,
+    /// Path resolution hit a non-directory mid-walk.
+    NotADirectory,
+    /// Operation refused because the target is a directory and the syscall
+    /// only operates on regular files (POSIX EISDIR — used by `unlink(2)`,
+    /// `truncate(2)`, etc).
+    IsADirectory,
+    /// Target already exists (POSIX EEXIST — used by `create(2)`, `mkdir(2)`,
+    /// `rename(2)` when no-replace is requested).
+    AlreadyExists,
+    /// Directory must be empty (POSIX ENOTEMPTY — used by `rmdir(2)`,
+    /// `rename(2)` replacing a non-empty dir).
+    DirectoryNotEmpty,
+    /// Write attempted on a device opened read-only (POSIX EROFS).
+    ReadOnly,
+    /// Path component longer than EXT4_NAME_LEN (255 bytes) — POSIX
+    /// ENAMETOOLONG.
+    NameTooLong,
+    /// Container (xattr in-inode region, xattr block, etc.) has no free
+    /// space for the requested entry — POSIX ENOSPC.
+    NoSpaceLeftOnDevice,
+    /// Requested file size exceeds the addressable blocks for its mapping
+    /// format (POSIX EFBIG).
+    FileTooLarge,
+    /// Caller passed a malformed argument or attempted a semantically
+    /// invalid mutation (POSIX EINVAL — e.g. truncate-grow, moving a dir
+    /// into its own subtree, operating on a legacy non-EXTENTS inode).
+    InvalidArgument(&'static str),
+    /// Inode number is invalid (0, > total inodes, etc.).
+    InvalidInode(u32),
+    /// Block number is invalid (> total blocks).
+    InvalidBlock(u64),
+    /// Read/write past end of file.
+    OutOfBounds,
+    /// Extent tree structure is corrupt.
+    CorruptExtentTree(&'static str),
+    /// Directory entry corrupt (rec_len out of range, name too long, etc.).
+    CorruptDirEntry(&'static str),
+    /// A change refused because an allocation bitmap cannot be trusted, as a
+    /// power cut can leave one on a volume without a journal. Nothing was
+    /// changed, files can still be read, and a file system check repairs it.
+    NeedsCheck(&'static str),
+    /// Generic spec-violation error.
+    Corrupt(&'static str),
+
+    /// The inode's link count has no room for another link (POSIX
+    /// EMLINK): a file at `MAX_LINKS` (65000) links, or a directory
+    /// with that many on a volume without `DIR_NLINK`.
+    TooManyLinks,
+
+    /// Path resolution followed more symbolic links than the Linux kernel
+    /// follows in one lookup (40, its `MAXSYMLINKS`): a loop, or a chain
+    /// too long to be anything else (POSIX ELOOP).
+    SymlinkLoop,
+
+    /// A structure this driver can read but cannot correctly modify.
+    /// Distinct from [`Error::ReadOnly`], which is about the mount, and
+    /// from the `Unsupported*` feature errors, which are about the volume:
+    /// this is one operation on one object being refused because doing it
+    /// would leave the filesystem worse than not doing it.
+    Unsupported(&'static str),
+
+    /// An inode handle no longer names the file it was taken from (POSIX
+    /// ESTALE): the inode number is out of range or reserved, the inode has
+    /// been freed, or it has been freed and reused under a new generation.
+    Stale,
+}
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Error::Io(e) => write!(f, "I/O error: {e}"),
+            Error::BadMagic { found, expected } => {
+                write!(f, "bad magic: 0x{found:04x} (expected 0x{expected:04x})")
+            }
+            Error::BadChecksum { what } => write!(f, "{what} checksum mismatch"),
+            Error::UnsupportedIncompat(bits) => {
+                write!(f, "unsupported INCOMPAT features: 0x{bits:08x}")
+            }
+            Error::UnsupportedRoCompat(bits) => {
+                write!(f, "unsupported RO_COMPAT features: 0x{bits:08x}")
+            }
+            Error::NotFound => write!(f, "not found"),
+            Error::NotADirectory => write!(f, "not a directory"),
+            Error::IsADirectory => write!(f, "is a directory"),
+            Error::AlreadyExists => write!(f, "already exists"),
+            Error::DirectoryNotEmpty => write!(f, "directory not empty"),
+            Error::ReadOnly => write!(f, "read-only filesystem"),
+            Error::NameTooLong => write!(f, "name too long"),
+            Error::NoSpaceLeftOnDevice => write!(f, "no space left on device"),
+            Error::FileTooLarge => write!(f, "file too large"),
+            Error::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
+            Error::InvalidInode(n) => write!(f, "invalid inode number {n}"),
+            Error::InvalidBlock(n) => write!(f, "invalid block number {n}"),
+            Error::OutOfBounds => write!(f, "out of bounds"),
+            Error::CorruptExtentTree(msg) => write!(f, "corrupt extent tree: {msg}"),
+            Error::CorruptDirEntry(msg) => write!(f, "corrupt directory entry: {msg}"),
+            Error::NeedsCheck(msg) => write!(
+                f,
+                "{msg}: check the file system (e2fsck -f), then try again"
+            ),
+            Error::Corrupt(msg) => write!(f, "corrupt: {msg}"),
+            Error::Unsupported(msg) => write!(f, "unsupported: {msg}"),
+            Error::Stale => write!(f, "stale inode handle"),
+            Error::TooManyLinks => write!(f, "too many links"),
+            Error::SymlinkLoop => write!(f, "too many levels of symbolic links"),
+        }
+    }
+}
+
+impl core::error::Error for Error {}
+
+pub type Result<T> = core::result::Result<T, Error>;

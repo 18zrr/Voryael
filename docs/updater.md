@@ -1,6 +1,33 @@
 # Updating an installed Voryael VM
 
-System updates work on a **stopped, explicitly selected 192 MiB installer-created raw image**. A host manager prepares a candidate beside the disk. Packages are managed inside the installed guest. Neither operation updates an installer or Live ISO. The default build has no enrolled repository.
+Pulsar first-run enrollment must finish before update staging. The offline
+manager validates the account-bound private partition sizes, including manual
+splits. QEMU trials and interactive review read the installed Limine menu
+from an isolated ESP copy. Both entries must agree. Legacy ATA menus,
+`disk=ata`, NVMe namespace 1 and ICH9 AHCI port 0 are supported. PCI
+trials require bus zero, slot 03–1f, function zero. Other topologies or
+conflicting selectors stop the trial. A failed trial cannot promote the copy.
+See the [installer verification record](filesystem-overhaul-progress.md#build-five-disposable-qemu-disks)
+for the separate ATA signed update and NVMe/ICH9 snapshot checks.
+
+System updates work on a **stopped, explicitly selected installer-created raw image** (Pulsar ext4: 192 MiB–50 GiB; legacy v5: exactly 192 MiB). A host manager prepares a candidate beside the disk. Packages are managed inside the installed guest. Neither operation updates an installer or Live ISO. The default build has no enrolled repository.
+
+For [Pulsar ext4 installations](filesystem-overhaul-progress.md), log out
+cleanly first. The manager checks the root locator and `/etc/accounts`
+digest, account UUIDs, clean system and profile headers,
+`e2fsck -fn` on private partition copies and owner/mode via `debugfs`.
+It verifies an unchanged fingerprint of the locator, system partition and
+both profiles after editing the 141 MiB candidate ESP. The manager computes
+the ESP and system offsets from disk capacity, validates the profile split
+against `/etc/accounts`, and streams profile copies in 1 MiB chunks.
+Use a kernel that supports the target size; earlier variable-size builds
+stop at 5 or 16 GiB. Only a matching qualification
+kernel can reach login on this layout. A dirty image must undergo separate
+recovery before staging. JBD2 protects profile edits such as `.update-auto`;
+the system journal protects `/var/packages/a.vup` and `b.vup`. Receipt
+publication and boot trial/approval remain independent. The build below
+matches the Pulsar ext4 installer. For earlier v5 installations omit
+`,ext4-qualification`. The old five-entry ext4 prototype is not an update target.
 
 ## Trust and provisioning
 
@@ -19,7 +46,7 @@ In the repository, build the target with **only** `VORYAEL_UPDATE_ROOT` set to t
 
 ```sh
 VORYAEL_UPDATE_ROOT="$root" make -C kernel image-limine \
-    "LIMINE_IMAGE=$work/system.bin" 'CARGO_BUILD_FLAGS=--locked --features installed-system'
+    "LIMINE_IMAGE=$work/system.bin" 'CARGO_BUILD_FLAGS=--locked --features installed-system,ext4-qualification'
 python3 tools/account_notices.py "$work/accounts.zip"
 /usr/bin/python3 tools/sign_update.py sign "$work/system.pem" "$work/system.cert" \
     "$work/system.bin" "$work/system.vup" 1 "$expires" "Installed updater and package store" \
@@ -64,11 +91,12 @@ python3 tools/package_media.py "$root" "$work/update.vup" "$work/packages.img"
 
 The media tool also accepts an explicit HTTPS URL instead of a local path. It verifies the certificate, signatures, size, hash and expiration before creating the output image. Optional `--sequence` and `--epoch` set minimums on the transport machine; the guest always enforces its own committed floor.
 
-Attach `packages.img` as read-only xHCI USB storage. In **Settings → Updater**, select **USB bundle**, inspect the changelog and byte counts, then **Apply staged set** or **Cancel**. For wired delivery, download `update.vup` using the native Browser's Download control over HTTPS, then select **Downloads bundle**. The **Repository (HTTPS)** button opens an explicitly provisioned address. **Profile bundle** checks `/update.vup` in the current account. Optional **Login checks** inspect that profile file for availability only; they do not install or contact a server. An ordinary local file from any transport still needs both signatures.
+Attach `packages.img` as read-only xHCI USB storage. In **Settings → Updater**, select **USB bundle**, inspect the changelog and byte counts, then **Apply staged set** or **Cancel**. For network delivery, download `update.vup` using the native Browser's Download control over HTTPS, then select **Downloads bundle**. The **Repository (HTTPS)** button opens an explicitly provisioned address. **Profile bundle** checks `/update.vup` in the current account. Optional **Login checks** inspect that profile file for availability only; they do not install or contact a server. An ordinary local file from any transport still needs both signatures.
 
 | Guest terminal | Effect |
 |---|---|
 | `pkg status`, `pkg history` | Active set and two on-disk commit receipts. |
+| `pkg repository` | Open the build-time `VORYAEL_PACKAGE_URL` in Browser as owner. No download or installation is automatic. |
 | `pkg check`, `pkg usb`, `pkg downloads` | Verify and stage from the selected input. `pkg check /Downloads/1-update.vup` selects a collision-renamed download. |
 | `pkg list`, `pkg available` | Installed members or all members of the committed catalog. |
 | `pkg remove guide`, `pkg install guide` | Stage a change in the current catalog. Removal cannot break a dependency. Install required members first. |
@@ -92,6 +120,14 @@ through the existing host-managed system update/rollback path.
 ## On-disk and wire formats
 
 * All integers are little-endian. `VORYKEY1` signs a role byte (`1` system, `2` packages), `u64` epoch and exclusive UTC expiry, and 32-byte delegate key. The 64-byte Ed25519 root signature follows. The delegate signs the entire certificate plus `VORYX641`, ABI byte `1`, `u64` sequence and expiry, `u32` length, SHA-256, and length-prefixed changelog. Then come the 64-byte signature and exactly the declared payload. The earlier expiry governs. See `update/src/lib.rs`.
-* System bundles are at most 8 MiB. `VORYIMG1`, kernel length and x86_64 ELF bytes precede the notice ZIP (copied as a file, never extracted). Package bundles are at most 480 KiB, with up to 32 packages, byte-counted regular basenames, `u32` versions/lengths and explicit dependencies/conflicts.
-* Inside the existing account GPT partition, LBA 2048 remains exclusively the account record. Package banks are 2050–3009 and 3010–3969; alternating 512-byte receipts are at 2049 and 3970. A receipt records bank, sequence, epoch, length, digest, commit time, transaction number and selection. A staged write affects only the inactive bank. The new receipt is written after flush and readback. Boot chooses the highest intact `(sequence, transaction)`; corruption of its payload fails closed. Cancelling or rebooting before commit leaves the old view active.
+* Firmware-inclusive Pulsar system bundles are at most 25,165,312 bytes (24 MiB minus the 512-byte `VUPSYS01` header sector). Smaller bundles still use a 16 MiB review image. Older verifiers have an 8 or 16 MiB limit. `VORYIMG1`, kernel length and x86_64 ELF bytes precede the notice ZIP (copied as a file, never extracted). Package bundles are at most 480 KiB, with up to 32 packages, byte-counted regular basenames, `u32` versions/lengths and explicit dependencies/conflicts.
+* LBA 2048 holds the v5 account record or the `VROOTEXT` system locator.
+  Only v5 stores package payloads at 2050–3009 and 3010–3969. Qualification
+  disks keep those sectors unused and use the two ext4 files described above.
+  Both layouts use alternating 512-byte receipts at 2049 and 3970. A receipt
+  records bank, sequence, epoch, length, digest, commit time, transaction
+  number and selection. A staged write affects only the inactive bank.
+  The new receipt is written after flush and readback. Boot chooses the
+  highest intact `(sequence, transaction)`; corruption of its payload fails
+  closed. Cancelling or rebooting before commit leaves the old view active.
 * LBA 4029 records the system's accepted floor, active sequence, root and changelog. LBA 4030 is the per-trial decision ticket **only on the disposable review copy**. All three record types include a SHA-256 checksum for damage detection, not a local-disk authentication key. Old images migrate only when the unused account extension is zero; unknown contents are refused.

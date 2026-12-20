@@ -8,6 +8,7 @@ extern "C" {
     static limine_module_request: [u64; 6];
     static limine_framebuffer_request: [u64; 6];
     static limine_rsdp_request: [u64; 6];
+    static limine_smbios_request: [u64; 6];
     static limine_memmap_request: [u64; 6];
     static limine_hhdm_request: [u64; 6];
     static limine_kernel_address_request: [u64; 6];
@@ -134,6 +135,32 @@ pub fn rsdp_address() -> u64 {
         .unwrap_or(0)
 }
 
+/// Revision-zero Limine supplies virtual entry point addresses. Structure
+/// table addresses inside the entry point itself remain physical.
+pub(crate) fn smbios() -> Option<&'static [u8]> {
+    let fields: &[u64; 3] = unsafe { response(&limine_smbios_request) }?;
+    for &(ptr, size) in &[(fields[2], 24), (fields[1], 31)] {
+        if ptr < hhdm_offset() || ptr == 0 { continue; }
+        // SAFETY: Limine owns these fixed-format firmware responses.
+        let ep = unsafe { core::slice::from_raw_parts(ptr as *const u8, size) };
+        let checksum = |v:&[u8]| v.iter().fold(0u8, |a,b| a.wrapping_add(*b)) == 0;
+        if !checksum(ep) { continue; }
+        let (base, len) = if size == 24 && ep.starts_with(b"_SM3_") && ep[6] == 24 {
+            (u64::from_le_bytes(ep[16..24].try_into().ok()?),
+             u32::from_le_bytes(ep[12..16].try_into().ok()?) as u64)
+        } else if size == 31 && ep.starts_with(b"_SM_") && ep[5] == 31
+            && &ep[16..21] == b"_DMI_" && checksum(&ep[16..]) {
+            (u32::from_le_bytes(ep[24..28].try_into().ok()?) as u64,
+             u16::from_le_bytes(ep[22..24].try_into().ok()?) as u64)
+        } else { continue };
+        if base < 4096 || len > 1024 * 1024 || base.checked_add(len)? > 1 << 32 { continue; }
+        // Read during boot only. SMBIOS 3 describes a maximum, so stop
+        // parsing at type 127, never at the end of an arbitrary string.
+        return Some(unsafe { core::slice::from_raw_parts((hhdm_offset() + base) as *const u8, len as usize) });
+    }
+    None
+}
+
 /// Return `(entry_count, usable_bytes)` from the Limine memory map.
 /// Limine type 0 is conventional usable RAM.
 pub fn memory_summary() -> (u64, u64) {
@@ -153,18 +180,28 @@ pub fn memory_summary() -> (u64, u64) {
     (response.entry_count, usable)
 }
 
-/// Find the largest page-aligned usable span above the bootstrap allocations.
-pub(crate) fn page_pool() -> Option<(usize, usize)> {
-    let response: &LimineMemmapResponse = unsafe { response(&limine_memmap_request) }?;
+/// Visit usable whole frames, excluding bootstrap memory and all firmware,
+/// bootloader, kernel, framebuffer and module entries. Reject an unordered
+/// or overlapping usable map before handing any part to the allocator.
+pub(crate) fn usable_pages(mut visit: impl FnMut(usize, usize)) {
+    let Some(response): Option<&LimineMemmapResponse> = (unsafe { response(&limine_memmap_request) })
+        else { return };
     let table = response.entries as *const u64;
-    (0..response.entry_count).filter_map(|index| {
+    if table.is_null() || response.entry_count > 65536 { return; }
+    let entries = (0..response.entry_count).filter_map(|index| {
         let pointer = unsafe { read_unaligned(table.add(index as usize)) };
-        let entry = unsafe { &*(pointer as *const LimineMemmapEntry) };
+        let entry = unsafe { (pointer as *const LimineMemmapEntry).as_ref()? };
         if entry.entry_type != 0 { return None; }
         let start = entry.base.max(4 << 20).div_ceil(4096);
         let end = entry.base.checked_add(entry.length)? / 4096;
-        (end > start).then_some((start as usize, end as usize))
-    }).max_by_key(|(start, end)| end - start)
+        (end > start && end <= 1 << 35).then_some((start as usize, end as usize))
+    });
+    let mut last = 0;
+    for (a, b) in entries.clone() {
+        if a < last { return; }
+        last = b;
+    }
+    for (a, b) in entries { visit(a, b); }
 }
 
 /// Report the memory map over the serial console.

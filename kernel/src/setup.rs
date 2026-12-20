@@ -1,22 +1,55 @@
-//! Offline setup and installed-session entry. No shell is running at either prompt.
+//! Standalone installer and installed authentication. Only the boot service
+//! can publish a root locator; the renderer never receives a disk handle.
 use crate::{
-    ata, framebuffer as fb,
+    block,
     keyboard::{self, Key},
 };
-use alloc::{format, string::String, vec::Vec};
-use argon2::{Algorithm, Argon2, Params, Version};
+use alloc::format;
+#[cfg(feature = "installed-system")]
+use alloc::{string::String, vec::Vec};
+use core::sync::atomic::{AtomicBool, AtomicU16, Ordering::Relaxed};
 #[cfg(feature = "installed-system")]
 use subtle::ConstantTimeEq;
+#[cfg(feature = "ext4-qualification")]
+use voryael_fs::partition::install::Layout;
 use zeroize::Zeroizing;
+#[cfg(feature = "installer-media")]
+mod deploy;
+#[cfg(feature = "installer-media")]
+mod install;
+#[cfg(any(feature = "installer-media", feature = "installed-system"))]
+pub(crate) mod profiles;
+#[cfg(any(feature = "installer-media", feature = "installed-system"))]
+mod ui;
+#[cfg(feature = "installer-media")]
+pub(crate) use install::installer;
+#[cfg(all(feature = "installed-system", feature = "ext4-qualification"))]
+mod first_run;
 
-const SECTORS: usize = 192 * 2048;
-// Separate GPT partition, outside both user volumes and the ESP.
 const ACCOUNT_LBA: u32 = 2048;
+const PENDING: &[u8; 8] = b"VOOBE001";
+const PENDING_ROOT: &[u8; 8] = b"VINITEXT";
+const ROOT_MAGIC: &[u8; 8] = b"VROOTEXT";
+#[cfg(feature = "ext4-qualification")]
+const MAGIC: &[u8; 8] = b"VACCEXT4";
+#[cfg(not(feature = "ext4-qualification"))]
 const MAGIC: &[u8; 8] = b"VACCOUNT";
-use core::sync::atomic::Ordering::Relaxed;
-static SPANISH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static SPANISH: AtomicBool = AtomicBool::new(false);
+static NETWORK: AtomicBool = AtomicBool::new(false);
+static SESSION: AtomicU16 = AtomicU16::new(0);
 #[cfg(feature = "installed-system")]
-static SESSION: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+static HOST: crate::sync::SpinLock<String> = crate::sync::SpinLock::new(String::new());
+#[cfg(feature = "installed-system")]
+pub(crate) fn hostname() -> String {
+    let host = HOST.lock();
+    if host.is_empty() {
+        "Voryael".into()
+    } else {
+        host.clone()
+    }
+}
+type Record = [u8; 512];
+type Result<T> = core::result::Result<T, &'static str>;
 
 fn language<'a>(en: &'a str, es: &'a str) -> &'a str {
     if SPANISH.load(Relaxed) {
@@ -25,64 +58,89 @@ fn language<'a>(en: &'a str, es: &'a str) -> &'a str {
         en
     }
 }
-#[cfg(feature = "installer-media")]
-static NETWORK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+fn profile_uuid(record: &Record, slot: usize) -> [u8; 16] {
+    record[208 + slot * 16..224 + slot * 16].try_into().unwrap()
+}
+
+#[cfg(feature = "ext4-qualification")]
+pub(crate) fn account_layout(
+    sectors: usize,
+    record: &Record,
+) -> core::result::Result<Layout, voryael_fs::FsError> {
+    if &record[256..260] != b"SET1" {
+        return Layout::new(sectors, record[104] != 0);
+    }
+    let dual = record[202] == 2;
+    if !matches!(record[202], 1 | 2) || (&record[..8] == MAGIC && dual != (record[104] != 0)) {
+        return Err(voryael_fs::FsError::InvalidMagicNumber);
+    }
+    let second = u32::from_le_bytes(record[304..308].try_into().unwrap()) as usize;
+    if !dual && second != 16 {
+        return Err(voryael_fs::FsError::InvalidBlockNumber);
+    }
+    Layout::with_second(sectors, second)
+}
+
+#[cfg(feature = "ext4-qualification")]
+fn publish(record: &Record) -> Result<()> {
+    let mut locator = [0; 512];
+    locator[..8].copy_from_slice(if &record[..8] == PENDING {
+        PENDING_ROOT
+    } else {
+        ROOT_MAGIC
+    });
+    locator[8..24].copy_from_slice(&record[240..256]);
+    locator[24..56].copy_from_slice(&voryael_update::hash(record));
+    block::write_sector(ACCOUNT_LBA, &locator)?;
+    block::flush_cache()?;
+    let mut cold = [0; 512];
+    block::read_sector(ACCOUNT_LBA, &mut cold)?;
+    if cold != locator {
+        return Err("Root locator readback failed");
+    }
+    Ok(())
+}
 
 fn screen(title: &str, detail: &str) {
     crate::display::gpu::firmware_console();
-    crate::diagnostics::serial_puts(title);
-    crate::diagnostics::serial_puts("\n");
-    fb::clear(0x171527);
-    fb::text(32, 30, title, 0xddd4ff);
+    crate::diagnostics::serial_puts(&format!("{title}\n"));
+    crate::framebuffer::clear(0x171527);
+    crate::framebuffer::text(32, 30, title, 0xddd4ff);
     for (i, line) in detail.lines().enumerate() {
-        fb::text(32, 84 + 24 * i, line, 0xffffff);
+        crate::framebuffer::text(32, 84 + 24 * i, line, 0xffffff);
     }
 }
-
-fn key() -> Key {
+fn wait_key(mut idle: impl FnMut()) -> Key {
     loop {
+        idle();
         crate::usb::poll();
-        #[cfg(feature = "installer-media")]
-        if NETWORK.load(Relaxed) {
-            crate::net::poll();
-        }
         keyboard::poll();
         while let Some(e) = keyboard::take_event() {
-            if e.pressed && !e.repeat {
+            if e.pressed && !e.repeat && !e.alt && !e.ctrl && !e.super_key {
                 return e.key;
             }
         }
-        unsafe {
-            core::arch::asm!("hlt");
-        }
+        unsafe { core::arch::asm!("hlt") }
     }
 }
-
-fn input(title: &str, hint: &str, secret: bool) -> Zeroizing<Vec<u8>> {
-    screen(title, hint);
-    let mut value = Zeroizing::new(Vec::with_capacity(64));
-    loop {
-        match key() {
-            Key::Enter => {
-                keyboard::flush();
-                return value;
-            }
-            Key::Backspace => {
-                value.pop();
-            }
-            Key::Char(c @ 32..=126) if value.len() < 64 => value.push(c),
-            _ => continue,
-        }
-        fb::fill_rect(32, 200, 600, 28, 0x171527);
-        if secret {
-            fb::text(32, 200, &"*".repeat(value.len()), 0xffffff);
-        } else if let Ok(s) = core::str::from_utf8(&value) {
-            fb::text(32, 200, s, 0xffffff);
-        }
+pub(crate) fn disks() {
+    let (report, size, entries) = crate::fs::gpt_report();
+    let summary = format!(
+        "Selected disk: {} MiB\n{}Press Enter to return",
+        size / 2048,
+        report
+    );
+    if crate::wm::disk_surface(&report, size, &entries) {
+        crate::diagnostics::serial_puts(&format!("Disks - read-only inspection\n{summary}\n"));
+    } else {
+        screen("Disks - read-only inspection", &summary);
     }
+    while wait_key(|| {}) != Key::Enter {}
+    keyboard::flush();
 }
 
-fn digest(password: &[u8], salt: &[u8]) -> Result<Zeroizing<[u8; 32]>, &'static str> {
+fn digest(password: &[u8], salt: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+    use argon2::{Algorithm, Argon2, Params, Version};
     let params = Params::new(19 * 1024, 2, 1, Some(32)).map_err(|_| "Invalid KDF settings")?;
     let mut out = Zeroizing::new([0; 32]);
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
@@ -90,418 +148,144 @@ fn digest(password: &[u8], salt: &[u8]) -> Result<Zeroizing<[u8; 32]>, &'static 
         .map_err(|_| "Credential hashing failed")?;
     Ok(out)
 }
-
-fn describe() -> String {
-    match ata::identify() {
-        Some((count, model, serial)) => format!(
-            "ATA primary master: {model}\nSerial: {serial}\nSize: {} MiB",
-            count / 2048
-        ),
-        None => String::from("No supported ATA primary master"),
-    }
+#[cfg(feature = "installed-system")]
+fn input(title: &str, hint: &str, secret: bool) -> Zeroizing<Vec<u8>> {
+    field(title, hint, secret, false).unwrap_or_default()
 }
-
-pub(crate) fn disks() {
-    screen(
-        "Disks - read-only inspection",
-        &format!(
-            "{}\n{}Press Enter to return",
-            describe(),
-            crate::fs::inspect_gpt()
-        ),
-    );
-    while key() != Key::Enter {}
-    keyboard::flush();
-}
-
-#[cfg(feature = "installer-media")]
-fn install(ui: &mut ui::Ui) -> Result<(), &'static str> {
-    let payload = crate::limine::module_bytes(0).ok_or("Missing offline disk payload")?;
-    if payload.len() != SECTORS * 512 || &payload[512..520] != b"EFI PART" {
-        return Err("Invalid disk payload");
-    }
-    let target = ui.select_disk()?;
-    let plan = format!(
-        "{}\nGPT: BIOS / {} / 2 x 16 MiB v5 / FAT32 ESP\n{}",
-        describe(),
-        language("accounts", "cuentas"),
-        language(
-            "Type the target serial to select it:",
-            "Escriba el numero de serie del disco:"
-        )
-    );
-    if ui.input(1, "Select disk", &plan, false, "Select")?.as_slice() != target.2.as_bytes() {
-        return Err("Target not selected");
-    }
+#[cfg(feature = "installed-system")]
+fn field(title: &str, hint: &str, secret: bool, cancel: bool) -> Option<Zeroizing<Vec<u8>>> {
+    use crate::framebuffer as fb;
+    crate::display::gpu::firmware_console();
+    fb::clear(0x171527);
+    let (x, y) = crate::wm::authentication_surface(title, hint, secret, cancel);
+    crate::diagnostics::serial_puts(&format!("{title}\n"));
+    let mut value = Zeroizing::new(Vec::with_capacity(64));
+    let mut reveal = false;
+    let mut next_clock = 0;
     loop {
-        let settings = format!("Account prompts: {}\nKeyboard: {}\nClock: firmware RTC\nDesktop and system applications: included on this media",
-            language("English", "Español"), keyboard_layout());
-        match ui.menu(
-            "System settings",
-            &settings,
-            &["Account language", "Keyboard", "Cancel", "Continue"],
-            &[Key::Char(b'e'), Key::Char(b'k'), Key::Escape, Key::Enter],
-        ) {
-            0 => {
-                SPANISH.fetch_xor(true, Relaxed);
-            }
-            1 => {
-                keyboard::COLEMAK.fetch_xor(true, Relaxed);
-            }
-            3 => break,
-            _ => return Err("Cancelled"),
-        }
-    }
-    let mut record = [0u8; 512];
-    record[..8].copy_from_slice(MAGIC);
-    record[200] = u8::from(keyboard::COLEMAK.load(Relaxed));
-    record[201] = u8::from(SPANISH.load(Relaxed));
-    for slot in 0..2 {
-        let name = ui.input(
-            3,
-            "Create local account",
-            if slot == 0 {
-                language(
-                    "Username (1-24 lowercase letters/digits)",
-                    "Usuario: 1-24 letras minusculas o numeros",
-                )
-            } else {
-                language(
-                    "Second username; Enter to skip",
-                    "Segundo usuario; Intro para omitir",
-                )
-            },
-            false,
-            "Continue",
-        )?;
-        if slot == 1 && name.is_empty() {
-            break;
-        }
-        if name.is_empty()
-            || name.len() > 24
-            || !name
-                .iter()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-            || name.as_slice() == b"root"
-            || (slot == 1 && record[16..40].starts_with(&name) && record[8] as usize == name.len())
-        {
-            return Err("Invalid or duplicate username");
-        }
-        let password = ui.input(
-            3,
-            "Create password",
-            language(
-                "Use 12-64 printable characters",
-                "Clave: entre 12 y 64 caracteres",
-            ),
-            true,
-            "Continue",
-        )?;
-        if password.len() < 12
-            || password.as_slice()
-                != ui
-                    .input(
-                        3,
-                        "Confirm password",
-                        language("Repeat password", "Repita la clave"),
-                        true,
-                        "Continue",
-                    )?
-                    .as_slice()
-        {
-            return Err("Passwords rejected");
-        }
-        let base = slot * 96;
-        record[base + 8] = name.len() as u8;
-        record[base + 16..base + 16 + name.len()].copy_from_slice(&name);
-        crate::native::fill_random(&mut record[base + 40..base + 56])?;
-        let hash = digest(&password, &record[base + 40..base + 56])?;
-        record[base + 56..base + 88].copy_from_slice(&hash[..]);
-    }
-    let names = [0, 96]
-        .into_iter()
-        .filter(|&base| record[base + 8] != 0)
-        .map(|base| {
-            core::str::from_utf8(&record[base + 16..base + 16 + usize::from(record[base + 8])])
-                .unwrap_or("")
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    if ui
-        .input(
-            4,
-            "Confirm installation",
-            &format!(
-                "{}\nGPT / Voryael FS / Limine / offline desktop\nAccounts: {names}\nKeyboard: {}\n{}",
-                describe(),
-                keyboard_layout(),
-                language(
-                    "Type ERASE to write the selected blank disk",
-                    "Escriba ERASE para instalar en el disco vacio seleccionado",
-                )
-            ),
-            false,
-            "Erase disk",
-        )?
-        .as_slice()
-        != b"ERASE"
-    {
-        return Err("Cancelled");
-    }
-    if ata::identify().as_ref() != Some(&target) {
-        return Err("Disk identity changed");
-    }
-    let phase = "Checking every sector";
-    let mut sector = [0; 512];
-    for lba in 0..SECTORS {
-        if lba % 1024 == 0 {
-            ui.progress(phase, lba, SECTORS)?;
-        }
-        ata::read_sector(lba as u32, &mut sector)?;
-        if sector != [0; 512] {
-            return Err("Disk contains data; nothing written");
-        }
-    }
-    let phase = "Copying offline payload";
-    for (lba, data) in payload.as_chunks::<512>().0.iter().enumerate() {
-        if lba % 1024 == 0 {
-            if let Err(reason) = ui.progress(phase, lba, SECTORS) {
-                ata::flush_cache()?;
-                return Err(reason);
-            }
-        }
-        if *data != [0; 512] {
-            ata::write_sector(lba as u32, data)?;
-        }
-    }
-    ata::flush_cache()?;
-    let phase = "Verifying disk";
-    for (lba, data) in payload.as_chunks::<512>().0.iter().enumerate() {
-        if lba % 1024 == 0 {
-            ui.progress(phase, lba, SECTORS)?;
-        }
-        ata::read_sector(lba as u32, &mut sector)?;
-        if &sector != data {
-            return Err("Readback mismatch");
-        }
-    }
-    ui.progress("Publishing verified accounts", SECTORS, SECTORS)?;
-    for slot in 0..2 {
-        if record[slot * 96 + 8] != 0 {
-            crate::fs::prepare_profile(slot).map_err(|_| "Cannot prepare profile")?;
-        }
-    }
-    // Publish login only after the verified payload and profile metadata are durable.
-    ata::write_sector(ACCOUNT_LBA, &record)?;
-    ata::flush_cache()?;
-    ata::read_sector(ACCOUNT_LBA, &mut sector)?;
-    if sector != record {
-        return Err("Account record readback failed");
-    }
-    Ok(())
-}
-
-#[cfg(feature = "installer-media")]
-mod ui;
-
-#[cfg(feature = "installer-media")]
-fn keyboard_layout() -> &'static str {
-    if keyboard::COLEMAK.load(Relaxed) {
-        "Colemak"
-    } else {
-        "QWERTY"
-    }
-}
-
-#[cfg(feature = "installer-media")]
-pub(crate) fn installer() -> ! {
-    use Key::{Char, Enter};
-    let mut ui = ui::Ui::new();
-    let diagnostics = crate::limine::cmdline().contains("diagnostics");
-    let mut event = 0;
-    loop {
-        let disk = ata::identify();
-        let model = disk.as_ref().map_or("No supported disk", |d| d.1.as_str());
-        let addr = crate::net::our_ip();
-        let net = if addr == [0; 4] {
-            "Offline".into()
-        } else {
-            format!("{}.{}.{}.{}", addr[0], addr[1], addr[2], addr[3])
-        };
-        let keys = [
-            Enter,
-            Char(b'o'),
-            Char(b'r'),
-            Char(b'i'),
-            Char(b'e'),
-            Char(b'k'),
-            Char(b'n'),
-            Char(b'w'),
-            Char(b'l'),
-            Char(b's'),
-        ];
-        let mut action = ui.welcome(
-            &[
-                if diagnostics {
-                    "Read-only diagnostics"
-                } else {
-                    "Offline payload"
-                },
-                model,
-                &net,
-            ],
-            &keys,
-        );
-        if diagnostics {
-            action = match action {
-                0 | 1 => {
-                    let choice = ui.menu(
-                        "Read-only diagnostics",
-                        "Inspect the detected hardware.",
-                        &["Disks", "Radio", "Back"],
-                        &[Char(b'i'), Char(b'w'), Key::Escape],
-                    );
-                    [3, 7, 10][choice]
-                }
-                2 | 3 | 7 => action,
-                _ => continue,
-            };
-        } else if action == 1 {
-            let options = [
-                "Disks", "Language", "Layout", "Network", "Radio", "Load USB", "Save USB", "Back",
-            ];
-            let hint = format!("{} / {}", language("English", "Español"), keyboard_layout());
-            action = 3 + ui.menu("Installer settings", &hint, &options, &keys[3..]);
-        }
-        match action {
-            0 if !diagnostics => {
-                let result = install(&mut ui);
-                if result.is_err() {
-                    event = 2
-                }
-                ui.finished(result);
-            }
-            2 => crate::acpi::restart(),
-            3 => {
-                ui.menu(
-                    "Disks - read-only inspection",
-                    &format!("{}\n{}", describe(), crate::fs::inspect_gpt()),
-                    &["Back"],
-                    &[Enter],
-                );
-                event = 1;
-            }
-            4 => {
-                SPANISH.fetch_xor(true, Relaxed);
-            }
-            5 => {
-                keyboard::COLEMAK.fetch_xor(true, Relaxed);
-            }
-            6 if !diagnostics => {
-                if !NETWORK.load(Relaxed) {
-                    crate::e1000::init();
-                    let mac = crate::e1000::mac();
-                    if mac == [0; 6] {
-                        ui.menu(
-                            "Wired network unavailable",
-                            "No supported Ethernet controller.",
-                            &["Back"],
-                            &[Enter],
-                        );
-                        continue;
-                    }
-                    crate::net::init(mac);
-                    NETWORK.store(true, Relaxed);
-                }
+        match wait_key(|| {
+            if cancel || SESSION.load(Relaxed) != 0 {
                 crate::net::poll();
-                ui.menu(
-                    "DHCP requested",
-                    "Ethernet only; installation does not require a connection.",
-                    &["Back"],
-                    &[Enter],
-                );
             }
-            7 => {
-                let info = crate::wifi::snapshot();
-                ui.menu(
-                    "Wireless status",
-                    &format!(
-                        "{}\n{}\nWi-Fi connection unavailable",
-                        info.adapter, info.ax211_files
-                    ),
-                    &["Back"],
-                    &[Enter],
-                );
+            let now = crate::timer::ticks();
+            if now >= next_clock {
+                crate::wm::credential_clock();
+                next_clock = now + 100;
             }
-            8 | 9 if action == 8 || !diagnostics => {
-                let Ok(id) = ui.input(
-                    2,
-                    "USB preferences",
-                    "Enter the dedicated USB profile ID",
-                    false,
-                    "Continue",
-                ) else {
-                    continue;
-                };
-                let save = (action == 9).then_some((
-                    keyboard::COLEMAK.load(Relaxed) as u8 | ((SPANISH.load(Relaxed) as u8) << 1),
-                    event,
-                ));
-                match crate::xhci::preferences(&id, save) {
-                    Ok((layout, status)) => {
-                        keyboard::COLEMAK.store(layout & 1 != 0, Relaxed);
-                        SPANISH.store(layout & 2 != 0, Relaxed);
-                        ui.menu(
-                            "USB preferences verified",
-                            ["Started", "Inspected disks", "Installation stopped"][status as usize],
-                            &["Back"],
-                            &[Enter],
-                        );
-                    }
-                    Err(e) => {
-                        ui.menu("USB preferences unavailable", e, &["Back"], &[Enter]);
-                    }
-                }
+        }) {
+            Key::Enter => {
+                fb::fill_rect(x, y, 344, 26, 0x14111f);
+                keyboard::flush();
+                return Some(value);
             }
-            _ => {}
+            Key::Escape if cancel => {
+                keyboard::flush();
+                return None;
+            }
+            Key::F(2) if secret && !cancel => reveal = !reveal,
+            Key::Backspace => {
+                value.pop();
+            }
+            Key::Char(c @ 32..=126) if value.len() < 64 => value.push(c),
+            _ => continue,
+        }
+        fb::fill_rect(x, y, 344, 26, 0x14111f);
+        let tail = &value[value.len().saturating_sub(20)..];
+        if secret && !reveal {
+            fb::text(x, y, &"*".repeat(tail.len()), 0xffffff);
+        } else if let Ok(s) = core::str::from_utf8(tail) {
+            fb::text(x, y, s, 0xffffff);
         }
     }
 }
-
 #[cfg(feature = "installed-system")]
 pub(crate) fn login() {
+    #[cfg(feature = "ext4-qualification")]
+    match first_run::start() {
+        Ok(true) => {
+            crate::updater::login();
+            return;
+        }
+        Ok(false) => {}
+        Err(e) => incomplete(e),
+    }
     authenticate(false);
     crate::updater::login();
 }
-
 #[cfg(feature = "installed-system")]
+fn incomplete(reason: &str) -> ! {
+    screen(
+        "Installation incomplete",
+        &format!(
+            "{reason}\nPress Enter to restart. Use read-only diagnostics on installation media."
+        ),
+    );
+    while wait_key(|| {}) != Key::Enter {}
+    crate::acpi::restart()
+}
 pub(crate) fn session_owner() -> bool {
     SESSION.load(Relaxed) == 1000
 }
-
+#[cfg(feature = "installed-system")]
+pub(crate) fn session_uid() -> u16 { SESSION.load(Relaxed) }
 #[cfg(feature = "installed-system")]
 pub(crate) fn lock() {
-    // The desktop, native process broker and shell run on this cooperative
-    // task. Do not yield or dispatch window events until the owner returns.
+    profiles::lock();
     keyboard::flush();
     crate::mouse::flush_events();
+    crate::wm::suspend_session();
     authenticate(true);
     crate::mouse::flush_events();
     crate::wm::invalidate();
     crate::wm::render_now();
 }
-
+#[cfg(feature = "installed-system")]
+fn load_login(record: &mut Record, _locked: bool) -> bool {
+    if block::read_sector(ACCOUNT_LBA, record).is_err() {
+        return false;
+    }
+    #[cfg(feature = "ext4-qualification")]
+    {
+        if &record[..8] != ROOT_MAGIC || record[56..].iter().any(|&b| b != 0) {
+            return false;
+        }
+        let id = record[8..24].try_into().unwrap();
+        let Ok(accounts) = crate::fs::load_accounts(id, _locked) else {
+            return false;
+        };
+        if accounts[240..256] != id || voryael_update::hash(&accounts) != record[24..56] {
+            return false;
+        }
+        *record = accounts;
+    }
+    &record[..8] == MAGIC
+}
+#[cfg(feature = "installed-system")]
+fn activate(record: &Record, slot: usize) -> Result<()> {
+    let uid = 1000 + slot as u16;
+    crate::fs::mount_account(uid, profile_uuid(record, slot), record)
+        .map_err(|_| "Cannot mount this private profile")?;
+    SESSION.store(uid, Relaxed);
+    if &record[256..260] == b"SET1" {
+        let end = 261 + usize::from(record[260].min(28));
+        *HOST.lock() = core::str::from_utf8(&record[261..end]).unwrap_or("").into();
+        crate::rtc::configure(record[203], record[204], record[205]);
+        crate::wm::setup_preferences(record, slot);
+        if record[289] == 1 && !NETWORK.swap(true, Relaxed) {
+            crate::net::init();
+        }
+    } else if !NETWORK.swap(true, Relaxed) {
+        crate::net::init();
+    }
+    keyboard::flush();
+    Ok(())
+}
 #[cfg(feature = "installed-system")]
 fn authenticate(locked: bool) {
     loop {
         let mut record = [0; 512];
-        if ata::read_sector(ACCOUNT_LBA, &mut record).is_err() || &record[..8] != MAGIC {
-            screen(
-                "Installation incomplete",
-                "No session available. Reboot to installation media.",
-            );
-            while key() != Key::Enter {}
-            crate::acpi::restart();
+        if !load_login(&mut record, locked) {
+            incomplete("The account record could not be verified.");
         }
         keyboard::COLEMAK.store(record[200] == 1, Relaxed);
         SPANISH.store(record[201] == 1, Relaxed);
@@ -529,11 +313,14 @@ fn authenticate(locked: bool) {
         let ok = digest(&password, &record[base + 40..base + 56])
             .is_ok_and(|hash| bool::from(hash[..].ct_eq(&record[base + 56..base + 88])));
         if let Some(s) = slot.filter(|_| ok) {
-            let uid = 1000 + s as u16;
-            if (locked && SESSION.load(Relaxed) == uid)
-                || (!locked && crate::fs::mount_account(uid).is_ok())
+            if (locked && SESSION.load(Relaxed) == 1000 + s as u16)
+                || (!locked && activate(&record, s).is_ok())
             {
-                SESSION.store(uid, Relaxed);
+                match profiles::unlock(&password, &record[base + 40..base + 56]) {
+                    Ok(()) if !locked => profiles::restore(),
+                    Err(e) => crate::notifications::post("Settings", e),
+                    _ => {}
+                }
                 keyboard::flush();
                 return;
             }

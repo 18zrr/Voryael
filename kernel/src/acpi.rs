@@ -6,11 +6,40 @@ use crate::diagnostics;
 
 const RSDP_SIGNATURE: &[u8; 8] = b"RSD PTR ";
 mod power;
+mod inventory;
+pub(crate) use power::power_button;
 pub(crate) mod madt;
+static SYSTEM: crate::sync::SpinLock<Option<inventory::Inventory>> = crate::sync::SpinLock::new(None);
+
+pub(crate) fn sensors() {
+    let data = *SYSTEM.lock();
+    match data {
+        None => diagnostics::println("[power] no SMBIOS inventory"),
+        Some(i) => {
+            diagnostics::println(&alloc::format!(
+                "[power] batteries={} first known design mWh={:?} thermal probes={} nominal 0.1C={:?}",
+                i.batteries, i.design_mwh, i.probes, i.nominal_deci_c));
+        }
+    }
+    let cpu = core::arch::x86_64::__cpuid;
+    let vendor = cpu(0);
+    if vendor.eax >= 6 && (vendor.ebx, vendor.edx, vendor.ecx) == (0x756e6547,0x49656e69,0x6c65746e)
+        && cpu(1).ecx & (1 << 31) == 0 && cpu(6).eax & 1 != 0 {
+        // Intel CPUID.06H:EAX.DTS guarantees IA32_THERM_STATUS. Honor the
+        // read-valid bit; absolute temperature needs a model-specific target.
+        let status = unsafe { crate::native::rdmsr(0x19c) };
+        if status & (1 << 31) != 0 {
+            diagnostics::println(&alloc::format!("[power] BSP thermal margin {} C", (status >> 16) & 127));
+        }
+    }
+}
 
 /// Prefer firmware S5, then try the virtual-machine power controls.
 pub fn shutdown() -> ! {
+    crate::net::shutdown();
+    crate::fs::shutdown();
     crate::nvme::shutdown();
+    crate::ahci::shutdown();
     crate::xhci::shutdown();
     diagnostics::println("Shutting down Voryael. You may turn off the computer.");
     crate::wm::render_now();
@@ -27,7 +56,10 @@ pub fn shutdown() -> ! {
 }
 
 pub fn restart() -> ! {
+    crate::net::shutdown();
+    crate::fs::shutdown();
     crate::nvme::shutdown();
+    crate::ahci::shutdown();
     crate::xhci::shutdown();
     diagnostics::println("Restarting Voryael.");
     unsafe {
@@ -55,6 +87,9 @@ struct Rsdp {
 
 /// Search the standard RSDP regions and report the first valid table.
 pub fn init() {
+    if crate::limine::is_active() {
+        *SYSTEM.lock() = crate::limine::smbios().and_then(inventory::parse);
+    }
     // UEFI does not place the RSDP in the legacy BIOS area; Multiboot2 tag 14
     // carries it directly.
     let provided = if crate::limine::is_active() {

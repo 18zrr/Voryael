@@ -1,17 +1,16 @@
-//! Single-window Slint platform. Only the installer BSP calls into Slint;
-//! interrupt handlers enqueue input and advance PIT time as on the desktop.
-use crate::{diagnostics, display, framebuffer, keyboard, mouse, timer, usb};
-use alloc::{boxed::Box, rc::Rc, vec, vec::Vec};
-use core::{cell::RefCell, time::Duration};
+//! Chromium DisplayManager / MultiStepMixin port. Copyright 2020-2025
+//! The Chromium Authors. See LICENSES/chromium-oobe.txt. No storage access.
+use super::{language as tr, Key, Relaxed, NETWORK};
+use crate::{diagnostics, display, framebuffer, keyboard, mouse, timer, ui_art, usb};
+use alloc::{boxed::Box, format, rc::Rc, string::String, vec, vec::Vec};
+use core::{cell::Cell, time::Duration};
 use slint::platform::{
     self,
     software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
     Platform, WindowAdapter, WindowEvent,
 };
 use slint::{ComponentHandle, ModelRc, PhysicalSize, Rgb8Pixel, SharedString};
-use voryael_install_ui::{
-    slint, DiskOverviewRow, DiskSegment, InstallState, Installer, StorageState,
-};
+use voryael_install_ui::{slint, Installer, Message, Screen, Signal, Step};
 use voryael_ui::geometry::Rect;
 use zeroize::Zeroizing;
 
@@ -25,59 +24,85 @@ impl Platform for Board {
     }
 }
 
-enum Response {
-    Action(i32),
-    Text(Zeroizing<Vec<u8>>),
-    Cancel,
-}
-
 pub(super) struct Ui {
     view: Installer,
     window: Rc<MinimalSoftwareWindow>,
-    reply: Rc<RefCell<Option<Response>>>,
+    reply: Rc<Cell<Option<usize>>>,
     size: (usize, usize),
     pixels: Vec<Rgb8Pixel>,
     frame: Vec<u32>,
     scale: f32,
     cursor: (i32, i32),
+    touch: Option<crate::touch::Touch>,
+    step: Step,
+    next_focus: usize,
+    pub section: &'static str,
+    pub access: u8,
+    pub message: String,
+    #[cfg(feature = "installer-media")]
+    pub log: String,
+    #[cfg(feature = "installer-media")]
     last_progress: u64,
-    tab_navigation: bool,
+    #[cfg(feature = "installer-media")]
+    phase: Option<super::deploy::Phase>,
+    #[cfg(feature = "installer-media")]
+    started: u64,
 }
-fn strings(values: &[&str]) -> ModelRc<SharedString> {
-    ModelRc::from(
-        values
-            .iter()
-            .map(|s| SharedString::from(*s))
-            .collect::<Vec<_>>()
-            .as_slice(),
-    )
+
+pub(super) const BACK: usize = usize::MAX;
+pub(super) const REFRESH: usize = usize::MAX - 1;
+// i18nDynamic replacement. Keys are derived from the upstream templates;
+// product text is local, with no GRIT, account service or network at runtime.
+pub(super) fn text(key: Message) -> &'static str {
+    use Message::*;
+    match key {
+        WelcomeScreenGreeting => tr("Welcome to Voryael", "Bienvenido a Voryael"),
+        LanguageSectionTitle => tr("Make it yours", "A tu manera"),
+        LanguageDropdownLabel => tr("Language", "Idioma"),
+        KeyboardDropdownLabel => tr("Keyboard", "Teclado"),
+        TimezoneSectionTitle => tr("Region & time", "Región y hora"),
+        AccessibilitySectionTitle => tr("Accessibility", "Accesibilidad"),
+        HighContrastOption => tr("High contrast", "Alto contraste"),
+        LargeCursorOption => tr("Large text & cursor", "Texto y cursor grandes"),
+        A11ySettingToggleOptionOn => tr("On", "Sí"),
+        A11ySettingToggleOptionOff => tr("Off", "No"),
+        NetworkSectionTitle => tr("Network", "Red"),
+        OsInstallDialogIntroNextButton => tr("Install Voryael", "Instalar Voryael"),
+        OsInstallDialogErrorViewLogs => tr("View logs", "Ver registro"),
+        OsInstallDialogErrorNoDestSubtitle => tr(
+            "Use primary ATA, ICH9 SATA port 0 or a single NVMe controller with namespace 1.",
+            "Use ATA primario, SATA ICH9 puerto 0 o un controlador NVMe con espacio de nombres 1.",
+        ),
+        OsInstallDialogConfirmTitle => tr("Confirm installation", "Confirmar instalación"),
+        OsInstallDialogSuccessTitle => tr("Installation complete", "Instalación completa"),
+        OsInstallDialogErrorTitle => tr("Installation stopped", "Instalación detenida"),
+        OsInstallDialogInProgressTitle => tr("Installing Voryael", "Instalando Voryael"),
+        OsInstallDialogServiceLogsTitle => tr("Service log", "Registro"),
+        ThemeSelectionScreenTitle => tr("Personalize", "Personalizar"),
+        LocalPasswordSetupSubtitle => tr(
+            "Use 4–16 printable ASCII characters.",
+            "Use de 4 a 16 caracteres ASCII imprimibles.",
+        ),
+        _ => unreachable!("Only native catalog keys can reach setup"),
+    }
 }
 impl Ui {
-    pub(super) fn new() -> Self {
+    pub fn new(access: u8) -> Self {
         let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
-        platform::set_platform(Box::new(Board(window.clone()))).expect("installer platform");
-        let view = Installer::new().expect("installer view");
-        let reply = Rc::new(RefCell::new(None));
+        platform::set_platform(Box::new(Board(window.clone()))).expect("OOBE platform");
+        let view = Installer::new().expect("OOBE view");
+        let reply = Rc::new(Cell::new(None));
         let sink = reply.clone();
-        view.on_answer(move |s| {
-            *sink.borrow_mut() = Some(
-                if s.len() <= 64 && s.bytes().all(|c| (32..=126).contains(&c)) {
-                    Response::Text(Zeroizing::new(s.as_bytes().to_vec()))
-                } else {
-                    Response::Cancel
-                },
-            );
-        });
-        let sink = reply.clone();
-        view.on_action(move |i| *sink.borrow_mut() = Some(Response::Action(i)));
-        let sink = reply.clone();
-        view.global::<StorageState>()
-            .on_rescan(move || *sink.borrow_mut() = Some(Response::Action(1)));
-        let sink = reply.clone();
-        view.on_cancel(move || *sink.borrow_mut() = Some(Response::Cancel));
-        view.set_version(env!("CARGO_PKG_VERSION").into());
-        view.set_codename(env!("VORYAEL_CODENAME").into());
-        view.set_diagnostics(crate::limine::cmdline() == "installer diagnostics");
+        view.on_action(move |i| sink.set(Some(i as usize)));
+        view.set_release(
+            concat!(
+                "v",
+                env!("CARGO_PKG_VERSION"),
+                "  /  ",
+                env!("VORYAEL_CODENAME")
+            )
+            .into(),
+        );
         let size = framebuffer::dimensions();
         assert!(
             size.0 > 0
@@ -88,10 +113,12 @@ impl Ui {
         mouse::set_bounds(size.0, size.1);
         let scale = if size.0 >= 3840 && size.1 >= 2160 {
             2.
+        } else if size.0 >= 2560 && size.1 >= 1440 {
+            1.5
         } else {
             1.
         };
-        view.show().expect("show installer");
+        view.show().expect("show OOBE");
         window.dispatch_event(WindowEvent::ScaleFactorChanged {
             scale_factor: scale,
         });
@@ -103,23 +130,34 @@ impl Ui {
             size,
             scale,
             cursor: mouse::position(),
-            last_progress: 0,
-            tab_navigation: false,
+            touch: if crate::limine::boot_mode() == crate::limine::BootMode::Safe {
+                None
+            } else {
+                crate::touch::Touch::open()
+            },
             pixels: vec![Rgb8Pixel::default(); size.0 * size.1],
             frame: vec![0; size.0 * size.1],
+            section: "VORYAEL SETUP",
+            step: Screen::Welcome.initial(),
+            next_focus: 0,
+            access,
+            message: String::new(),
+            #[cfg(feature = "installer-media")]
+            log: String::new(),
+            #[cfg(feature = "installer-media")]
+            phase: None,
+            #[cfg(feature = "installer-media")]
+            started: 0,
+            #[cfg(feature = "installer-media")]
+            last_progress: 0,
         }
     }
-    fn reset(&self) {
-        self.reply.borrow_mut().take();
-        self.view.set_editing(false);
-        self.view.global::<InstallState>().set_state(0);
-    }
+    // Keep the native BSP-only damage presenter. Interrupts only enqueue input.
     fn paint(&mut self) {
         platform::update_timers_and_animations();
         let mut damage = Default::default();
-        self.window.draw_if_needed(|r| {
-            damage = r.render(&mut self.pixels, self.size.0);
-        });
+        self.window
+            .draw_if_needed(|r| damage = r.render(&mut self.pixels, self.size.0));
         let pos = mouse::position();
         let mut regions: Vec<_> = damage
             .iter()
@@ -128,8 +166,10 @@ impl Ui {
         if regions.is_empty() && pos == self.cursor {
             return;
         }
-        regions.push(Rect::new(self.cursor.0, self.cursor.1, 8, 14));
-        regions.push(Rect::new(pos.0, pos.1, 8, 14));
+        // Restore the largest footprint even when large text was just disabled.
+        let large = self.scale > 1. || self.access & 2 != 0;
+        regions.push(ui_art::pointer_rect(self.cursor, true));
+        regions.push(ui_art::pointer_rect(pos, large));
         self.cursor = pos;
         let bounds = Rect::new(0, 0, self.size.0, self.size.1);
         for area in regions.iter().filter_map(|r| r.intersection(bounds)) {
@@ -141,34 +181,35 @@ impl Ui {
                 }
             }
         }
-        for row in 0..14 {
-            for col in 0..=row / 2 {
-                let (x, y) = (pos.0 as usize + col, pos.1 as usize + row);
-                if x < self.size.0 && y < self.size.1 {
-                    self.frame[y * self.size.0 + x] = if col == 0 || col == row / 2 {
-                        0x161620
-                    } else {
-                        0xffffff
-                    }
-                }
-            }
-        }
-        for rect in regions {
+        ui_art::draw_pointer(&mut self.frame, self.size.0, pos, large);
+        for rect in regions.into_iter().filter_map(|r| r.intersection(bounds)) {
             display::present(&self.frame, self.size.0, rect);
         }
     }
-    fn events(&mut self, shortcuts: &[keyboard::Key]) -> Option<Response> {
-        use keyboard::Key;
+    fn events(&mut self) -> Option<Key> {
         usb::poll();
         keyboard::poll();
-        if super::NETWORK.load(super::Relaxed) {
+        if NETWORK.load(Relaxed) || crate::wifi::enabled() {
             crate::net::poll();
+        }
+        if let Some((x, y)) = self.touch.as_mut().and_then(|t| t.tap()) {
+            let position = slint::LogicalPosition::new(
+                x as f32 * self.size.0 as f32 / (32768. * self.scale),
+                y as f32 * self.size.1 as f32 / (32768. * self.scale),
+            );
+            let button = platform::PointerEventButton::Left;
+            self.window
+                .dispatch_event(WindowEvent::PointerPressed { position, button });
+            self.window
+                .dispatch_event(WindowEvent::PointerReleased { position, button });
+            self.window.dispatch_event(WindowEvent::PointerExited);
+            return None;
         }
         while let Some(e) = mouse::take_event() {
             let position =
                 slint::LogicalPosition::new(e.x as f32 / self.scale, e.y as f32 / self.scale);
             let button = platform::PointerEventButton::Left;
-            let event = match e.kind {
+            self.window.dispatch_event(match e.kind {
                 mouse::EVENT_MOVE => WindowEvent::PointerMoved { position },
                 mouse::EVENT_BUTTON_DOWN if e.button == mouse::BUTTON_LEFT => {
                     WindowEvent::PointerPressed { position, button }
@@ -176,238 +217,341 @@ impl Ui {
                 mouse::EVENT_BUTTON_UP if e.button == mouse::BUTTON_LEFT => {
                     WindowEvent::PointerReleased { position, button }
                 }
-                mouse::EVENT_WHEEL => WindowEvent::PointerScrolled {
-                    position,
-                    delta_x: 0.,
-                    delta_y: e.scroll as f32 * 32.,
-                },
                 _ => continue,
-            };
-            self.window.dispatch_event(event);
-            if self.reply.borrow().is_some() {
-                break;
-            }
-        }
-        while self.reply.borrow().is_none() {
-            let Some(e) = keyboard::take_event() else {
-                break;
-            };
-            if e.pressed && e.key == Key::Tab {
-                self.tab_navigation = true;
-            }
-            if e.pressed && !e.repeat && !(e.key == Key::Enter && self.tab_navigation) {
-                if let Some(i) = shortcuts.iter().position(|k| *k == e.key) {
-                    return Some(Response::Action(i as i32));
-                }
-            }
-            let text = match e.key {
-                Key::Char(c) => SharedString::from(
-                    core::str::from_utf8(core::slice::from_ref(&c)).unwrap_or(""),
-                ),
-                Key::Enter => platform::Key::Return.into(),
-                Key::Tab => platform::Key::Tab.into(),
-                Key::Backspace => platform::Key::Backspace.into(),
-                Key::Escape => platform::Key::Escape.into(),
-                Key::Left => platform::Key::LeftArrow.into(),
-                Key::Right => platform::Key::RightArrow.into(),
-                Key::Up => platform::Key::UpArrow.into(),
-                Key::Down => platform::Key::DownArrow.into(),
-                Key::Delete => platform::Key::Delete.into(),
-                _ => continue,
-            };
-            self.window.dispatch_event(if e.pressed {
-                WindowEvent::KeyPressed { text }
-            } else {
-                WindowEvent::KeyReleased { text }
             });
+            if self.reply.get().is_some() {
+                return None;
+            }
         }
-        self.reply.borrow_mut().take()
+        while let Some(e) = keyboard::take_event() {
+            if e.pressed && !e.repeat && !e.alt && !e.ctrl && !e.super_key {
+                return Some(e.key);
+            }
+        }
+        None
     }
-    fn wait(&mut self, keys: &[keyboard::Key]) -> Response {
-        self.tab_navigation = false;
-        loop {
+    pub fn signal(&self, handler: &str) -> &'static [Signal] {
+        self.step.dispatch(handler)
+    }
+    #[cfg(feature = "installer-media")]
+    pub fn modal(&mut self, handler: &str, dialog: Signal) -> bool {
+        let [effect, Signal::Focus(control)] = self.signal(handler) else {
+            return false;
+        };
+        if *effect != dialog {
+            return false;
+        }
+        self.next_focus = match *control {
+            "closeConfirmDialogButton" | "serviceLogsLink" => 1,
+            "osInstallIntroNextButton" | "closeServiceLogsDialog" => 0,
+            _ => return false,
+        };
+        true
+    }
+    #[cfg(all(feature = "installed-system", feature = "ext4-qualification"))]
+    pub fn preview(&self, accent: u8, wallpaper: u8) {
+        let mut frame = vec![0; 640 * 320];
+        crate::wm::setup_artwork(&mut frame, 640, 320, wallpaper);
+        let mut image = slint::SharedPixelBuffer::<Rgb8Pixel>::new(640, 320);
+        for (dst, pixel) in image.make_mut_slice().iter_mut().zip(frame) {
+            let [_, r, g, b] = pixel.to_be_bytes();
+            *dst = Rgb8Pixel { r, g, b };
+        }
+        self.view.set_artwork(slint::Image::from_rgb8(image));
+        self.view.set_preview(true);
+        self.view.set_accent(slint::Color::from_argb_encoded(
+            0xff000000 | crate::wm::ACCENTS[accent as usize],
+        ));
+    }
+    #[cfg(feature = "installer-media")]
+    pub fn map(&self, ranges: &[(usize, usize)], total: usize) {
+        let colors = [0xaaa6bb, 0x8990a7, 0xb19dff, 0x77dad2, 0x97bfff, 0xffba8c];
+        let bars = ranges
+            .iter()
+            .zip(colors)
+            .map(|(&(start, len), rgb)| voryael_install_ui::Partition {
+                start: start as f32 / total as f32,
+                length: len as f32 / total as f32,
+                tint: slint::Color::from_argb_encoded(0xff000000 | rgb),
+            })
+            .collect::<Vec<_>>();
+        self.view.set_partitions(ModelRc::from(bars.as_slice()));
+    }
+    fn show(&mut self, step: Step, title: &str, detail: &str, labels: &[&str], editing: bool) {
+        // onBeforeHide: discard stale callbacks and form state, then
+        // onBeforeShow: apply the new step data before restoring focus.
+        self.reply.set(None);
+        if let Some(touch) = &mut self.touch {
+            touch.discard();
+        }
+        self.view.set_field("".into());
+        self.view.set_editing(editing);
+        self.view.set_focused(
+            core::mem::take(&mut self.next_focus).min(labels.len().saturating_sub(1)) as i32,
+        );
+        self.view.set_welcome(step == Step::Greeting);
+        self.view.set_loading(step.binding().2);
+        self.view.set_logs(self.section == "INSTALL LOG");
+        self.view.set_progress(-1.);
+        self.view.set_message(self.message.as_str().into());
+        self.message.clear();
+        self.view.set_large(self.access & 2 != 0);
+        self.view.set_contrast(self.access & 1 != 0);
+        self.view
+            .set_reduced(self.access & 4 != 0 || self.size.1 < 670);
+        let section = match self.section {
+            "VORYAEL INSTALLER" => tr(self.section, "INSTALADOR DE VORYAEL"),
+            "INSTALL LOG" => tr(self.section, "REGISTRO DE INSTALACIÓN"),
+            _ => self.section,
+        };
+        self.view.set_section(section.into());
+        self.view.set_heading(title.into());
+        self.view.set_detail(detail.into());
+        self.view.set_actions(ModelRc::from(
+            labels
+                .iter()
+                .map(|s| SharedString::from(*s))
+                .collect::<Vec<_>>()
+                .as_slice(),
+        ));
+        self.view.set_help(
+            tr(
+                "Tab or arrows to move    /    Enter to select    /    Esc to go back",
+                "Tab o flechas para navegar    /    Intro para elegir    /    Esc para volver",
+            )
+            .into(),
+        );
+        if self.step != step {
+            self.view.set_shown(!self.view.get_shown());
+        }
+        self.step = step;
+        diagnostics::serial_puts(&format!(
+            "[oobe] {} / {}: {title}\n",
+            step.binding().0,
+            step.binding().1
+        ));
+        self.paint();
+    }
+    fn interact(
+        &mut self,
+        count: usize,
+        mut field: Option<&mut Vec<u8>>,
+        secret: bool,
+        watch_network: bool,
+    ) -> usize {
+        let mut focus = self.view.get_focused() as usize;
+        let status = || {
+            (
+                crate::wifi::revision(),
+                crate::net::selection().0,
+                crate::net::our_ip(),
+                crate::net::label(),
+            )
+        };
+        let state = watch_network.then(status);
+        let result = loop {
             self.paint();
-            if let Some(r) = self.events(keys) {
-                return r;
+            let key = self.events();
+            if state.is_some_and(|s| s != status()) {
+                self.reply.set(None);
+                self.next_focus = focus;
+                break REFRESH;
             }
-            unsafe { core::arch::asm!("hlt") }
-        }
-    }
-    pub(super) fn welcome(&mut self, results: &[&str], keys: &[keyboard::Key]) -> usize {
-        self.reset();
-        self.view.set_step(0);
-        self.view
-            .set_checks(strings(&["Installation media", "Boot target", "Network"]));
-        self.view.set_results(strings(results));
-        diagnostics::serial_puts("Voryael Installer\n");
-        match self.wait(keys) {
-            Response::Action(i) => i as usize,
-            _ => 1,
-        }
-    }
-    pub(super) fn select_disk(
-        &mut self,
-    ) -> Result<(usize, alloc::string::String, alloc::string::String), &'static str> {
-        self.view
-            .global::<InstallState>()
-            .set_log_messages(Default::default());
-        loop {
-            let disk = crate::ata::identify();
-            let mut rows = Vec::new();
-            let mut eligible = false;
-            if let Some((count, model, serial)) = &disk {
-                eligible = *count == super::SECTORS
-                    && !serial.is_empty()
-                    && serial.bytes().all(|c| c.is_ascii_graphic());
-                let info = crate::fs::inspect_gpt();
-                let summary = if !info.is_empty() {
-                    info.as_str()
-                } else if eligible {
-                    "Every sector must pass the blank-disk check before installation."
-                } else {
-                    "Requires a 192 MiB ATA primary master with a printable serial."
-                };
-                rows.push(DiskOverviewRow {
-                    title: model.as_str().into(),
-                    subtitle: alloc::format!("ATA · {} MiB · {}", count / 2048, serial).into(),
-                    findings: summary.into(),
-                    action: if eligible {
-                        "Select disk".into()
+            if let Some(i) = self.reply.take().filter(|i| *i < count) {
+                break i;
+            }
+            match key {
+                Some(Key::Escape) => break BACK,
+                Some(Key::Enter) => break focus,
+                Some(Key::Tab | Key::Down | Key::Right) => focus = (focus + 1) % count,
+                Some(Key::Up | Key::Left) => focus = (focus + count - 1) % count,
+                Some(Key::Char(c @ b'1'..=b'9'))
+                    if field.is_none() && usize::from(c - b'1') < count =>
+                {
+                    break usize::from(c - b'1')
+                }
+                Some(key) if field.is_some() => {
+                    let value = field.as_mut().unwrap();
+                    match key {
+                        Key::Backspace => {
+                            value.pop();
+                        }
+                        Key::Char(c @ 32..=126) if value.len() < 64 => value.push(c),
+                        _ => continue,
+                    }
+                    // The renderer never receives the actual secret.
+                    // The destructive modal opens on Back until the user types.
+                    focus = 0;
+                    let tail = &value[value.len().saturating_sub(26)..];
+                    self.view.set_field(if secret {
+                        "*".repeat(tail.len()).as_str().into()
                     } else {
-                        Default::default()
-                    },
-                    segments: ModelRc::from(
-                        &[DiskSegment {
-                            fraction: 1.,
-                            label: "ATA primary master".into(),
-                            ..Default::default()
-                        }][..],
-                    ),
-                    ..Default::default()
-                });
+                        core::str::from_utf8(tail).unwrap_or("").into()
+                    });
+                }
+                _ => unsafe { core::arch::asm!("hlt") },
             }
-            self.reset();
-            self.view.set_step(1);
-            self.view
-                .global::<StorageState>()
-                .set_overview(ModelRc::from(rows.as_slice()));
-            self.view.set_detail("Offline installation uses the whole blank disk. Manual partitioning and resizing are unavailable.".into());
-            self.view.set_actions(strings(&["Back"]));
-            // Footer action zero is reserved for the disk card.
-            diagnostics::serial_puts("Disk overview\n");
-            let action = self.wait(&[
-                keyboard::Key::Enter,
-                keyboard::Key::Char(b'r'),
-                keyboard::Key::Escape,
-            ]);
-            match action {
-                Response::Action(0) if eligible => return disk.ok_or("Disk disappeared"),
-                Response::Action(1) => continue,
-                _ => return Err("Target not selected"),
-            }
-        }
+            self.view.set_focused(focus as i32);
+        };
+        self.view.set_field("".into());
+        self.view.set_partitions(ModelRc::default());
+        self.view.set_preview(false);
+        result
     }
-    pub(super) fn menu(
+    pub fn pick(&mut self, step: Step, title: &str, detail: &str, labels: &[&str]) -> usize {
+        self.show(step, title, detail, labels, false);
+        self.interact(labels.len(), None, false, false)
+    }
+    pub fn network_menu(
         &mut self,
+        step: Step,
         title: &str,
         detail: &str,
         labels: &[&str],
-        keys: &[keyboard::Key],
     ) -> usize {
-        self.reset();
-        self.view.set_step(2);
-        self.view
-            .set_detail(alloc::format!("{title}\n\n{detail}").into());
-        self.view.set_actions(strings(labels));
-        diagnostics::serial_puts(&alloc::format!("{title}\n"));
-        match self.wait(keys) {
-            Response::Action(i) => i as usize,
-            _ => 0,
-        }
+        self.show(step, title, detail, labels, false);
+        self.interact(labels.len(), None, false, true)
     }
-    pub(super) fn input(
+    pub fn ask(
         &mut self,
-        step: i32,
+        step: Step,
         title: &str,
         hint: &str,
         secret: bool,
-        confirm: &str,
-    ) -> Result<Zeroizing<Vec<u8>>, &'static str> {
-        self.reset();
-        self.view.set_step(step);
-        self.view.set_actions(strings(&[]));
-        self.view.set_heading(title.into());
-        self.view.set_detail(hint.into());
-        self.view.set_secret(secret);
-        self.view.set_confirm_label(confirm.into());
-        self.view.set_editing(true);
-        diagnostics::serial_puts(&alloc::format!("{title}\n"));
-        let reply = self.wait(&[]);
-        self.view.set_editing(false);
-        // Commit removal before the next field opens. Otherwise Slint may
-        // coalesce false/true and reuse the previous field and its contents.
-        self.paint();
-        match reply {
-            Response::Text(v) => Ok(v),
-            _ => Err("Cancelled or invalid input"),
+        action: &str,
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        self.show(step, title, hint, &[action, tr("Back", "Volver")], true);
+        let mut value = Zeroizing::new(Vec::with_capacity(64));
+        let submitted = self.interact(2, Some(&mut value), secret, false) == 0;
+        if secret {
+            keyboard::flush()
+        }
+        submitted.then_some(value)
+    }
+    pub fn access(&mut self) {
+        loop {
+            let flag = |bit| {
+                if self.access & bit != 0 {
+                    text(Message::A11ySettingToggleOptionOn)
+                } else {
+                    text(Message::A11ySettingToggleOptionOff)
+                }
+            };
+            let buttons = [
+                format!("{}: {}", text(Message::HighContrastOption), flag(1)),
+                format!("{}: {}", text(Message::LargeCursorOption), flag(2)),
+                format!("{}: {}", tr("Reduce motion", "Reducir movimiento"), flag(4)),
+            ];
+            match self.pick(
+                Step::Accessibility,
+                text(Message::AccessibilitySectionTitle),
+                "",
+                &[&buttons[0], &buttons[1], &buttons[2], tr("Done", "Listo")],
+            ) {
+                i @ 0..=2 => self.access ^= 1 << i,
+                _ if self.signal("closeAccessibilitySection")
+                    == [Signal::Show(Screen::Welcome.initial())] =>
+                {
+                    break
+                }
+                _ => {}
+            }
         }
     }
-    pub(super) fn progress(
+    #[cfg(feature = "installed-system")]
+    pub fn busy(&mut self, title: &str) {
+        self.show(Step::Progress, title, "", &[], false);
+        self.view.set_help("".into());
+        self.paint();
+    }
+    #[cfg(feature = "installer-media")]
+    pub fn progress(
         &mut self,
-        title: &str,
+        phase: super::deploy::Phase,
         done: usize,
         total: usize,
     ) -> Result<(), &'static str> {
         let now = timer::ticks();
-        if done != 0 && done != total && now - self.last_progress < 10 {
+        use super::deploy::Phase::*;
+        let (en, es) = match phase {
+            Media => ("Checking installation media", "Verificando el medio"),
+            Retry => (
+                "Checking interrupted copy",
+                "Verificando la copia interrumpida",
+            ),
+            Scan => ("Checking every sector", "Comprobando todos los sectores"),
+            Copy => ("Copying offline payload", "Copiando el sistema"),
+            Verify => ("Verifying disk", "Verificando el disco"),
+            First => (
+                "Preparing first ext4 profile",
+                "Preparando el primer perfil ext4",
+            ),
+            Second => (
+                "Preparing second ext4 profile",
+                "Preparando el segundo perfil ext4",
+            ),
+            Publish => ("Publishing first run", "Preparando el primer inicio"),
+        };
+        let title = tr(en, es);
+        if Some(phase) != self.phase || phase == Media {
+            self.phase = Some(phase);
+            self.started = now;
+            self.log.push_str(title);
+            self.log.push('\n');
+            self.section = tr("INSTALLATION", "INSTALACIÓN");
+            let cancel = [tr("Cancel", "Cancelar")];
+            self.show(
+                Step::InProgress,
+                text(Message::OsInstallDialogInProgressTitle),
+                title,
+                if phase.cancellable() { &cancel } else { &[] },
+                false,
+            );
+            diagnostics::serial_puts(&format!("{en}\n"));
+            self.view.set_help("".into());
+        } else if done < total && now - self.last_progress < 10 {
             return Ok(());
         }
         self.last_progress = now;
-        let state = self.view.global::<InstallState>();
-        state.set_state(1);
-        state.set_phase_label(title.into());
-        state.set_phase(done as i32);
-        state.set_total_phases(total as i32);
-        if done == 0 || done == total {
-            use slint::Model;
-            let mut messages: Vec<_> = state.get_log_messages().iter().collect();
-            messages.push(voryael_install_ui::LogMessage {
-                text: title.into(),
-                level: 1,
-            });
-            state.set_log_messages(ModelRc::from(messages.as_slice()));
-            diagnostics::serial_puts(&alloc::format!("{title}\n"))
+        if total == 0 {
+            self.paint();
+            return Ok(());
         }
+        let elapsed = now - self.started;
+        let eta = if elapsed >= 500 && done >= total / 20 && done != 0 {
+            format!(
+                "\n{}: ~{} s",
+                tr("Time left in this step", "Tiempo restante de este paso"),
+                elapsed * (total - done) as u64 / done as u64 / 100
+            )
+        } else {
+            String::new()
+        };
+        self.view.set_detail(
+            format!(
+                "{title}\n{}%   /   {done} {} {total} {}{eta}",
+                100 * done / total,
+                tr("of", "de"),
+                tr("sectors", "sectores")
+            )
+            .as_str()
+            .into(),
+        );
+        self.view.set_progress(done as f32 / total as f32);
         self.paint();
-        if matches!(
-            self.events(&[keyboard::Key::Escape]),
-            Some(Response::Action(_) | Response::Cancel)
-        ) {
-            return Err("Installation cancelled before account publication");
+        let key = self.events();
+        if phase.cancellable()
+            && (matches!(key, Some(Key::Escape | Key::Enter)) || self.reply.take() == Some(0))
+        {
+            return Err("Installation cancelled. Retry an interrupted copy with the same media and partition sizes.");
         }
         Ok(())
     }
-    pub(super) fn finished(&mut self, result: Result<(), &str>) {
-        let state = self.view.global::<InstallState>();
-        let label = match result {
-            Ok(()) => "Installation complete",
-            Err(_) => "Installation stopped",
-        };
-        let message = result
-            .err()
-            .unwrap_or("Offline payload and account record verified.");
-        state.set_state(if result.is_ok() { 2 } else { 3 });
-        state.set_shell_notice("Remove the installation media before rebooting.".into());
-        state.set_log_messages(ModelRc::from(
-            &[voryael_install_ui::LogMessage {
-                text: message.into(),
-                level: if result.is_ok() { 1 } else { 4 },
-            }][..],
-        ));
-        diagnostics::serial_puts(&alloc::format!("{label}\n{message}\n"));
-        let reply = self.wait(&[keyboard::Key::Enter]);
-        if result.is_ok() && matches!(reply, Response::Action(2)) {
-            crate::acpi::restart();
-        }
+}
+impl Drop for Ui {
+    fn drop(&mut self) {
+        let _ = self.view.hide();
+        keyboard::flush();
+        mouse::flush_events();
     }
 }

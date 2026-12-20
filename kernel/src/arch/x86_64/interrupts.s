@@ -77,17 +77,22 @@ ISR_NOERR 46
 ISR_NOERR 47
 ISR_NOERR 80
 ISR_NOERR 81
+ISR_NOERR 82
 ISR_NOERR 240
 ISR_NOERR 241
 ISR_NOERR 242
 ISR_NOERR 255
 
 # Enter on Limine's AP stack; use the BSP root containing the guarded
-# worker stacks before jumping onto one. Only kernel code runs on APs.
+# worker stacks before jumping onto one. User slices install their own CR3.
 .global worker_entry
 worker_entry:
     cli
     cld
+    mov %cr0,%rax
+    and $-13,%rax
+    or $0x22,%rax
+    mov %rax,%cr0
     mov core_root(%rip), %rax
     mov %rax, %cr3
     mov 24(%rdi), %rsp
@@ -95,27 +100,10 @@ worker_entry:
     mov %cr4,%rax
     or $0x600,%rax
     mov %rax,%cr4
-    lgdt worker_gdtr(%rip)
-    pushq $8
-    lea 1f(%rip),%rax
-    push %rax
-    lretq
-1:
-    mov $16,%eax
-    mov %eax,%ss
-    mov %eax,%ds
-    mov %eax,%es
+    fninit
+    ldmxcsr kernel_mxcsr(%rip)
     call worker_start
     ud2
-
-.section .rodata
-.balign 8
-worker_gdt:
-.quad 0, 0x00af9a000000ffff, 0x00cf92000000ffff
-worker_gdtr:
-.word 23
-.quad worker_gdt
-.section .text
 
 .global isr_common
 .type isr_common, @function
@@ -142,12 +130,39 @@ isr_common:
     cld
     testb $3, 144(%rsp)
     jz .Lkernel_interrupt
-    subq $512, %rsp
-    fxsave64 (%rsp)
+    # AC can be set at CPL3. Clear it without requiring CLAC on older
+    # hardware. The original user RFLAGS remain in the IRET frame.
+    pushfq
+    andq $-262145, (%rsp)
+    popfq
+    cmpq $256, 120(%rsp)         # SYSCALL has already exchanged GS.
+    je 1f
+    swapgs
+1:  subq $832, %rsp
+    mov %gs:40, %eax
+    test %eax, %eax
+    jz 2f
+    # XSAVE does not zero the reserved header bits checked by XRSTOR.
+    xor %edx, %edx
+    .irp off,512,520,528,536,544,552,560,568
+    movq %rdx, \off(%rsp)
+    .endr
+    xsave64 (%rsp)
+    jmp 3f
+2:  fxsave64 (%rsp)
+3:  fninit
+    ldmxcsr kernel_mxcsr(%rip)
     mov %rsp, %rsi
     call rust_user_interrupt_handler
-    fxrstor64 (%rsp)
-    addq $512, %rsp
+    mov %gs:40, %eax
+    test %eax, %eax
+    jz 4f
+    xor %edx, %edx
+    xrstor64 (%rsp)
+    jmp 5f
+4:  fxrstor64 (%rsp)
+5:  addq $832, %rsp
+    swapgs
     jmp .Lrestore_interrupt
 .Lkernel_interrupt:
     # An IRQ can interrupt any instruction, not just a call boundary.
@@ -205,4 +220,8 @@ switch_context:
     popq %rbp
     ret
 
+.section .rodata
+.balign 4
+.global kernel_mxcsr
+kernel_mxcsr: .long 0x1f80
 .section .note.GNU-stack,"",@progbits

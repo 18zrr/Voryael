@@ -9,9 +9,9 @@ pub(super) struct Ring {
     cycle: bool,
 }
 impl Ring {
-    pub fn new(wide: bool) -> Result<Self> {
+    pub fn new(dev: crate::pci::device::Function, wide: bool) -> Result<Self> {
         Ok(Self {
-            page: Dma::new(wide)?,
+            page: Dma::new(dev, wide)?,
             next: 0,
             cycle: true,
         })

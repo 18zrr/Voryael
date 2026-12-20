@@ -13,6 +13,13 @@ limine_base_revision:
 .quad 0xf9562b2d5c95a6c8, 0x6a7b384944536bdc, 0
 .quad 0
 
+# Early volume probes and the first desktop paint run before task stacks
+# are active. Include room for interrupt frames above Limine's 64 KiB default.
+limine_stack_size_request:
+.quad 0xc7b1dd30df4c8b88, 0x0a82e883a194f07b
+.quad 0x224ef0460a8e8926, 0xe1cb0fc25f46ea3d
+.quad 0, 0, 262144
+
 .global limine_framebuffer_request
 .global limine_mp_request
 limine_mp_request:
@@ -27,6 +34,12 @@ limine_framebuffer_request:
 .quad 0
 
 .global limine_rsdp_request
+.global limine_smbios_request
+limine_smbios_request:
+.quad 0xc7b1dd30df4c8b88, 0x0a82e883a194f07b
+.quad 0x9e9046f11e095391, 0xaa4a520fefbde5ee
+.quad 0, 0
+
 limine_rsdp_request:
 .quad 0xc7b1dd30df4c8b88, 0x0a82e883a194f07b
 .quad 0xc5e77b6b397e7b43, 0x27637845accdcf3c
@@ -78,10 +91,18 @@ limine_executable_cmdline_request:
 .extern limine_cs
 limine_start:
     cli
-    # Rust emits SSE instructions; ensure FXSR is enabled.
+    # Rust emits SSE before cpu::install. Do not inherit TS/EM, pending
+    # exceptions, the direction flag or firmware rounding modes.
+    cld
+    mov %cr0, %rax
+    and $-13, %rax
+    or $0x22, %rax
+    mov %rax, %cr0
     mov %cr4, %rax
-    or $(1 << 9), %rax
+    or $0x600, %rax
     mov %rax, %cr4
+    fninit
+    ldmxcsr kernel_mxcsr(%rip)
 
     # Limine enters in long mode with a valid stack. Remember the code selector
     # so our IDT gates use the correct one.

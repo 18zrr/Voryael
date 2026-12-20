@@ -1,4 +1,4 @@
-//! Cooperative task scheduler with per-task kernel stacks.
+//! Timer-preemptible desktop tasks with per-task kernel stacks.
 
 use crate::diagnostics;
 use crate::keyboard;
@@ -25,7 +25,6 @@ enum TaskState {
 struct Task {
     func: fn(),
     state: TaskState,
-    stack: AlignedStack,
 }
 
 struct TaskManager {
@@ -34,11 +33,13 @@ struct TaskManager {
     started: bool,
     runtime: [u64; MAX_TASKS],
     switched_at: u64,
+    queue: crate::scheduler::Queue<MAX_TASKS>,
+    yielded: u32,
 }
 
 // All three tasks execute on the boot CPU. Compare deltas on that CPU;
 // TSC units are not instruction counts, wall-clock seconds or CPU frequency.
-fn timestamp() -> u64 {
+pub(crate) fn timestamp() -> u64 {
     unsafe {
         core::arch::x86_64::_mm_lfence();
         core::arch::x86_64::_rdtsc()
@@ -52,7 +53,10 @@ pub(crate) fn accounting() -> ([u64; MAX_TASKS], [bool; MAX_TASKS]) {
     if manager.started {
         runtime[manager.current] += timestamp().saturating_sub(manager.switched_at);
     }
-    (runtime, core::array::from_fn(|i| manager.tasks[i].state == TaskState::Ready))
+    (
+        runtime,
+        core::array::from_fn(|i| manager.tasks[i].state == TaskState::Ready),
+    )
 }
 
 extern "C" {
@@ -60,36 +64,38 @@ extern "C" {
 }
 
 static mut RSPS: [u64; MAX_TASKS] = [0; MAX_TASKS];
+// Stack bytes are live Rust call frames and must never be covered by an
+// exclusive borrow of scheduler metadata.
+static mut STACKS: [AlignedStack; MAX_TASKS] =
+    [const { AlignedStack([0; STACK_SIZE]) }; MAX_TASKS];
 
 static TASKS: SpinLock<TaskManager> = SpinLock::new(TaskManager {
     tasks: [
         Task {
             func: shell_task,
             state: TaskState::Ready,
-            stack: AlignedStack([0; STACK_SIZE]),
         },
         Task {
             func: heartbeat_task,
             state: TaskState::Ready,
-            stack: AlignedStack([0; STACK_SIZE]),
         },
         Task {
             func: idle_task,
             state: TaskState::Ready,
-            stack: AlignedStack([0; STACK_SIZE]),
         },
     ],
     current: 0,
     started: false,
     runtime: [0; MAX_TASKS],
     switched_at: 0,
+    queue: crate::scheduler::Queue::new(),
+    yielded: 0,
 });
 
 /// Prepare each task's initial context frame.
 pub fn init() {
-    let manager = TASKS.lock();
     for index in 0..MAX_TASKS {
-        let top = manager.tasks[index].stack.0.as_ptr() as usize + STACK_SIZE;
+        let top = unsafe { core::ptr::addr_of_mut!(STACKS[index].0) as usize + STACK_SIZE };
         // Six saved registers plus the return address occupy 56 bytes. An extra
         // 8 bytes makes RSP 8 (mod 16) after the return into task_trampoline,
         // as required by the SysV ABI for aligned SSE stores in task functions.
@@ -106,9 +112,12 @@ pub fn init() {
 
 /// Start the first task. This call never returns.
 pub fn start() -> ! {
+    crate::interrupt::disable_interrupts();
     {
         let mut manager = TASKS.lock();
-        manager.switched_at = timestamp();
+        let now = timestamp();
+        manager.switched_at = now;
+        manager.queue.resume(now);
         manager.started = true;
     }
     let mut discarded_rsp: u64 = 0;
@@ -121,6 +130,22 @@ pub fn start() -> ! {
 
 /// Voluntarily give the CPU to the next runnable task.
 pub fn yield_now() {
+    if crate::cpu::pinned() || !crate::interrupt::interrupts_enabled() {
+        debug_assert!(false, "yield in atomic context");
+        return;
+    }
+    crate::interrupt::without_interrupts(|| schedule(true));
+}
+
+/// Called after EOI with IF clear. Never suspend a lock holder, a pending
+/// ticket, or the native broker while a foreign CR3 is installed.
+pub(crate) fn preempt() {
+    if !crate::cpu::pinned() && crate::cpu::slot() == 0 {
+        schedule(false);
+    }
+}
+
+fn schedule(voluntary: bool) {
     let (old, new_rsp) = {
         let mut manager = TASKS.lock();
         if !manager.started {
@@ -128,31 +153,38 @@ pub fn yield_now() {
         }
 
         let old = manager.current;
-        let mut next = old;
-        for step in 1..=MAX_TASKS {
-            let candidate = (old + step) % MAX_TASKS;
-            if manager.tasks[candidate].state == TaskState::Ready {
-                next = candidate;
-                break;
-            }
+        if old == IDLE_TASK && !voluntary { return; }
+        if !voluntary || old == IDLE_TASK {
+            manager.yielded = 0;
+        } else {
+            manager.yielded |= 1 << old;
         }
+        let ready = (0..IDLE_TASK).fold(0u32, |mask, i|
+            mask | (u32::from(manager.tasks[i].state == TaskState::Ready) << i));
+        let runnable = ready & !manager.yielded;
+        let now = timestamp();
+        let next = manager.queue.pick_at(old, runnable, now).unwrap_or(IDLE_TASK);
         if next == old {
             return;
         }
-        let now = timestamp();
         let elapsed = now.saturating_sub(manager.switched_at);
         manager.runtime[old] += elapsed;
         manager.switched_at = now;
         manager.current = next;
+        diagnostics::trace::count(diagnostics::trace::Counter::Switch);
+        if !voluntary {
+            diagnostics::trace::record(diagnostics::trace::Event::Switch, next as u16);
+        }
         (old, unsafe { RSPS[next] })
         // The guard is dropped here. Switching while holding it would
         // deadlock the incoming task when it locks TASKS.
     };
 
-    unsafe { switch_context(&mut RSPS[old], new_rsp) }
+    unsafe { switch_context(core::ptr::addr_of_mut!(RSPS[old]), new_rsp) }
 }
 
 extern "C" fn task_trampoline() {
+    crate::interrupt::enable_interrupts();
     let func = {
         let manager = TASKS.lock();
         manager.tasks[manager.current].func
@@ -173,8 +205,8 @@ extern "C" fn task_trampoline() {
 
 fn put_hex_byte(byte: u8) {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    diagnostics::putc(DIGITS[(byte >> 4) as usize]);
-    diagnostics::putc(DIGITS[(byte & 0x0F) as usize]);
+    diagnostics::console_putc(DIGITS[(byte >> 4) as usize]);
+    diagnostics::console_putc(DIGITS[(byte & 0x0F) as usize]);
 }
 
 fn print_mac(mac: [u8; 6]) {
@@ -217,18 +249,29 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
     };
 
     match command {
-        #[cfg(feature="installed-system")]
-        "run" => if let Err(e)=crate::native::ipc::foreground::run(args.unwrap_or("")){
-            diagnostics::println(e);
-        },
         #[cfg(feature = "installed-system")]
+        "run" => {
+            if let Err(e) = crate::native::ipc::foreground::run(args.unwrap_or("")) {
+                diagnostics::println(e);
+            }
+        }
+        #[cfg(feature = "installed-system")]
+        "pkg" if args==Some("repository") && crate::setup::session_owner() => {
+            if let Some(url)=crate::updater::REPOSITORY{
+                crate::wm::navigate(url);
+            }else{diagnostics::println("No provisioned HTTPS repository")}
+        }
+        #[cfg(feature="installed-system")]
         "pkg" => diagnostics::println(&crate::updater::run(args.unwrap_or("status"))),
         #[cfg(feature = "installed-system")]
         "logout" => crate::acpi::restart(),
         #[cfg(feature = "installed-system")]
         "lock" => crate::setup::lock(),
         #[cfg(feature = "installed-system")]
-        "disks" => { crate::setup::disks(); crate::wm::invalidate(); }
+        "disks" => {
+            crate::setup::disks();
+            crate::wm::invalidate();
+        }
         "help" => {
             diagnostics::println("Available commands:");
             #[cfg(feature="installed-system")]
@@ -242,7 +285,10 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             diagnostics::println("  pci       list PCI devices");
             diagnostics::println("  mem       memory summary");
             diagnostics::println("  net       network status");
-            diagnostics::println("  gpu       detected GPU; status, on, extend, left/right, head N, 1x/2x, clear, off");
+            diagnostics::println("  net list | dhcp ID | static ID IP/PREFIX GW DNS | priority ID N");
+            diagnostics::println("  wifi scan | list | join | save | saved | forget | disconnect | off");
+            diagnostics::println("  ping | nslookup | traceroute | http | https HOST");
+            diagnostics::println("  gpu       status, on, extend, left/right, head N, 1x/2x, clear, blit, verify, 2d, off");
             diagnostics::println("  tile      on, off, float, gap 0..48, status");
             diagnostics::println("  acpi      ACPI table pointer");
             diagnostics::println("  history   recent commands");
@@ -261,10 +307,16 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             diagnostics::println("  date      firmware wall-clock date and time");
             diagnostics::println("  meminfo   memory summary (alias of mem)");
             diagnostics::println("  tasks     kernel task IDs and cumulative TSC time");
-            diagnostics::println("  frames    compositor ticks, frames, cursor-only frames and pixels sent");
+            diagnostics::println("  kstats    per-CPU counters and recent kernel trace on serial");
+            diagnostics::println(
+                "  frames    compositor ticks, frames, cursor-only frames and pixels sent",
+            );
             diagnostics::println("  ble [scan]   USB HCI status or five-second passive scan");
             diagnostics::println("  pwd       current directory (/)");
             diagnostics::println("  mounts    list mounted paths and permissions");
+            diagnostics::println("  fsinfo    show filesystem information for a path");
+            diagnostics::println("  fscheck   check account ext4 metadata without repair");
+            diagnostics::println("  umount    sync and detach an external mount");
             diagnostics::println("  ls [path] list a directory");
             diagnostics::println("  mkdir path / touch path   create folder / file");
             diagnostics::println("  cat path  print a file (up to 64 KiB)");
@@ -275,7 +327,16 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
         "coretest" => crate::smp::exercise(),
         "frames" => {
             let (ticks, frames, cursor, pixels) = crate::wm::frame_stats();
-            for (key, value) in [("ticks=", ticks), (" frames=", frames), (" cursor=", cursor), (" pixels=", pixels)] {
+            let [n, median, p95, p99] = crate::wm::render_times();
+            diagnostics::println(&alloc::format!(
+                "scene ticks (10ms) n={n} p50={median} p95={p95} p99={p99}"
+            ));
+            for (key, value) in [
+                ("ticks=", ticks),
+                (" frames=", frames),
+                (" cursor=", cursor),
+                (" pixels=", pixels),
+            ] {
                 diagnostics::puts(key);
                 diagnostics::put_dec(value);
             }
@@ -285,7 +346,11 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
         "sysinfo" => {
             diagnostics::println(env!("VORYAEL_RELEASE_ASCII"));
             diagnostics::puts("boot: ");
-            diagnostics::println(if crate::limine::is_active() { "Limine native" } else { "PVH direct" });
+            diagnostics::println(if crate::limine::is_active() {
+                "Limine native"
+            } else {
+                "PVH direct"
+            });
             let (width, height) = crate::framebuffer::dimensions();
             if width != 0 && height != 0 {
                 diagnostics::puts("display: ");
@@ -306,14 +371,20 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             diagnostics::put_hex(crate::limine::hhdm_offset());
             diagnostics::puts("\n");
             diagnostics::puts("mac: ");
-            print_mac(crate::e1000::mac());
+            print_mac(crate::net::mac());
             diagnostics::puts("  link: ");
-            diagnostics::println(if crate::e1000::link_up() { "up" } else { "down" });
+            diagnostics::println(if crate::net::link_up() {
+                "up"
+            } else {
+                "down"
+            });
         }
         "pci" => crate::pci::scan(),
         "devices" => {
+            crate::pci::registry::report();
+            crate::pci::iommu::report();
             crate::xhci::report();
-            let (reads,writes,flushes)=crate::nvme::counts();
+            let (reads, writes, flushes) = crate::nvme::counts();
             diagnostics::puts("[nvme] reads/writes/flushes=");
             diagnostics::put_dec(reads);
             diagnostics::puts("/");
@@ -327,7 +398,11 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             }
             diagnostics::puts("\n");
         }
-        "nvmecheck" => diagnostics::println(crate::nvme::check().err().unwrap_or("NVMe range and boundary reads passed")),
+        "nvmecheck" => diagnostics::println(
+            crate::nvme::check()
+                .err()
+                .unwrap_or("NVMe range and boundary reads passed"),
+        ),
         "mem" | "meminfo" => {
             let (regions, usable) = crate::limine::memory_summary();
             diagnostics::puts("usable memory: ");
@@ -340,7 +415,10 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
         }
         "ble" => {
             if args == Some("scan") {
-                if let Err(e) = crate::xhci::bluetooth::scan() { diagnostics::println(e); return; }
+                if let Err(e) = crate::xhci::bluetooth::scan() {
+                    diagnostics::println(e);
+                    return;
+                }
             }
             let (state, count, _) = crate::xhci::bluetooth::status();
             diagnostics::puts(state);
@@ -348,11 +426,15 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             diagnostics::put_dec(count.into());
             diagnostics::puts("\n");
         }
-        "net" => {
+        "net" if args.is_none() => {
             diagnostics::puts("mac: ");
-            print_mac(crate::e1000::mac());
+            print_mac(crate::net::mac());
             diagnostics::puts("\nlink: ");
-            diagnostics::println(if crate::e1000::link_up() { "up" } else { "down" });
+            diagnostics::println(if crate::net::link_up() {
+                "up"
+            } else {
+                "down"
+            });
             diagnostics::puts("ip: ");
             print_ip(crate::net::our_ip());
             diagnostics::puts("\ngateway: ");
@@ -365,15 +447,25 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             }
             diagnostics::puts("\n");
             let wifi = crate::wifi::snapshot();
-            diagnostics::puts("Wi-Fi (PCI; no active driver): ");
+            diagnostics::puts(&crate::net::tools::interfaces());
+            diagnostics::puts("Wi-Fi (PCI): ");
             diagnostics::println(wifi.adapter);
+            diagnostics::println(&crate::wifi::status());
             diagnostics::puts("AX200 firmware: ");
             diagnostics::println(wifi.firmware);
             diagnostics::puts("AX211 files: ");
             diagnostics::println(wifi.ax211_files);
         }
-        "gpu" if args.is_some_and(|s|s.starts_with("intel-")) => {
-            diagnostics::println(&crate::display::intel::command(args.unwrap()).unwrap_or_else(alloc::string::String::from));
+        "net"|"wifi"|"ping"|"nslookup"|"traceroute"|"http"|"https"=>{
+            match crate::net::tools::command(command,args.unwrap_or("").trim()){
+                Ok(s)=>diagnostics::println(&s),Err(e)=>diagnostics::println(e),
+            }
+        }
+        "gpu" if args.is_some_and(|s| s.starts_with("intel-")) => {
+            diagnostics::println(
+                &crate::display::intel::command(args.unwrap())
+                    .unwrap_or_else(alloc::string::String::from),
+            );
         }
         "gpu" if args.is_none() => match crate::nvidia::detected() {
             Some(info) => {
@@ -391,9 +483,14 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             None => diagnostics::println("gpu: no NVIDIA display controller detected"),
         },
         "acpi" => {
+            crate::acpi::sensors();
             let rsdp = {
                 let limine = crate::limine::rsdp_address();
-                if limine != 0 { limine } else { crate::framebuffer::mb2_rsdp() }
+                if limine != 0 {
+                    limine
+                } else {
+                    crate::framebuffer::mb2_rsdp()
+                }
             };
             if rsdp != 0 {
                 diagnostics::puts("acpi rsdp=");
@@ -408,14 +505,19 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
                 diagnostics::println("history: empty");
             } else {
                 for (index, entry) in history.iter().take(history_len).enumerate() {
-                    let length = entry.iter().position(|&byte| byte == 0).unwrap_or(entry.len());
+                    let length = entry
+                        .iter()
+                        .position(|&byte| byte == 0)
+                        .unwrap_or(entry.len());
                     diagnostics::put_dec(index as u64 + 1);
                     diagnostics::puts("  ");
                     diagnostics::println(core::str::from_utf8(&entry[..length]).unwrap_or(""));
                 }
             }
         }
-        "version" => diagnostics::println(concat!(env!("VORYAEL_RELEASE_ASCII"), " (x86_64, Limine)")),
+        "version" => {
+            diagnostics::println(concat!(env!("VORYAEL_RELEASE_ASCII"), " (x86_64, Limine)"))
+        }
         "about" => {
             diagnostics::println("Voryael - an independent x86_64 operating");
             diagnostics::println("system written in Rust and assembly.");
@@ -444,60 +546,143 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
         }
         "date" => {
             if let Some(t) = crate::rtc::now() {
-                diagnostics::println(&alloc::format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02} (firmware clock)",
-                    t.year,t.month,t.day,t.hour,t.minute,t.second));
-            } else { diagnostics::println("date: RTC unavailable"); }
+                diagnostics::println(&alloc::format!(
+                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02} (firmware clock)",
+                    t.year,
+                    t.month,
+                    t.day,
+                    t.hour,
+                    t.minute,
+                    t.second
+                ));
+            } else {
+                diagnostics::println("date: RTC unavailable");
+            }
         }
+        #[cfg(feature = "installed-system")]
+        "hostname" => diagnostics::println(&crate::setup::hostname()),
         "pwd" => diagnostics::println("/"),
+        "kstats" => diagnostics::trace::report(),
         "tasks" => {
             let (runtime, live) = accounting();
             for (i, name) in TASK_NAMES.iter().enumerate() {
                 if live[i] {
-                    diagnostics::println(&alloc::format!("task {}: {} | {} TSC ticks", i + 1, name, runtime[i]));
+                    diagnostics::println(&alloc::format!(
+                        "task {}: {} | {} TSC ticks",
+                        i + 1,
+                        name,
+                        runtime[i]
+                    ));
                 }
             }
-            diagnostics::println(&alloc::format!("Kernel heap bytes: {} / {}", crate::allocator::used(), crate::allocator::HEAP_SIZE));
+            diagnostics::println(&alloc::format!(
+                "Kernel heap bytes: {} / {}",
+                crate::allocator::used(),
+                crate::allocator::HEAP_SIZE
+            ));
         }
-        "mounts"=>crate::fs::show_mounts(),
+        "mounts" => crate::fs::show_mounts(),
+        "fsinfo" | "fscheck" => {
+            let path = args.unwrap_or("/").trim();
+            #[cfg(all(feature = "installed-system", feature = "ext4-qualification"))]
+            if path == "--system" {
+                let result = crate::fs::system(|root| {
+                    if command == "fsinfo" {
+                        root.info()
+                    } else if crate::setup::session_owner() {
+                        root.check()
+                    } else {
+                        Err(voryael_fs::FsError::PermissionDenied)
+                    }
+                });
+                match result {
+                    Ok(text) => diagnostics::println(&text),
+                    Err(e) => diagnostics::println(&alloc::format!("{command}: {e}")),
+                }
+                return;
+            }
+            let result = crate::fs::at(path, false, |fs, _| {
+                if command == "fsinfo" {
+                    fs.info()
+                } else {
+                    fs.check()
+                }
+            });
+            match result {
+                Ok(text) => diagnostics::println(&text),
+                Err(e) => diagnostics::println(&alloc::format!("{command}: {e}")),
+            }
+        }
+        "umount" => match crate::fs::unmount_external(args.unwrap_or("").trim()) {
+            Ok(()) => diagnostics::println("Volume unmounted"),
+            Err(e) => diagnostics::println(&alloc::format!("umount: {e}")),
+        },
         "ls" => match crate::fs::list(args.unwrap_or("").trim()) {
-            Ok(entries) => for (name, directory) in entries {
-                diagnostics::puts(&name);
-                diagnostics::println(if directory { "/" } else { "" });
-            },
+            Ok(entries) => {
+                for (name, directory) in entries {
+                    diagnostics::puts(&name);
+                    diagnostics::println(if directory { "/" } else { "" });
+                }
+            }
             Err(e) => diagnostics::println(&alloc::format!("ls: {e}")),
         },
-        "mkdir" | "touch" | "cat" | "put" | "rename" | "rm" | "sync" => {
-            use voryael_fs::{FsError,vfs::Edit};
-            let args=args.unwrap_or("").trim();
-            let (path,value)=if matches!(command,"put"|"rename"){args.split_once(' ').unwrap_or((args,""))}else{(args,"")};
-            let write=!matches!(command,"cat"|"sync");
-            let result = crate::fs::at(path,write,|fs,path| {
-                if write && path.is_empty(){return Err(FsError::InvalidPath);}
-                match command {
-                    "mkdir"=>fs.edit(path,Edit::Mkdir)?,
-                    "touch"=>fs.edit(path,Edit::Touch)?,
-                    "put"=>fs.edit(path,Edit::Write(value.as_bytes()))?,
-                    "rename"=>fs.edit(path,Edit::Rename(value))?,
-                    "rm"=>fs.edit(path,Edit::Delete)?,
-                    "sync"=>fs.sync()?,
-                    _ => {
-                        let file=fs.open(path)?;
-                        if file.is_directory {return Err(FsError::InvalidPath);}
-                        let size=file.size;
-                        let data=fs.preview(&file)?;
-                        for b in data {
-                            diagnostics::putc(if b == b'\n' || b == b'\t' || (32..=126).contains(&b) { b } else { b'.' });
+        "cat" => {
+            // Return the owned preview before printing: neither serial waits
+            // nor rendering a long file should hold the mount-table lock.
+            let result = crate::fs::at(args.unwrap_or("").trim(), false, |fs, path| {
+                let file = fs.open(path)?;
+                if file.is_directory {
+                    return Err(voryael_fs::FsError::InvalidPath);
+                }
+                Ok((fs.preview(&file)?, file.size))
+            });
+            match result {
+                Ok((mut data, size)) => {
+                    for byte in &mut data {
+                        if !matches!(*byte, b'\n' | b'\t' | b' '..=b'~') {
+                            *byte = b'.';
                         }
-                        diagnostics::println("");
-                        if size > 65536 { diagnostics::println("[cat: output limited to 64 KiB]"); }
                     }
+                    diagnostics::println(core::str::from_utf8(&data).expect("sanitized ASCII"));
+                    if size > 65536 {
+                        diagnostics::println("[cat: output limited to 64 KiB]");
+                    }
+                }
+                Err(e) => diagnostics::println(&alloc::format!("cat: {e}")),
+            }
+        }
+        "mkdir" | "touch" | "put" | "rename" | "rm" | "sync" => {
+            use voryael_fs::{vfs::Edit, FsError};
+            let args = args.unwrap_or("").trim();
+            let (path, value) = if matches!(command, "put" | "rename") {
+                args.split_once(' ').unwrap_or((args, ""))
+            } else {
+                (args, "")
+            };
+            let write = command != "sync";
+            let result = crate::fs::at(path, write, |fs, path| {
+                if write && path.is_empty() {
+                    return Err(FsError::InvalidPath);
+                }
+                match command {
+                    "mkdir" => fs.edit(path, Edit::Mkdir)?,
+                    "touch" => fs.edit(path, Edit::Touch)?,
+                    "put" => fs.edit(path, Edit::Write(value.as_bytes()))?,
+                    "rename" => fs.edit(path, Edit::Rename(value))?,
+                    "rm" => fs.edit(path, Edit::Delete)?,
+                    _ => fs.sync()?,
                 }
                 Ok(())
             });
-            if let Err(e) = result { diagnostics::println(&alloc::format!("{command}: {e}")); }
+            if let Err(e) = result {
+                diagnostics::println(&alloc::format!("{command}: {e}"));
+            }
         }
         "flip" => crate::framebuffer::cycle_orientation(),
-        "gpu" => diagnostics::println(&crate::display::gpu::command(args.unwrap_or("status")).unwrap_or_else(alloc::string::String::from)),
+        "gpu" => diagnostics::println(
+            &crate::display::gpu::command(args.unwrap_or("status"))
+                .unwrap_or_else(alloc::string::String::from),
+        ),
         "tile" => diagnostics::println(&crate::wm::tiling::command(args.unwrap_or("status"))),
         "display" => match args {
             Some(text) => match crate::display::parse(text) {
@@ -526,7 +711,9 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
                 diagnostics::puts(crate::display::backend_name());
                 diagnostics::puts("\n");
                 diagnostics::println("refresh: controlled by the host display, not the guest");
-                diagnostics::println("physical GPUs need a native display driver (not implemented)");
+                diagnostics::println(
+                    "physical GPUs need a native display driver (not implemented)",
+                );
             }
         },
         "pointer" => {
@@ -546,55 +733,139 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
 }
 
 /// Interactive line-editing shell over the PS/2 keyboard.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TabAction {
+    New,
+    Close,
+    Next(bool),
+    Select(usize),
+}
+
+#[derive(Clone, Copy)]
+struct Prompt {
+    line: [u8; 128],
+    length: usize,
+    history: [[u8; 128]; 16],
+    history_len: usize,
+    history_index: usize,
+}
+impl Default for Prompt {
+    fn default() -> Self {
+        Self {
+            line: [0; 128],
+            length: 0,
+            history: [[0; 128]; 16],
+            history_len: 0,
+            history_index: 0,
+        }
+    }
+}
+
+fn switch_tab(
+    action: TabAction,
+    saved: &mut [Prompt; crate::framebuffer::TAB_LIMIT],
+    current: &mut Prompt,
+) {
+    use crate::framebuffer::{self as fb, TAB_LIMIT};
+    let (active, mut mask) = fb::tabs();
+    let open = |n: usize| mask & (1 << n) != 0;
+    let next = match action {
+        TabAction::New => (0..TAB_LIMIT).find(|&n| !open(n)),
+        TabAction::Select(n) => (n < TAB_LIMIT && open(n)).then_some(n),
+        TabAction::Close | TabAction::Next(_) => {
+            let step = if action == TabAction::Next(true) {
+                TAB_LIMIT - 1
+            } else {
+                1
+            };
+            (1..TAB_LIMIT)
+                .map(|i| (active + i * step) % TAB_LIMIT)
+                .find(|&n| open(n))
+        }
+    };
+    let Some(next) = next.filter(|&n| n != active) else {
+        return;
+    };
+    if action == TabAction::Close {
+        mask &= !(1 << active);
+        *current = Prompt::default();
+    }
+    saved[active] = core::mem::take(current);
+    *current = core::mem::take(&mut saved[next]);
+    fb::select_tab(next, mask | (1 << next));
+    if action == TabAction::New {
+        diagnostics::puts("voryael> ");
+    }
+}
+
 fn shell_task() {
     const CAPACITY: usize = 16;
+    let mut touch = crate::touch::Touch::discover();
 
-    diagnostics::println(concat!(env!("VORYAEL_RELEASE_ASCII"), " - interactive shell"));
+    diagnostics::println(concat!(
+        env!("VORYAEL_RELEASE_ASCII"),
+        " - interactive shell"
+    ));
     diagnostics::println("Type 'help' for available commands.");
     diagnostics::puts("voryael> ");
 
-    let mut line = [0u8; 128];
-    let mut length = 0usize;
-    let mut history = [[0u8; 128]; CAPACITY];
-    let mut history_len = 0usize;
-    let mut history_index = 0usize;
+    let mut saved = [Prompt::default(); crate::framebuffer::TAB_LIMIT];
+    let mut prompt = Prompt::default();
+    let mut next_power = 0;
 
     loop {
+        if timer::ticks() >= next_power {
+            next_power = timer::ticks() + 10;
+            if crate::acpi::power_button() && !crate::wm::prompt_for_unsaved_draft() {
+                crate::acpi::shutdown();
+            }
+        }
         keyboard::poll();
         crate::usb::poll();
 
         // Mouse events drive the window manager.
         macro_rules! dispatch {
-            ($action:expr) => { match $action {
-                crate::wm::Action::Shutdown => crate::acpi::shutdown(),
-                crate::wm::Action::Restart => crate::acpi::restart(),
-                #[cfg(feature = "installed-system")]
-                crate::wm::Action::Logout => crate::acpi::restart(),
-                #[cfg(not(feature = "installed-system"))]
-                crate::wm::Action::Logout => {
-                    line.fill(0);
-                    length=0;
-                    history.fill([0;128]);
-                    history_len=0;
-                    history_index=0;
-                    crate::framebuffer::clear_screen();
-                    diagnostics::puts("voryael> ");
+            ($action:expr) => {
+                match $action {
+                    crate::wm::Action::Network(i)=>crate::wm::network_action(i),
+                    crate::wm::Action::Shutdown => crate::acpi::shutdown(),
+                    crate::wm::Action::Restart => crate::acpi::restart(),
+                    #[cfg(feature = "installed-system")]
+                    crate::wm::Action::Logout => crate::acpi::restart(),
+                    #[cfg(not(feature = "installed-system"))]
+                    crate::wm::Action::Logout => {
+                        prompt = Prompt::default();
+                        saved.fill(Prompt::default());
+                        crate::framebuffer::select_tab(0, 1);
+                        crate::framebuffer::clear_screen();
+                        diagnostics::puts("voryael> ");
+                    }
+                    crate::wm::Action::Disks => inspect_disks(),
+                    crate::wm::Action::Tab(action) => switch_tab(action, &mut saved, &mut prompt),
+                    #[cfg(feature = "installed-system")]
+                    crate::wm::Action::Foreground(app) => {
+                        if let Err(e) = crate::native::ipc::foreground::run(app) {
+                            diagnostics::println(e);
+                        }
+                    }
+                    crate::wm::Action::DisplayMode(w, h) => {
+                        let _ = crate::wm::apply_display(w, h);
+                    }
+                    crate::wm::Action::None => {}
                 }
-                crate::wm::Action::Disks => inspect_disks(),
-                #[cfg(feature="installed-system")]
-                crate::wm::Action::Foreground(app) => if let Err(e)=crate::native::ipc::foreground::run(app){
-                    diagnostics::println(e);
-                },
-                crate::wm::Action::DisplayMode(w,h) => { let _=crate::wm::apply_display(w,h); }
-                crate::wm::Action::None => {}
-            } };
+            };
         }
         dispatch!(crate::wm::pump());
-        #[cfg(feature="installed-system")]
+        if let Some(action) = touch.as_mut().and_then(|t| t.poll()) {
+            crate::wm::tiling::gesture(action);
+        }
+        #[cfg(feature = "installed-system")]
         {
             crate::updater::poll();
-            if let Some((app,path))=crate::wm::take_selected_app(){
-                if let Err(e)=crate::native::ipc::foreground::open_document(app,&path){diagnostics::println(e);}
+            if let Some((app, path)) = crate::wm::take_selected_app() {
+                if let Err(e) = crate::native::ipc::foreground::open_document(app, &path) {
+                    diagnostics::println(e);
+                }
             }
         }
 
@@ -602,26 +873,39 @@ fn shell_task() {
             #[cfg(feature = "installed-system")]
             if event.pressed && event.super_key && event.key == keyboard::Key::Char(b'l') {
                 crate::setup::lock();
+                if let Some(t) = &mut touch {
+                    t.discard();
+                }
                 continue;
             }
             if !event.pressed {
                 crate::wm::browser_key(event);
                 continue;
             }
-            if crate::wm::welcome_key(event) { continue; }
+            if crate::wm::welcome_key(event) {
+                continue;
+            }
             if event.key == keyboard::Key::F(10) {
-                if !event.repeat { crate::wm::capture_screenshot(); }
+                if !event.repeat {
+                    crate::wm::capture_screenshot();
+                }
                 continue;
             }
             if let Some(action) = crate::wm::overlay_key(event) {
                 dispatch!(action);
                 continue;
             }
-            if crate::wm::context_key(event) { continue; }
-            if crate::wm::shortcut_help_key(event) { continue; }
+            if crate::wm::context_key(event) {
+                continue;
+            }
+            if crate::wm::shortcut_help_key(event) {
+                continue;
+            }
             match event.key {
                 keyboard::Key::F(1) => {
-                    if !event.repeat { crate::wm::toggle_menu(); }
+                    if !event.repeat {
+                        crate::wm::toggle_menu();
+                    }
                     continue;
                 }
                 keyboard::Key::F(3) => {
@@ -641,6 +925,9 @@ fn shell_task() {
                 continue;
             }
 
+            if crate::wm::tiling::shortcut(event) {
+                continue;
+            }
             if event.alt && event.key == keyboard::Key::Tab {
                 crate::wm::cycle_window(event.shift);
                 continue;
@@ -652,17 +939,27 @@ fn shell_task() {
                     _ => None,
                 };
                 if let Some(action) = action {
-                    if !event.repeat { crate::wm::tiling::command(action); }
+                    if !event.repeat {
+                        crate::wm::tiling::command(action);
+                    }
                     continue;
                 }
-                if crate::wm::snap_key(event.key) { continue; }
+                if crate::wm::snap_key(event.key) {
+                    continue;
+                }
             }
-            if crate::wm::settings_navigation(event) { continue; }
-            if crate::wm::monitor_key(event) { continue; }
+            if crate::wm::settings_navigation(event) {
+                continue;
+            }
+            if crate::wm::monitor_key(event) {
+                continue;
+            }
             if crate::wm::browser_key(event) {
                 continue;
             }
-            if crate::wm::file_key(event) { continue; }
+            if crate::wm::file_key(event) {
+                continue;
+            }
             if crate::wm::scroll_key(event.key) {
                 continue;
             }
@@ -682,6 +979,27 @@ fn shell_task() {
                 continue;
             }
 
+            if event.ctrl && !event.alt {
+                let tab = match event.key {
+                    keyboard::Key::Char(b'T' | b't') if event.shift => Some(TabAction::New),
+                    keyboard::Key::Char(b'W' | b'w') if event.shift => Some(TabAction::Close),
+                    keyboard::Key::Tab => Some(TabAction::Next(event.shift)),
+                    _ => None,
+                };
+                if let Some(action) = tab {
+                    if !event.repeat {
+                        switch_tab(action, &mut saved, &mut prompt);
+                    }
+                    continue;
+                }
+            }
+            let Prompt {
+                ref mut line,
+                mut length,
+                ref mut history,
+                mut history_len,
+                mut history_index,
+            } = prompt;
             match event.key {
                 keyboard::Key::Up => {
                     if history_index > 0 {
@@ -691,7 +1009,10 @@ fn shell_task() {
                             length += 1;
                         }
                         line[..length].copy_from_slice(&history[history_index][..length]);
-                        redraw_line("voryael> ", core::str::from_utf8(&line[..length]).unwrap_or(""));
+                        redraw_line(
+                            "voryael> ",
+                            core::str::from_utf8(&line[..length]).unwrap_or(""),
+                        );
                     }
                 }
                 keyboard::Key::Down => {
@@ -702,7 +1023,10 @@ fn shell_task() {
                             length += 1;
                         }
                         line[..length].copy_from_slice(&history[history_index][..length]);
-                        redraw_line("voryael> ", core::str::from_utf8(&line[..length]).unwrap_or(""));
+                        redraw_line(
+                            "voryael> ",
+                            core::str::from_utf8(&line[..length]).unwrap_or(""),
+                        );
                     } else if history_index < history_len {
                         history_index = history_len;
                         length = 0;
@@ -710,12 +1034,19 @@ fn shell_task() {
                     }
                 }
                 keyboard::Key::PageUp => crate::framebuffer::scroll_lines(10),
-                #[cfg(feature="installed-system")]
+                #[cfg(feature = "installed-system")]
                 keyboard::Key::Tab => {
-                    if let Some(prefix)=core::str::from_utf8(&line[..length]).ok().and_then(|s|s.strip_prefix("run ")){
-                        if let Some(name)=crate::native::ipc::foreground::complete(prefix){
-                            line[4..4+name.len()].copy_from_slice(name.as_bytes());length=4+name.len();
-                            redraw_line("voryael> ",core::str::from_utf8(&line[..length]).unwrap());
+                    if let Some(prefix) = core::str::from_utf8(&line[..length])
+                        .ok()
+                        .and_then(|s| s.strip_prefix("run "))
+                    {
+                        if let Some(name) = crate::native::ipc::foreground::complete(prefix) {
+                            line[4..4 + name.len()].copy_from_slice(name.as_bytes());
+                            length = 4 + name.len();
+                            redraw_line(
+                                "voryael> ",
+                                core::str::from_utf8(&line[..length]).unwrap(),
+                            );
                         }
                     }
                 }
@@ -738,7 +1069,12 @@ fn shell_task() {
                         history[slot][..length].copy_from_slice(&line[..length]);
                         history_index = history_len;
 
-                        execute_command(command, &history, history_len);
+                        execute_command(command, history, history_len);
+                        // Drop reports accumulated while a blocking application
+                        // or the authentication prompt owned input.
+                        if let Some(t) = &mut touch {
+                            t.discard();
+                        }
                         length = 0;
                     }
                     diagnostics::puts("voryael> ");
@@ -749,7 +1085,7 @@ fn shell_task() {
                         diagnostics::puts("\x08 \x08");
                     }
                 }
-                keyboard::Key::Char(b'l') if event.ctrl => crate::framebuffer::clear_screen(),
+                keyboard::Key::Char(b'l') if event.ctrl => diagnostics::clear_screen(),
                 keyboard::Key::Char(b'C' | b'c') if event.ctrl && event.shift => {
                     crate::clipboard::set(core::str::from_utf8(&line[..length]).unwrap_or(""));
                 }
@@ -761,7 +1097,9 @@ fn shell_task() {
                     if length + first.len() < line.len() {
                         line[length..length + first.len()].copy_from_slice(first.as_bytes());
                         length += first.len();
-                        for &b in first.as_bytes() { diagnostics::console_putc(b); }
+                        for &b in first.as_bytes() {
+                            diagnostics::console_putc(b);
+                        }
                     }
                 }
                 keyboard::Key::Char(b'c') if event.ctrl => {
@@ -778,6 +1116,9 @@ fn shell_task() {
                 }
                 _ => {}
             }
+            prompt.length = length;
+            prompt.history_len = history_len;
+            prompt.history_index = history_index;
         }
 
         crate::wm::tick();
@@ -801,9 +1142,11 @@ fn inspect_disks() {
 fn heartbeat_task() {
     let mut next = timer::ticks() + 100;
     loop {
+        diagnostics::trace::progress();
         crate::net::poll();
         if timer::ticks() >= next {
             next = timer::ticks() + 100;
+            let _record = crate::cpu::Pin::new();
             diagnostics::serial_puts("[sched] tick=");
             diagnostics::serial_put_hex(timer::ticks());
             diagnostics::serial_puts("\n");
@@ -815,7 +1158,9 @@ fn heartbeat_task() {
 fn idle_task() {
     loop {
         // IRQs remain enabled; the PIT wakes us within 10 ms for USB polling.
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack)); }
+        unsafe {
+            core::arch::asm!("hlt", options(nomem, nostack));
+        }
         yield_now();
     }
 }

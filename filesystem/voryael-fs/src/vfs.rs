@@ -45,6 +45,17 @@ impl<T> MountTable<T> {
     pub fn entries(&self) -> impl Iterator<Item = (&'static str, bool, &T)> {
         self.0.iter().map(|(p, w, f)| (*p, *w, f))
     }
+    pub fn into_mounts(self) -> impl DoubleEndedIterator<Item = (&'static str, T)> {
+        self.0.into_iter().map(|(path, _, fs)| (path, fs))
+    }
+    pub fn detach(&mut self, path: &str) -> Result<T, FsError> {
+        let i = self
+            .0
+            .iter()
+            .position(|(p, _, _)| *p == path)
+            .ok_or(FsError::FileNotFound)?;
+        Ok(self.0.remove(i).2)
+    }
     pub fn resolve<'a>(
         &mut self,
         path: &'a str,
@@ -79,6 +90,13 @@ impl<T> MountTable<T> {
 
 pub trait FileSystem {
     fn name(&self) -> &'static str;
+    fn info(&self) -> Result<String, FsError> {
+        Ok(String::from(self.name()))
+    }
+    /// Non-repairing check. Drivers without an audit must not report success.
+    fn check(&mut self) -> Result<String, FsError> {
+        Err(FsError::PermissionDenied)
+    }
     fn open(&mut self, path: &str) -> Result<VfsFile, FsError>;
     fn read(&mut self, file: &VfsFile) -> Result<Vec<u8>, FsError>;
     fn list(&mut self, path: &str) -> Result<Vec<(String, bool)>, FsError>;
@@ -88,10 +106,83 @@ pub trait FileSystem {
     fn sync(&mut self) -> Result<(), FsError> {
         Ok(())
     }
+    fn unmount(mut self: alloc::boxed::Box<Self>) -> Result<(), FsError> {
+        self.sync()
+    }
     fn preview(&mut self, file: &VfsFile) -> Result<Vec<u8>, FsError> {
         let mut bytes = self.read(file)?;
         bytes.truncate(65536);
         Ok(bytes)
+    }
+}
+
+/// Trusted, mount-local account operations used by desktop services. A
+/// resolved identifier is opaque; it must never be supplied by an app.
+pub trait AccountVolume: FileSystem + Send {
+    fn resolve(&mut self, path: &str) -> Result<u32, FsError>;
+    fn stat(&mut self, id: u32) -> Result<(u64, bool), FsError>;
+    fn permissions(&mut self, id: u32) -> Result<(u16, u16, u16), FsError>;
+    fn read_range(&mut self, id: u32, at: u64, len: usize) -> Result<Vec<u8>, FsError>;
+    fn contents(&mut self, id: u32) -> Result<Vec<u8>, FsError>;
+    fn write(&mut self, id: u32, bytes: &[u8]) -> Result<(), FsError>;
+    fn truncate(&mut self, id: u32, size: u64) -> Result<(), FsError>;
+    /// Create exclusively and publish the initial contents atomically.
+    fn create_with_data(&mut self, path: &str, data: &[u8]) -> Result<u32, FsError>;
+    fn create_path(&mut self, path: &str, directory: bool) -> Result<u32, FsError>;
+    fn move_into(&mut self, path: &str, destination: &str) -> Result<(), FsError>;
+    fn space(&self) -> Result<Space, FsError>;
+    fn rename(&mut self, path: &str, name: &str) -> Result<(), FsError> {
+        self.edit(path, Edit::Rename(name))
+    }
+    fn unlink(&mut self, path: &str) -> Result<(), FsError> {
+        self.edit(path, Edit::Delete)
+    }
+}
+
+pub struct Space {
+    pub total_blocks: usize,
+    pub free_blocks: usize,
+    pub block_size: usize,
+}
+
+impl<B: BlockDevice + Send> AccountVolume for VoryaelFs<B> {
+    fn resolve(&mut self, path: &str) -> Result<u32, FsError> {
+        self.resolve(path)
+    }
+    fn stat(&mut self, id: u32) -> Result<(u64, bool), FsError> {
+        VoryaelFs::stat(self, id)
+    }
+    fn permissions(&mut self, id: u32) -> Result<(u16, u16, u16), FsError> {
+        VoryaelFs::permissions(self, id)
+    }
+    fn read_range(&mut self, id: u32, at: u64, len: usize) -> Result<Vec<u8>, FsError> {
+        self.read_range(id, at, len)
+    }
+    fn contents(&mut self, id: u32) -> Result<Vec<u8>, FsError> {
+        self.read(id)
+    }
+    fn write(&mut self, id: u32, data: &[u8]) -> Result<(), FsError> {
+        self.write(id, data)
+    }
+    fn truncate(&mut self, id: u32, size: u64) -> Result<(), FsError> {
+        self.truncate(id, size)
+    }
+    fn create_with_data(&mut self, path: &str, data: &[u8]) -> Result<u32, FsError> {
+        self.create_with_data(path, data)
+    }
+    fn create_path(&mut self, path: &str, dir: bool) -> Result<u32, FsError> {
+        self.create_path(path, dir)
+    }
+    fn move_into(&mut self, path: &str, dest: &str) -> Result<(), FsError> {
+        self.move_into(path, dest)
+    }
+    fn space(&self) -> Result<Space, FsError> {
+        let sb = self.superblock();
+        Ok(Space {
+            total_blocks: sb.total_blocks,
+            free_blocks: sb.free_blocks,
+            block_size: sb.block_size,
+        })
     }
 }
 
@@ -260,7 +351,10 @@ impl<B: BlockDevice> FileSystem for Ntfs<B> {
     }
 }
 
-impl<B: BlockDevice> FileSystem for Ext4<B> {
+impl<B: BlockDevice + Send + 'static> FileSystem for Ext4<B> {
+    fn info(&self) -> Result<String, FsError> {
+        Ok(crate::ext4::describe(self.superblock()))
+    }
     fn name(&self) -> &'static str {
         "ext4"
     }
@@ -291,5 +385,8 @@ impl<B: BlockDevice> FileSystem for Ext4<B> {
             size: file.size,
         };
         Ext4::read_file(self, &entry)
+    }
+    fn preview(&mut self, file: &VfsFile) -> Result<Vec<u8>, FsError> {
+        self.read_range(file.handle, 0, 65536)
     }
 }

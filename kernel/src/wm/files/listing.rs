@@ -53,13 +53,13 @@ impl Kind {
             Self::Config => ACCENTS[3],
             Self::Table => ACCENTS[1],
             Self::Image => 0xF5AAD5,
-            Self::File => MUTED,
+            Self::File => Theme::DARK.muted,
         }
     }
 
-    pub(super) fn draw_icon(self, f: &mut [u32], stride: usize, h: usize, x: i32, y: i32) {
+    pub(super) fn draw_icon(self, palette: design::Colors, f: &mut [u32], stride: usize, h: usize, x: i32, y: i32) {
         let tint = self.tint();
-        let shadow = blend(WINDOW_BG, tint, 150);
+        let shadow = blend(palette.bg, tint, 150);
         if self == Self::Folder {
             rounded_rect(f, stride, h, x, y + 1, 10, 8, 2, shadow);
             rounded_rect(f, stride, h, x, y + 4, 20, 13, 3, shadow);
@@ -75,9 +75,9 @@ impl Kind {
 }
 
 /// Keep the extension visible when a name is too wide for its row or card.
-fn filename(f: &mut [u32], stride: usize, h: usize, x: i32, y: i32, right: i32, name: &str, folder: bool) {
+fn filename(palette: design::Colors, f: &mut [u32], stride: usize, h: usize, x: i32, y: i32, right: i32, name: &str, folder: bool) {
     if ui_art::text_width(name) <= right - x {
-        draw_text(f, stride, h, x, y, right, name, FG);
+        draw_text(f, stride, h, x, y, right, name, palette.fg);
         return;
     }
     let suffix = if folder { "" } else { name.rfind('.').map_or("", |i| &name[i..]) };
@@ -95,9 +95,9 @@ fn filename(f: &mut [u32], stride: usize, h: usize, x: i32, y: i32, right: i32, 
         end_x += width;
         end = next;
     }
-    draw_text(f, stride, h, x, y, limit, &name[..end], FG);
-    draw_text(f, stride, h, end_x, y, right, "...", FG);
-    draw_text(f, stride, h, end_x + dots, y, right, suffix, FG);
+    draw_text(f, stride, h, x, y, limit, &name[..end], palette.fg);
+    draw_text(f, stride, h, end_x, y, right, "...", palette.fg);
+    draw_text(f, stride, h, end_x + dots, y, right, suffix, palette.fg);
 }
 
 impl Files {
@@ -116,7 +116,8 @@ impl Files {
         Rect::new(cell.right() - 23, cell.y + if self.tab.view.grid { 6 } else { 4 }, 16, 16)
     }
 
-    pub(super) fn draw_entries(&self, f: &mut [u32], stride: usize, h: usize, w: &Window, accent: u32) {
+    pub(super) fn draw_entries(&self, f: &mut [u32], stride: usize, h: usize, w: &Window, palette: design::Colors) {
+        let accent = palette.accent;
         let (top, capacity, first) = self.list_geometry(w);
         let (mx, my) = mouse::position();
         for (offset, (name, folder)) in self.entries.iter().skip(first).take(capacity).enumerate() {
@@ -132,19 +133,19 @@ impl Files {
                 cell.h - if grid { 4 } else { 1 },
             );
             let surface = if current {
-                blend(CARD_BG, accent, 52)
+                blend(palette.panel, accent, 52)
             } else if hovered {
-                MENU_TILE_HOVER
+                palette.hover
             } else {
-                CARD_BG
+                palette.panel
             };
             if current || grid {
                 let rim = if current {
                     accent
                 } else if hovered {
-                    DIM
+                    palette.muted
                 } else {
-                    CARD_LINE
+                    palette.line
                 };
                 voryael_ui::paint::panel(f, stride, rect, 7, rim, surface);
             } else if hovered || offset % 2 == 1 {
@@ -155,17 +156,17 @@ impl Files {
             let checkbox = self.mark_box(cell);
             let (x, y) = (cell.x, cell.y);
             if grid && cell.h > 24 {
-                rounded_rect(f, stride, h, x + 7, y + 4, 30, 24, 6, blend(SEARCH_BG, kind.tint(), 32));
-                kind.draw_icon(f, stride, h, x + 12, y + 7);
-                draw_text(f, stride, h, x + 43, y + 6, checkbox.x - 2, kind.label(), kind.tint());
-                filename(f, stride, h, x + 8, y + 30, rect.right() - 6, name, *folder);
+                rounded_rect(f, stride, h, x + 7, y + 4, 30, 24, 6, blend(palette.well, kind.tint(), 32));
+                kind.draw_icon(palette, f, stride, h, x + 12, y + 7);
+                draw_text(f, stride, h, x + 43, y + 6, checkbox.x - 2, kind.label(), if palette.light {palette.muted} else {kind.tint()});
+                filename(palette, f, stride, h, x + 8, y + 30, rect.right() - 6, name, *folder);
             } else if grid {
-                filename(f, stride, h, x + 8, y + 1, checkbox.x - 4, name, *folder);
+                filename(palette, f, stride, h, x + 8, y + 1, checkbox.x - 4, name, *folder);
             } else {
-                kind.draw_icon(f, stride, h, x + 8, y + 3);
+                kind.draw_icon(palette, f, stride, h, x + 8, y + 3);
                 let type_x = rect.right() - KIND_COLUMN;
-                draw_text(f, stride, h, type_x, y + 2, checkbox.x - 2, kind.label(), kind.tint());
-                filename(f, stride, h, x + 36, y + 2, type_x - 8, name, *folder);
+                draw_text(f, stride, h, type_x, y + 2, checkbox.x - 2, kind.label(), if palette.light {palette.muted} else {kind.tint()});
+                filename(palette, f, stride, h, x + 36, y + 2, type_x - 8, name, *folder);
             }
             if marked || hovered || current {
                 voryael_ui::paint::panel(
@@ -173,13 +174,13 @@ impl Files {
                     stride,
                     checkbox,
                     4,
-                    if marked { ACCENTS[1] } else { DIM },
-                    if marked { ACCENTS[1] } else { SEARCH_BG },
+                    if marked { ACCENTS[1] } else { palette.muted },
+                    if marked { ACCENTS[1] } else { palette.well },
                 );
                 if marked {
                     let (x, y) = (checkbox.x, checkbox.y);
-                    draw_line(f, stride, h, x + 3, y + 8, x + 6, y + 11, WINDOW_BG);
-                    draw_line(f, stride, h, x + 6, y + 11, x + 12, y + 4, WINDOW_BG);
+                    draw_line(f, stride, h, x + 3, y + 8, x + 6, y + 11, palette.bg);
+                    draw_line(f, stride, h, x + 6, y + 11, x + 12, y + 4, palette.bg);
                 }
             }
         }
@@ -190,8 +191,8 @@ impl Files {
             let track = visible * self.cell_height(w) as usize;
             let thumb = (track * visible / total).max(5);
             let offset = (track - thumb) * (first / cols) / (total - visible);
-            rounded_rect(f, stride, h, w.x + w.w as i32 - 8, top, 3, track, 1, SEARCH_BG);
-            rounded_rect(f, stride, h, w.x + w.w as i32 - 8, top + offset as i32, 3, thumb, 1, DIM);
+            rounded_rect(f, stride, h, w.x + w.w as i32 - 8, top, 3, track, 1, palette.well);
+            rounded_rect(f, stride, h, w.x + w.w as i32 - 8, top + offset as i32, 3, thumb, 1, palette.muted);
         }
     }
 }

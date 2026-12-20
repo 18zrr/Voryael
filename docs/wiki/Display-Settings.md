@@ -86,10 +86,10 @@ display 1920x1080    switch mode
 
 ## Monitor refresh rate
 
-The desktop badge and **Settings → Display → Preferred rate** show the
+**Settings → Display → Preferred rate** shows the
 monitor's preferred refresh in whole Hz (for example, `60 Hz`). The guest
 reads the preferred progressive timing from the display identification data
-(EDID) supplied at boot. When it is missing or unsupported, both views say
+(EDID) supplied at boot. When it is missing or unsupported, the field says
 `Not reported`. This describes the monitor's preference, not a measurement
 of the active mode.
 
@@ -97,8 +97,9 @@ of the active mode.
 no refresh-rate register: QEMU's virtual display has no host-refresh
 programming, and a physical panel's timing is owned by its GPU driver.
 
-The compositor's 100 Hz maximum redraw cadence is a software frame cap, not
-the monitor's refresh rate, and it is not vertical synchronisation.
+The compositor uses a 100 Hz timer to schedule at most 30 frames/s in Economy
+and 60 in other presets. These are software limits, independent of the
+monitor's refresh rate. They do not provide vertical synchronisation.
 
 Changing physical refresh requires GPU-specific display drivers, EDID mode
 validation and display-link programming. NVIDIA support currently

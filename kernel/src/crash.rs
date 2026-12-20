@@ -1,6 +1,7 @@
 //! Fault output is restricted to fixed labels, code locations and control
 //! state. Never format panic arguments or dereference a faulting address.
 use crate::{interrupt::InterruptFrame, io};
+pub(crate) mod store;
 use core::{
     arch::asm,
     panic::PanicInfo,
@@ -39,16 +40,22 @@ fn hex(n: u64) {
     }
 }
 
-fn identity() {
-    text(" build=");
+fn build_id() -> Option<&'static [u8; 20]> {
     let start = ptr::addr_of!(__build_note) as usize;
     if (ptr::addr_of!(__build_note_end) as usize).checked_sub(start) != Some(36) {
-        text("unknown");
-        return;
+        return None;
     }
     // GNU SHA-1 note: 12-byte ELF header, "GNU\0", then 20 digest bytes.
-    for i in 16..36 {
-        let b = unsafe { *((start + i) as *const u8) };
+    Some(unsafe { &*((start + 16) as *const [u8; 20]) })
+}
+
+fn identity() {
+    text(" build=");
+    let Some(id) = build_id() else {
+        text("unknown");
+        return;
+    };
+    for &b in id {
         byte(DIGITS[(b >> 4) as usize]);
         byte(DIGITS[(b & 15) as usize]);
     }
@@ -80,7 +87,7 @@ fn begin() {
 }
 
 #[inline(never)]
-fn trace() -> ! {
+fn trace(mut record: store::Record) -> ! {
     let (mut fp, sp): (usize, usize);
     unsafe {
         asm!("mov {}, rbp", "mov {}, rsp", out(reg) fp, out(reg) sp);
@@ -88,8 +95,17 @@ fn trace() -> ! {
     // Only the current, already touched stack page. No page-table lookup,
     // speculative scan, or untrusted unwind metadata on a damaged stack.
     let last = (sp | 4095) - 15;
+    // Dump only fixed, numeric breadcrumbs. Never acquire a driver or
+    // filesystem lock in a panic, including one caused by allocator failure.
+    text(" events=");
+    let mut events = record.0[9..21].iter_mut();
+    crate::diagnostics::trace::last(12, |word| {
+        if let Some(slot) = events.next() { *slot = word; }
+        hex(word);
+        byte(b',');
+    });
     text(" trace=");
-    for _ in 0..8 {
+    for slot in &mut record.0[21..29] {
         if fp < sp || fp > last || fp % 8 != 0 {
             break;
         }
@@ -101,13 +117,15 @@ fn trace() -> ! {
         if !in_text(pc) {
             break;
         }
-        hex(pc as u64);
+        *slot = pc as u64;
+        hex(*slot);
         byte(b' ');
         if next <= fp {
             break;
         }
         fp = next;
     }
+    record.publish();
     text("\r\n");
     halt()
 }
@@ -133,7 +151,7 @@ pub(crate) fn panic(info: &PanicInfo) -> ! {
     hex(cs & 0xffff);
     text(" rflags=");
     hex(flags & 0x003f_7fd7);
-    trace()
+    trace(store::Record::new(256, info.location().map_or(0, |loc| loc.line().into()), cs, flags, 0))
 }
 
 pub(crate) fn exception(f: &InterruptFrame) -> ! {
@@ -146,11 +164,12 @@ pub(crate) fn exception(f: &InterruptFrame) -> ! {
     hex(f.cs & 0xffff);
     text(" rflags=");
     hex(f.rflags & 0x003f_7fd7);
-    if in_text(f.rip as usize) {
+    let rip = if in_text(f.rip as usize) {
         text(" rip=");
         hex(f.rip);
-    }
-    trace()
+        f.rip
+    } else { 0 };
+    trace(store::Record::new(f.vector, rip, f.cs, f.rflags, f.error_code))
 }
 
 pub(crate) fn application(f: &InterruptFrame) {

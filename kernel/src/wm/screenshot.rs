@@ -60,7 +60,7 @@ pub fn capture() {
         return;
     };
     let result = crate::fs::volume(|fs| {
-        let sb = fs.superblock();
+        let sb = fs.space()?;
         if image.len().div_ceil(sb.block_size) > sb.free_blocks { return Err(FsError::DiskFull); }
         let entries = fs.list("")?;
         for number in 1..=entries.len() + 1 {

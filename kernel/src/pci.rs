@@ -2,10 +2,17 @@
 
 use crate::diagnostics;
 pub(crate) mod device;
+pub(crate) mod dma;
+mod dmar;
+pub(crate) mod iommu;
+pub(crate) mod registry;
 use crate::io::{inl, inw, outl, outw};
 
 const CONFIG_ADDRESS: u16 = 0xCF8;
 const CONFIG_DATA: u16 = 0xCFC;
+// Mechanism #1 is a single machine-wide selector, not a per-CPU register.
+// The leaf lock covers exactly one selector + data pair, never a callback.
+static CONFIG: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
 
 /// Read a 32-bit value from a device's configuration space.
 pub fn read(bus: u8, slot: u8, function: u8, offset: u8) -> u32 {
@@ -14,10 +21,10 @@ pub fn read(bus: u8, slot: u8, function: u8, offset: u8) -> u32 {
         | ((slot as u32) << 11)
         | ((function as u32) << 8)
         | (offset as u32 & 0xFC);
-    unsafe {
+    CONFIG.with_irqs_masked(|_| unsafe {
         outl(CONFIG_ADDRESS, address);
         inl(CONFIG_DATA)
-    }
+    })
 }
 
 /// Write a 32-bit value to a device's configuration space.
@@ -27,10 +34,10 @@ pub fn write(bus: u8, slot: u8, function: u8, offset: u8, value: u32) {
         | ((slot as u32) << 11)
         | ((function as u32) << 8)
         | (offset as u32 & 0xFC);
-    unsafe {
+    CONFIG.with_irqs_masked(|_| unsafe {
         outl(CONFIG_ADDRESS, address);
         outl(CONFIG_DATA, value);
-    }
+    })
 }
 
 /// Read a 16-bit value from a device's configuration space.
@@ -40,10 +47,10 @@ pub fn read16(bus: u8, slot: u8, function: u8, offset: u8) -> u16 {
         | ((slot as u32) << 11)
         | ((function as u32) << 8)
         | (offset as u32 & 0xFC);
-    unsafe {
+    CONFIG.with_irqs_masked(|_| unsafe {
         outl(CONFIG_ADDRESS, address);
         inw(CONFIG_DATA + (offset as u16 & 2))
-    }
+    })
 }
 
 /// Write a 16-bit value to a device's configuration space.
@@ -53,10 +60,10 @@ pub fn write16(bus: u8, slot: u8, function: u8, offset: u8, value: u16) {
         | ((slot as u32) << 11)
         | ((function as u32) << 8)
         | (offset as u32 & 0xFC);
-    unsafe {
+    CONFIG.with_irqs_masked(|_| unsafe {
         outl(CONFIG_ADDRESS, address);
         outw(CONFIG_DATA + (offset as u16 & 2), value);
-    }
+    })
 }
 
 /// Visit present functions on PCI segment zero, including secondary buses.
@@ -80,10 +87,33 @@ pub(crate) fn enumerate(mut visit: impl FnMut(u8, u8, u8, u32, u32)) {
     }
 }
 
-/// Report enumerated functions, including nonzero functions of integrated devices.
+/// Record boot-time device ownership before drivers begin issuing commands.
+pub(crate) fn init() {
+    inventory(true);
+}
+
+/// A shell rescan reports all functions without reconfiguring active devices.
 pub fn scan() {
+    inventory(false);
+}
+
+fn inventory(boot: bool) {
     let mut count = 0u32;
+    let mut primary_ide = None;
+    let mut ambiguous_ide = false;
     enumerate(|bus, slot, function, ids, class_reg| {
+        let dev = device::Function(bus, slot, function);
+        registry::discover(dev, ids, class_reg);
+        // IDE programming interface bit 0 selects native rather than
+        // compatibility addressing for the primary channel.
+        if boot && class_reg >> 16 == 0x0101 && class_reg & 0x100 == 0
+            && read16(bus, slot, function, 4) & 1 != 0
+        {
+            ambiguous_ide |= primary_ide.replace(dev).is_some();
+        }
+        if boot && ids == 0x1110_1af4 && class_reg as u8 == 1 && read(bus, slot, function, 0x14) == 0 {
+            crate::crash::store::probe(dev);
+        }
         let vendor = ids as u16;
         let device = ids >> 16;
         let class = class_reg >> 24;
@@ -107,4 +137,7 @@ pub fn scan() {
     diagnostics::puts("[pci] devices found: ");
     diagnostics::put_hex(count as u64);
     diagnostics::puts("\n");
+    if boot {
+        crate::ata::configure_primary(primary_ide.filter(|_| !ambiguous_ide));
+    }
 }

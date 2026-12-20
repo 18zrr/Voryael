@@ -4,7 +4,10 @@ ENTRY(limine_start)
 
 PHDRS
 {
-    text PT_LOAD FLAGS(7);   /* RWX: request responses and .data must be writable */
+    requests PT_LOAD FLAGS(6);
+    text PT_LOAD FLAGS(5);
+    rodata PT_LOAD FLAGS(4);
+    data PT_LOAD FLAGS(6);
 }
 
 SECTIONS
@@ -13,15 +16,15 @@ SECTIONS
 
     .limine_requests_start : AT(0x100000) ALIGN(8) {
         *(.limine_requests_start)
-    } :text
+    } :requests
 
     .limine_requests : ALIGN(8) {
         *(.limine_requests)
-    } :text
+    } :requests
 
     .limine_requests_end : ALIGN(8) {
         *(.limine_requests_end)
-    } :text
+    } :requests
 
     .text : ALIGN(4096) {
         __text_start = .;
@@ -29,24 +32,29 @@ SECTIONS
         __text_end = .;
     } :text
 
+    . = ALIGN(4096);
     .note.gnu.build-id : ALIGN(4) {
         __build_note = .;
         *(.note.gnu.build-id)
         __build_note_end = .;
-    } :text
+    } :rodata
 
     .rodata : ALIGN(4096) {
         *(.rodata .rodata.*)
-    } :text
+        *(.gcc_except_table .gcc_except_table.*)
+        *(.eh_frame .eh_frame.*)
+    } :rodata
 
     .data : ALIGN(4096) {
+        __data_start = .;
         *(.data .data.*)
-    } :text
+        *(.got .got.*)
+    } :data
 
     .bss : ALIGN(4096) {
         *(.bss .bss.*)
         *(COMMON)
-    } :text
+    } :data
 
     /DISCARD/ : {
         *(.note.GNU-stack)

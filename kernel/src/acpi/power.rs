@@ -11,6 +11,7 @@ struct Power {
     value: u8,
     smi: u16,
     enable: u8,
+    events: u16,
 }
 static POWER: SpinLock<Option<Power>> = SpinLock::new(None);
 
@@ -100,11 +101,18 @@ pub(super) fn discover(rsdp: usize, rev: u8, rsdt: u32) {
     if let Some(topology) = find(b"APIC").and_then(super::madt::parse) {
         super::madt::install(topology);
     }
+    if limine::is_active() {
+        crate::timer::discover(find(b"HPET"));
+        crate::pci::iommu::discover(find(b"DMAR"), find(b"IVRS").is_some());
+    }
     let Some(fadt) = find(b"FACP") else {
         return;
     };
     let mut p = Power::default();
     let flags = word(fadt, 112).unwrap_or(0);
+    if flags & ((1 << 20) | (1 << 4)) == 0 && fadt.get(88) == Some(&4) {
+        p.events = word(fadt, 56).and_then(|v| v.try_into().ok()).unwrap_or(0);
+    }
     if flags & (1 << 10) != 0 && fadt.get(116..119) == Some(&[1, 8, 0]) && fadt.len() >= 129 {
         p.reset = quad(fadt, 120)
             .and_then(|v| u16::try_from(v).ok())
@@ -126,13 +134,30 @@ pub(super) fn discover(rsdp: usize, rev: u8, rsdt: u32) {
     if p.a != 0 {
         diagnostics::serial_puts("[acpi] firmware S5 power control ready\n");
     }
+    if p.events != 0 && p.events <= 0xfffc && p.a != 0 && unsafe { enable(p) } {
+        // Clear any boot-time latched press, then enable only the power
+        // button in addition to the bits previously owned by firmware.
+        unsafe {
+            io::outw(p.events, 1 << 8);
+            io::outw(p.events + 2, io::inw(p.events + 2) | (1 << 8));
+        }
+    } else {
+        p.events = 0;
+    }
     *POWER.lock() = Some(p);
 }
-pub(super) unsafe fn off() {
-    let Some(p) = *POWER.lock() else { return };
-    if p.a == 0 {
-        return;
-    }
+
+/// Poll fixed hardware from the desktop owner; never perform a filesystem
+/// flush or open a confirmation dialog from an SCI/interrupt handler.
+pub(crate) fn power_button() -> bool {
+    let Some(p) = *POWER.lock() else { return false };
+    const PRESS: u16 = 1 << 8;
+    if p.events == 0 || unsafe { io::inw(p.events) } & PRESS == 0 { return false; }
+    unsafe { io::outw(p.events, PRESS) }; // W1C only this event
+    diagnostics::serial_puts("[power] fixed power button\n");
+    true
+}
+unsafe fn enable(p: Power) -> bool {
     if io::inw(p.a) & 1 == 0 && p.smi != 0 && p.enable != 0 {
         io::outb(p.smi, p.enable);
         for _ in 0..100_000 {
@@ -140,10 +165,13 @@ pub(super) unsafe fn off() {
                 break;
             }
         }
-        if io::inw(p.a) & 1 == 0 {
-            return;
-        }
     }
+    io::inw(p.a) & 1 != 0
+}
+
+pub(super) unsafe fn off() {
+    let Some(p) = *POWER.lock() else { return };
+    if p.a == 0 || !enable(p) { return; }
     for (port, t) in [(p.a, p.types[0]), (p.b, p.types[1])] {
         if port != 0 {
             io::outw(port, (io::inw(port) & !0x3c00) | t | (1 << 13));

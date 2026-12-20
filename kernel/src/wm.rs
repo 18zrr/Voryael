@@ -18,6 +18,7 @@ mod screenshot;
 pub use screenshot::capture as capture_screenshot;
 pub use monitor::key as monitor_key;
 mod settings;
+pub(crate) use settings::network_action;
 mod control;
 pub(crate) mod tiling;
 use settings::Page;
@@ -33,6 +34,12 @@ use voryael_ui::Theme;
 use voryael_ui::geometry::Rect;
 use voryael_ui::{design, motion::{Preset, Transition}};
 mod palette;
+mod overview;
+mod panel;
+mod dock;
+mod editor;
+use panel::backend_label;
+use voryael_ui::motion::Spring;
 #[cfg(feature = "native-run")]
 mod browser_window;
 #[cfg(feature = "native-run")]
@@ -41,7 +48,7 @@ pub use palette::overlay_key;
 use crate::framebuffer as fb;
 use crate::keyboard::{Key, KeyEvent};
 use crate::logo;
-use crate::{diagnostics, e1000, limine, mouse, rtc, start_menu, timer};
+use crate::{diagnostics, net, limine, mouse, rtc, start_menu, timer};
 
 const MAX_WINDOWS: usize = 8;
 const TITLEBAR_H: usize = 40;
@@ -56,41 +63,30 @@ const DISPLAY_PRESETS: [(usize, usize, &str); 4] = [
     (3840, 2160, "4K"),
 ];
 const CUSTOM_CAPACITY: usize = 12;
-/// Space reserved for the floating dock, including its bottom margin.
-const TASKBAR_H: usize = 80;
-const DOCK_H: usize = 64;
-const DOCK_MARGIN: usize = 8;
 
 const WALL_TOP: u32 = Theme::DARK.wallpaper_top;
 const WALL_BOTTOM: u32 = Theme::DARK.wallpaper_bottom;
-const WINDOW_BG: u32 = Theme::DARK.window;
-const TERM_BG: u32 = 0x0008_0D16;
-const TERM_LINE: u32 = 0x0023_3042;
-const TITLE_ACTIVE: u32 = Theme::DARK.title_bar;
-const TITLE_IDLE: u32 = 0x0015_1D29;
-const BORDER_ACTIVE: u32 = 0x0046_5E7C;
-const BORDER_IDLE: u32 = 0x0026_313F;
-const TASKBAR_BG: u32 = Theme::DARK.taskbar;
-const TASKBAR_LINE: u32 = 0x0038_4A60;
-const TASKBAR_HOVER: u32 = 0x0028_3648;
-const MENU_BG: u32 = Theme::DARK.taskbar;
-const MENU_BORDER: u32 = 0x0039_4C62;
-const MENU_TILE: u32 = design::TILE;
-const MENU_TILE_HOVER: u32 = design::HOVER;
-const MENU_TILE_SELECTED: u32 = 0x0032_4A66;
-const SEARCH_BG: u32 = design::WELL;
-const CARD_BG: u32 = design::PANEL;
-const CARD_LINE: u32 = design::LINE;
+
 const FG: u32 = Theme::DARK.text;
 const MUTED: u32 = Theme::DARK.muted;
-const DIM: u32 = 0x0095_A2BC;
 const CLOSE_HOVER: u32 = 0x00E8_1111;
 const SHADOW: u32 = 0x0002_060C;
-const STATUS_OK: u32 = 0x0055_C08A;
-const STATUS_WARN: u32 = 0x00E0_A030;
 
-const ACCENTS: [u32; 4] = [Theme::DARK.accent, 0x0085_DDD0, 0x008D_BDFF, 0x00FF_BA8C];
-const ACCENT_NAMES: [&str; 4] = ["Lilac", "Mint", "Sky", "Apricot"];
+pub(crate) const ACCENTS: [u32; 4] = [Theme::DARK.accent, 0x0085_DDD0, 0x008D_BDFF, 0x00FF_BA8C];
+
+#[cfg(feature="installed-system")]
+pub(crate) fn setup_preferences(record:&[u8;512],slot:usize){
+    use prefs::{Prefs,Wallpaper};
+    use voryael_fs::FsError;
+    if slot!=0 || !matches!(crate::fs::volume(|fs|fs.resolve("voryael.prefs")),Err(FsError::FileNotFound)){return;}
+    let mut prefs=Prefs::DEFAULT;
+    prefs.accent=record[290].min(3);
+    prefs.wallpaper=match record[291]{0=>Wallpaper::Landscape,1=>Wallpaper::Gradient,_=>Wallpaper::Meridian};
+    prefs.reduced_motion=record[206]&4!=0;
+    if record[206]&1!=0 {prefs.style.glass=0;}
+    if prefs.save().is_err(){diagnostics::serial_puts("[oobe] could not seed desktop preferences\n");}
+}
+pub(crate) const ACCENT_NAMES: [&str; 4] = ["Lilac", "Mint", "Sky", "Apricot"];
 
 static DIRTY: AtomicBool = AtomicBool::new(false);
 static LOGGED_OUT: AtomicBool = AtomicBool::new(false);
@@ -137,16 +133,14 @@ impl WindowKind {
     }
 }
 
-const TASKBAR_KINDS: [WindowKind; 5] = [
-    WindowKind::Terminal,
-    WindowKind::Files,
-    WindowKind::Monitor,
-    WindowKind::Settings,
-    WindowKind::About,
-];
-
 #[derive(Clone, Copy)]
 struct Window {
+    calendar: Option<i16>,
+    compact: bool,
+    pinned: bool,
+    space: usize,
+    column: usize,
+    percent: usize,
     tile: Option<tiling::Saved>,
     floating: bool,
     kind: WindowKind,
@@ -179,9 +173,12 @@ impl Window {
             self.set_bounds(target);
             return;
         }
-        let mut progress = Transition::OFF;
-        progress.advance(true, timer::ticks(), duration);
-        self.motion = Some(BoundsMotion { from: self.bounds(), to: target, progress });
+        let now = timer::ticks();
+        let springs = self
+            .motion
+            .map(|m| m.springs)
+            .unwrap_or_else(|| [self.x, self.y, self.w as i32, self.h as i32].map(|v| Spring::new(v, now)));
+        self.motion = Some(BoundsMotion { springs, to: target });
     }
 
     fn enter(&mut self, duration: u64) {
@@ -192,26 +189,48 @@ impl Window {
         self.animate_to(target,duration);
     }
 
-    fn sample_bounds(&mut self, now: u64, duration: u64) -> bool {
-        let Some(motion) = &mut self.motion else { return false };
-        let pending = motion.progress.advance(true,now,duration);
-        let t = i64::from(motion.progress.value());
-        let lerp = |a: i32,b: i32| (i64::from(a) + i64::from(b-a)*t/255) as i32;
-        let (a,b) = (motion.from,motion.to);
-        self.set_bounds(Rect::new(lerp(a.x,b.x),lerp(a.y,b.y),
-            lerp(a.w as i32,b.w as i32) as usize,lerp(a.h as i32,b.h as i32) as usize));
-        if !pending { self.motion = None; }
+    fn sample_bounds(&mut self, now: u64, duration: u64, d: voryael_ui::style::Details) -> bool {
+        let Some(motion) = &mut self.motion else {
+            return false;
+        };
+        let r = motion.to;
+        let mut values = [r.x, r.y, r.w as i32, r.h as i32];
+        let mut pending = false;
+        for (spring, value) in motion.springs.iter_mut().zip(&mut values) {
+            let (next, moving) = spring.sample(
+                *value,
+                now,
+                if duration == 0 {
+                    0
+                } else if d.stiffness!=0 {
+                    d.stiffness.into()
+                } else if duration > 14 {
+                    20
+                } else {
+                    14
+                },
+                d.damping.into(),
+            );
+            *value = next;
+            pending |= moving;
+        }
+        self.set_bounds(Rect::new(
+            values[0],
+            values[1],
+            values[2].max(1) as usize,
+            values[3].max(1) as usize,
+        ));
+        if !pending {
+            self.motion = None;
+        }
         pending
     }
 
     fn max_scroll(self, page: Page) -> usize {
         let content: usize = match self.kind {
             WindowKind::Settings => settings::content_height(&self, page),
-            WindowKind::Control => {
-                let notices = crate::notifications::count();
-                // Empty history has one line; each notice occupies two.
-                12 + 278 + if notices == 0 { 20 } else { notices * 40 } + 12
-            }
+            WindowKind::Control if self.calendar.is_some() => 346,
+            WindowKind::Control => control::content_height(self.compact),
             WindowKind::Monitor => 14 + 388 + 126 + 146 + 116 + 12,
             WindowKind::About => 12 + 78 + 82 + 7*24 + 20 + 12,
             _ => 0,
@@ -224,14 +243,15 @@ impl Window {
 
 #[derive(Clone, Copy)]
 struct BoundsMotion {
-    from: Rect,
+    springs: [Spring; 4],
     to: Rect,
-    progress: Transition,
 }
 
 #[derive(Clone, Copy)]
 struct Drag {
     window: usize,
+    moved: bool,
+    origin: (i32,i32,usize,usize),
     offset_x: i32,
     offset_y: i32,
 }
@@ -246,16 +266,41 @@ struct Resize {
 }
 
 struct Wm {
+    banner_until:u64,
+    banner_start:u64,
+    banner_id:u64,
+    geometry: [Option<Rect>;7],
+    colors: design::Colors,
+    departure:Option<(Rect,Rect,usize,Transition)>,
+    control_cursor:Option<usize>,
+    search_history:Option<Vec<alloc::string::String>>,
+    icons: Vec<u8>,
+    glass_cache: [core::cell::RefCell<voryael_ui::paint::GlassCache>; 3],
+    space_names: [[u8; 12]; MAX_WINDOWS+1],
     #[cfg(feature="installed-system")]
     app_surface: Vec<u32>,
+    space: usize,
+    empty: usize,
+    fullscreen: Option<(usize, Rect)>,
+    margin: usize,
+    overview: Option<usize>,
+    pickup: Option<usize>,
+    overview_light: Transition,
+    editor: Option<editor::Editor>,
+    editor_second: u64,
+    widget_drag: Option<(usize,i32, i32)>,
     tiling: bool,
     tile_gap: usize,
     last_pointer: (i32, i32),
+    samples: [u16; 128],
+    sampled: usize,
     frames: u64,
     cursor_frames: u64,
     pixels_sent: u64,
     focus_light: [Transition; MAX_WINDOWS],
-    dock_light: [Transition; TASKBAR_KINDS.len()],
+    bar: dock::Dock,
+    other_files: [Option<alloc::boxed::Box<files::Files>>;MAX_WINDOWS],
+    primary_files: Option<usize>,
     start_light: Transition,
     menu_reveal: Transition,
     overlay_light: Transition,
@@ -295,16 +340,36 @@ struct Wm {
 impl Wm {
     const fn new() -> Self {
         Wm {
+            departure:None,
+            control_cursor:None,
+            search_history:None,
+            icons:Vec::new(),
+            glass_cache: [const {core::cell::RefCell::new(voryael_ui::paint::GlassCache::new())};3],
+            space_names: [[0;12];MAX_WINDOWS+1],
             #[cfg(feature="installed-system")]
             app_surface:Vec::new(),
             last_pointer: (-1, -1),
+            space: 0,
+            empty: 0,
+            fullscreen: None,
+            margin: 12,
+            overview: None,
+            pickup: None,
+            overview_light: Transition::OFF,
+            editor: None,
+            editor_second: 0,
+            widget_drag: None,
             tiling: false,
             tile_gap: 12,
+            samples: [0; 128],
+            sampled: 0,
             frames: 0,
             cursor_frames: 0,
             pixels_sent: 0,
             focus_light: [Transition::OFF; MAX_WINDOWS],
-            dock_light: [Transition::OFF; TASKBAR_KINDS.len()],
+            bar: dock::Dock::new(),
+            other_files:[const{None};MAX_WINDOWS],
+            primary_files:None,
             start_light: Transition::OFF,
             menu_reveal: Transition::OFF,
             overlay_light: Transition::OFF,
@@ -329,6 +394,11 @@ impl Wm {
             order: [0; MAX_WINDOWS],
             order_len: 0,
             accent: ACCENTS[0],
+            colors: design::Appearance::DEFAULT.base_colors(ACCENTS[0]),
+            geometry: [None;7],
+            banner_until:0,
+            banner_start:0,
+            banner_id:0,
             dragging: None,
             resizing: None,
             browser_buttons: 0,
@@ -344,6 +414,28 @@ impl Wm {
 }
 
 static WM: crate::sync::SpinLock<Wm> = crate::sync::SpinLock::new(Wm::new());
+
+/// Revoke transient interaction state before leaving the desktop.
+#[cfg(feature="installed-system")]
+pub(crate) fn suspend_session(){
+    let mut wm=WM.lock();
+    wm.cancel_edit();
+    wm.bar.clear();
+    wm.departure=None;
+    wm.banner_until=0;
+    wm.dragging=None;
+    wm.resizing=None;
+    wm.widget_drag=None;
+    wm.pickup=None;
+    wm.browser_buttons=0;
+    wm.search_history=None;
+    start_menu::forget();
+    wm.presented.clear();
+    for cache in &wm.glass_cache {
+        cache.borrow_mut().clear();
+        cache.replace(voryael_ui::paint::GlassCache::new());
+    }
+}
 
 /// Return true if a shell power command must wait for an unsaved editor draft.
 pub fn prompt_for_unsaved_draft() -> bool {
@@ -377,6 +469,8 @@ pub fn welcome_key(event: KeyEvent) -> bool {
 /// An action that must run outside the window-manager lock.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
+    Network(usize),
+    Tab(crate::task::TabAction),
     #[cfg(feature="installed-system")]
     Foreground(&'static str),
     Logout,
@@ -475,22 +569,41 @@ fn put(frame: &mut [u32], stride: usize, height: usize, x: i32, y: i32, color: u
     }
 }
 
-fn app_icon(frame: &mut [u32], stride: usize, height: usize, x: i32, y: i32, size: usize, app: usize) {
-    let tint = start_menu::APPS[app].1;
-    rounded_rect(frame, stride, height, x, y, size, size, size / 4, blend(WINDOW_BG, tint, 95));
-    rounded_rect(frame, stride, height, x+1, y+1, size-2, size-2, size / 4, blend(WINDOW_BG, tint, 36));
+// Seven 32x32 RGBA tiles. XML and compressed pixels stay outside the kernel.
+fn load_icons()->Vec<u8>{
+    if safe_mode(){return Vec::new();}
+    crate::fs::volume(|fs|{
+        let id=fs.resolve("desktop.vicons")?;
+        let bytes=fs.read_range(id,0,5+7*4096)?;
+        if bytes.len()!=4+7*4096 || !bytes.starts_with(b"VI\x01\x07"){
+            return Err(voryael_fs::FsError::InvalidPath);
+        }
+        Ok(bytes)
+    }).unwrap_or_default()
+}
+impl Wm {
+fn app_icon(&self,frame: &mut [u32], stride: usize, height: usize, x: i32, y: i32, size: usize, app: usize) {
+    let tint = if self.prefs.details.icons==1 {self.accent}
+        else if self.colors.light {blend(start_menu::APPS[app].1,0x15122e,122)}
+        else {start_menu::APPS[app].1};
+    rounded_rect(frame, stride, height, x, y, size, size, size / 4, blend(self.colors.bg, tint, 95));
+    rounded_rect(frame, stride, height, x+1, y+1, size-2, size-2, size / 4, blend(self.colors.bg, tint, 36));
     for row in 0..size {
         for col in 0..size {
             let (px, py) = (x + col as i32, y + row as i32);
             if px >= 0 && py >= 0 && (px as usize) < stride && (py as usize) < height {
-                // Code and Photos share the document icon with Explorer.
-                let icon=app.min(6);
-                let a = ui_art::ICONS[icon*1024 + row*32/size*32 + col*32/size];
+                let offset=app*1024 + row*32/size*32 + col*32/size;
+                // VI1 has seven tiles; extra launcher entries retain native masks.
+                let (tint,a)=if app<7 && self.prefs.details.icons==2 && !self.icons.is_empty(){
+                    let p=&self.icons[4+offset*4..];
+                    (u32::from_be_bytes([0,p[0],p[1],p[2]]),p[3])
+                }else{(tint,ui_art::ICONS[offset])};
                 let i = py as usize * stride + px as usize;
                 frame[i] = blend(frame[i], tint, a);
             }
         }
     }
+}
 }
 
 fn draw_text(
@@ -619,6 +732,8 @@ impl TextBuffer {
     }
 
     fn push_time(&mut self, hour: u8, minute: u8) {
+        let pm = hour>=12;
+        let hour=if rtc::twelve_hour(){(hour+11)%12+1}else{hour};
         if hour < 10 {
             self.push(b'0');
         }
@@ -628,6 +743,7 @@ impl TextBuffer {
             self.push(b'0');
         }
         self.push_dec(minute as u64);
+        if rtc::twelve_hour(){self.push_str(if pm{" PM"}else{" AM"});}
     }
 
     fn push_hex_rgb(&mut self, value: u32) {
@@ -689,6 +805,10 @@ pub fn init() {
     wm.width = width;
     wm.height = height;
     wm.prefs = prefs;
+    wm.icons=load_icons();
+    wm.tiling = prefs.style.layout != 0;
+    wm.tile_gap = prefs.style.gap as usize;
+    wm.margin = prefs.style.margin as usize;
     wm.files.restore_view(prefs.explorer);
     wm.accent = ACCENTS[prefs.accent as usize];
     // Reserve the largest supported mode before enabling live switching.
@@ -709,6 +829,7 @@ pub fn init() {
     let wallpaper = mem::take(&mut wm.wallpaper);
     wm.frame[..pixels].copy_from_slice(&wallpaper[..pixels]);
     wm.wallpaper = wallpaper;
+    wm.update_accent();
     // Keep the capacity but start empty, so the first composite is a full
     // present; the damage path then compares only the active viewport.
     wm.initialized = true;
@@ -745,8 +866,9 @@ pub(crate) fn take_selected_app()->Option<(&'static str,alloc::string::String)>{
 
 /// Copy a bounded userspace RGBA frame; an empty frame dismisses the modal.
 #[cfg(feature="installed-system")]
-pub(crate) fn show_app_surface(rgba:&[u8]){
+pub(crate) fn show_app_surface(rgba:&[u8],app:Option<u8>){
     let mut wm=WM.lock();
+    wm.bar.foreground = app.filter(|_| !rgba.is_empty());
     wm.app_surface.clear();
     wm.app_surface.extend(rgba.chunks_exact(4).map(|p|u32::from_be_bytes([0,p[0],p[1],p[2]])));
     drop(wm);
@@ -801,6 +923,9 @@ pub(crate) fn on_display_change(width: usize, height: usize) {
     if !wm.initialized || wm.wallpaper.len() < pixels || wm.frame.len() < pixels {
         return;
     }
+    wm.cancel_edit();
+    wm.leave_fullscreen();
+    wm.bar.clear();
     wm.width = width;
     wm.height = height;
     let artwork = wm.prefs.wallpaper;
@@ -808,28 +933,10 @@ pub(crate) fn on_display_change(width: usize, height: usize) {
     let wallpaper = mem::take(&mut wm.wallpaper);
     wm.frame[..pixels].copy_from_slice(&wallpaper[..pixels]);
     wm.wallpaper = wallpaper;
+    wm.update_accent();
     wm.presented.clear();
 
-    let available_h = height.saturating_sub(TASKBAR_H);
-    for slot in wm.windows.iter_mut() {
-        let Some(window) = slot else {
-            continue;
-        };
-        window.settle();
-        if window.maximized {
-            window.x = 8;
-            window.y = 8;
-            window.w = width.saturating_sub(16);
-            window.h = available_h.saturating_sub(16);
-            continue;
-        }
-        window.w = window.w.min(width.saturating_sub(16)).max(320);
-        window.h = window.h.min(available_h.saturating_sub(16)).max(220);
-        let max_x = (width as i32 - window.w as i32).max(8);
-        let max_y = (available_h as i32 - window.h as i32).max(8);
-        window.x = window.x.clamp(8, max_x);
-        window.y = window.y.clamp(8, max_y);
-    }
+    wm.fit_panel();
     drop(wm);
 
     invalidate();
@@ -931,14 +1038,22 @@ pub fn tick() {
     let now = timer::ticks();
     {
         let mut wm = WM.lock();
+        wm.edit_tick(now);
+        wm.banner_tick(now);
+        wm.files.step_transfer(now,false);
+        for files in wm.other_files.iter_mut().flatten(){files.step_transfer(now,false);}
         if wm.copied_until != 0 && now >= wm.copied_until {
             wm.copied_until = 0;
             invalidate();
         }
-        let visible = wm.find(WindowKind::Monitor)
-            .and_then(|i| wm.windows[i]).is_some_and(|w| !w.minimized);
+        let visible = wm
+            .find(WindowKind::Monitor)
+            .and_then(|i| wm.windows[i])
+            .is_some_and(|w| wm.visible(w));
         let seconds = wm.prefs.sample_seconds;
-        if wm.monitor.update(now, visible, seconds) {
+        let sampling = visible || matches!(wm.prefs.style.widget,2|3)
+            || wm.prefs.placement.extra.iter().any(|w|matches!(w.kind,2|3)) || wm.status_visible().is_some();
+        if wm.monitor.update(now, sampling, seconds) {
             invalidate();
         }
     }
@@ -963,7 +1078,7 @@ pub fn tick() {
     // Repaint when the wall-clock minute changes, even with no input events.
     if now >= NEXT_CLOCK_CHECK.load(Ordering::Relaxed) {
         NEXT_CLOCK_CHECK.store(now + 50, Ordering::Relaxed);
-        let clock = rtc::now();
+        let clock = rtc::local();
         let value = clock.map_or(u64::MAX - 1, |t|
             ((((t.year as u64 * 13 + t.month as u64) * 32 + t.day as u64) * 24
                 + t.hour as u64) * 60) + t.minute as u64);
@@ -975,7 +1090,7 @@ pub fn tick() {
     }
 
     let wm = WM.lock();
-    if !DIRTY.load(Ordering::Acquire) && !wm.motion_pending && mouse::position() == wm.last_pointer { return; }
+    if !DIRTY.load(Ordering::Acquire) && !wm.motion_pending && !wm.bar.pending && !wm.bar.wake(now) && mouse::position() == wm.last_pointer { return; }
     // Fractional deadlines preserve a 60 Hz target on a 100 Hz clock.
     // Never queue missed frames: sample the current time on the next paint.
     let now_scaled = now * 60;
@@ -1024,6 +1139,11 @@ pub fn menu_key(event: KeyEvent) -> Action {
     }
 
     let session = start_menu::session();
+    if matches!(event.key,Key::PageDown|Key::PageUp) {
+        start_menu::filter(start_menu::group()+if event.key==Key::PageDown {1}else{start_menu::GROUPS.len()-1});
+        invalidate();
+        return Action::None;
+    }
     if event.key == Key::Tab {
         let next = match (session,event.shift) {
             (None,false) => Some(0), (None,true) => Some(2),
@@ -1065,6 +1185,10 @@ pub fn menu_key(event: KeyEvent) -> Action {
             invalidate();
             Action::None
         }
+        Key::Insert if !event.repeat=>{
+            if let Some(app)=start_menu::selected_app(){WM.lock().toggle_pin(app as u8);}
+            Action::None
+        }
         Key::Enter => activate_selected(),
         Key::Backspace => {
             start_menu::backspace();
@@ -1092,7 +1216,7 @@ pub fn cycle_window(reverse: bool) {
     let start = wm.top_visible().unwrap_or(if reverse { 0 } else { MAX_WINDOWS - 1 });
     for step in 1..=MAX_WINDOWS {
         let i = (start + if reverse { MAX_WINDOWS - step } else { step }) % MAX_WINDOWS;
-        if wm.windows[i].is_some() {
+        if wm.windows[i].is_some_and(|w| w.space == wm.space) {
             wm.restore_window(i);
             wm.focus_index(i);
             wm.dragging = None;
@@ -1110,7 +1234,14 @@ pub fn terminal_focused() -> bool {
     if !wm.initialized {
         return true;
     }
-    if wm.search.is_some() || wm.confirm_action.is_some() || start_menu::is_open() { return false; }
+    if wm.editor.is_some()
+        || wm.overview.is_some()
+        || wm.search.is_some()
+        || wm.confirm_action.is_some()
+        || start_menu::is_open()
+    {
+        return false;
+    }
     match wm.top_visible() {
         Some(index) => wm
             .windows
@@ -1130,6 +1261,13 @@ pub fn open_browser() {
         drop(wm);
         diagnostics::println("Browser requires the graphical desktop.");
     }
+}
+
+#[cfg(feature="native-run")]
+pub(crate) fn navigate(url:&str){
+    open_browser();
+    native_browser::input(native_browser::event::NAVIGATE,0,0,0,url);
+    invalidate();
 }
 
 pub fn browser_key(_event: KeyEvent) -> bool {
@@ -1193,11 +1331,33 @@ pub fn pump() -> Action {
             invalidate();
             continue;
         }
-        if event.kind == mouse::EVENT_BUTTON_DOWN && event.button == mouse::BUTTON_RIGHT
-            && matches!(wm.hit_test(event.x, event.y), Hit::Desktop) {
+        if wm.edit_pointer(event) {
+            continue;
+        }
+        if wm.overview_pointer(event) {
+            continue;
+        }
+        if wm.banner_click(event) {continue;}
+        if start_menu::is_open() && event.kind==mouse::EVENT_BUTTON_DOWN && event.button==mouse::BUTTON_RIGHT{
+            if let Hit::MenuApp(id)=wm.hit_test(event.x,event.y){wm.toggle_pin(id as u8);}
+            continue;
+        }
+        if let Some(result)=wm.dock_pointer(event){
+            if result!=Action::None{return result;}
+            continue;
+        }
+        if wm.desktop_pointer(event) {
+            continue;
+        }
+        if event.kind == mouse::EVENT_BUTTON_DOWN
+            && event.button == mouse::BUTTON_RIGHT
+            && matches!(wm.hit_test(event.x, event.y), Hit::Desktop)
+        {
             start_menu::close();
-            wm.context = Some(((event.x).clamp(0, wm.width.saturating_sub(220) as i32),
-                event.y.clamp(0, wm.height.saturating_sub(TASKBAR_H + 166) as i32), 0));
+            let area = wm.work_on_output(event.x);
+            wm.context = Some((
+                event.x.clamp(area.x, (area.right() - 220).max(area.x)),
+                event.y.clamp(area.y, (area.bottom() - 196).max(area.y)), 0));
             invalidate();
             continue;
         }
@@ -1217,6 +1377,28 @@ pub fn pump() -> Action {
             mouse::EVENT_BUTTON_UP if event.button == mouse::BUTTON_LEFT => {
                 invalidate(); // release pressed-state feedback
                 if wm.dragging.is_some() || wm.resizing.is_some() {
+                    if let Some(drag)=wm.dragging.filter(|d|d.moved) {
+                        let area=wm.work_on_output(event.x);
+                        let duration=wm.motion_duration();
+                        if let Some(w)=wm.windows[drag.window].as_mut() {
+                            if let Some(target)=voryael_ui::layout::snap(area,event.x,event.y) {
+                                w.restore=drag.origin;
+                                w.maximized=true;
+                                w.animate_to(target,duration);
+                            }
+                        }
+                    }
+                    if let Some(i)=wm.dragging.filter(|d|d.moved).map(|d|d.window).or_else(||wm.resizing.map(|r|r.window)) {
+                        if let Some(w)=wm.windows[i].filter(|w|!w.maximized && w.tile.is_none()){
+                            wm.geometry[w.kind as usize]=Some(w.bounds());
+                            if wm.prefs.placement.remember && w.w>=320 && w.h>=220 {
+                                let mut bounds=w.bounds();
+                                bounds.x=bounds.x.max(0);
+                                wm.prefs.placement.windows[w.kind as usize]=Some(bounds);
+                                wm.save_preferences();
+                            }
+                        }
+                    }
                     wm.dragging = None;
                     wm.resizing = None;
                     invalidate();
@@ -1230,14 +1412,14 @@ pub fn pump() -> Action {
                         && start_menu::scroll(event.scroll, menu.cols, menu.rows, menu.count) {
                         invalidate();
                     }
-                } else if !TaskbarLayout::new(wm.width, wm.height).panel.contains(event.x,event.y) {
-                    if let Some(i) = wm.window_at(event.x,event.y) {
+                } else if !wm.dock().panel.contains(event.x, event.y) {
+                    if let Some(i) = wm.window_at(event.x, event.y) {
                         let w = wm.windows[i].unwrap();
                         if w.shortcut_help || event.y < w.y + TITLEBAR_H as i32 { continue; }
                         if w.kind == WindowKind::Terminal {
                             fb::scroll_lines(event.scroll * 3);
                         } else if w.kind == WindowKind::Files {
-                            if !wm.files.wheel(&w, event.x, event.y, event.scroll) { continue; }
+                            if !wm.explorer_mut(i).wheel(&w, event.x, event.y, event.scroll) { continue; }
                         } else {
                             let max = w.max_scroll(wm.settings_page);
                             let old = w.scroll.min(max) as i32;
@@ -1272,6 +1454,7 @@ fn activate_selected() -> Action {
 // ---------------------------------------------------------------------------
 
 fn render() {
+    let started = timer::ticks();
     let dirty = DIRTY.swap(false, Ordering::AcqRel);
 
     let mut wm = WM.lock();
@@ -1289,43 +1472,80 @@ fn render() {
 
     let (mouse_x, mouse_y) = mouse::position();
     let full = fb::take_display_changed() || wm.presented.len() != pixels;
-    let old = cursor_rect(stride, height, wm.last_pointer);
-    let new = cursor_rect(stride, height, (mouse_x, mouse_y));
-    let was_animating = wm.motion_pending;
-    if dirty && wm.tiling { wm.retile(); }
+    let bounds = Rect::new(0, 0, stride, height);
+    let damage = |pos| ui_art::pointer_rect(pos, false).intersection(bounds)
+        .unwrap_or(Rect::new(0, 0, 0, 0));
+    let old = damage(wm.last_pointer);
+    let new = damage((mouse_x, mouse_y));
+    let scene_motion=wm.motion_pending;
+    let was_animating = scene_motion || wm.bar.pending || wm.bar.wake(started);
+    if dirty {
+        wm.sync_spaces();
+        wm.retile();
+    }
     wm.advance_motion(mouse_x, mouse_y);
-    let scene = full || dirty || was_animating || wm.motion_pending
+    let scene = full || dirty || was_animating || wm.motion_pending || wm.bar.pending
         || wm.pointer_changes_scene(wm.last_pointer, (mouse_x, mouse_y));
     let sent = if scene {
         let surface = &mut frame[..pixels];
-        wm.draw_scene(surface, mouse_x, mouse_y);
+        let strip=if full || dirty || scene_motion || wm.motion_pending {None}
+            else{wm.redraw_dock(surface,mouse_x,mouse_y)};
+        if strip.is_none() {
+            wm.draw_scene(surface, mouse_x, mouse_y);
+        }
         // Include the pointer in the same present as the scene. Keep a tiny
         // underlay so the retained RAM scene is again cursor-free afterwards.
-        let mut underlay = [0; CURSOR_W * CURSOR_ROWS.len()];
+        let mut underlay = [0; ui_art::POINTER_W * ui_art::POINTER_H];
         for (i,y) in (new.y..new.bottom()).enumerate() {
             let p = y as usize * stride + new.x as usize;
-            underlay[i*CURSOR_W..i*CURSOR_W+new.w].copy_from_slice(&surface[p..p+new.w]);
+            underlay[i*new.w..(i+1)*new.w].copy_from_slice(&surface[p..p+new.w]);
         }
-        draw_cursor(surface, stride, height, new);
-        let sent = wm.present_scene(surface, full);
+        ui_art::draw_pointer(surface, stride, (mouse_x, mouse_y), false);
+        let rows=strip.map_or(0..height,|r| {
+            r.y.min(old.y).min(new.y) as usize..r.bottom().max(old.bottom()).max(new.bottom()) as usize
+        });
+        let sent = wm.present_scene(surface, full,rows);
         for (i,y) in (new.y..new.bottom()).enumerate() {
             let p = y as usize * stride + new.x as usize;
-            surface[p..p+new.w].copy_from_slice(&underlay[i*CURSOR_W..i*CURSOR_W+new.w]);
+            surface[p..p+new.w].copy_from_slice(&underlay[i*new.w..(i+1)*new.w]);
         }
         sent
     } else {
         old.copy(&frame, &mut wm.presented, stride);
-        draw_cursor(&mut wm.presented, stride, height, new);
+        ui_art::draw_pointer(&mut wm.presented, stride, (mouse_x, mouse_y), false);
         for r in [old,new]{
             display::present(&wm.presented,stride,r);
         }
         wm.cursor_frames += 1;
         old.w * old.h + new.w * new.h
     };
+    if scene {
+        let slot = wm.sampled % 128;
+        wm.samples[slot] = timer::ticks().saturating_sub(started).min(u16::MAX as u64) as u16;
+        if wm.bar.pending && !wm.motion_pending && !dirty && !full {
+            let ticks=wm.samples[slot];
+            wm.bar.record_cost(ticks);
+        }
+        wm.sampled = wm.sampled.saturating_add(1);
+    }
     wm.frames += 1;
     wm.pixels_sent += sent as u64;
     wm.last_pointer = (mouse_x, mouse_y);
     wm.frame = frame;
+}
+
+/// Last 128 scene composition and submission times in 10 ms timer units.
+pub(crate) fn render_times() -> [usize; 4] {
+    let (mut samples, n) = {
+        let wm = WM.lock();
+        (wm.samples, wm.sampled.min(128))
+    };
+    if n == 0 {
+        return [0; 4];
+    }
+    samples[..n].sort_unstable();
+    let percentile = |p: usize| samples[(n * p).div_ceil(100) - 1] as usize;
+    [n, percentile(50), percentile(95), percentile(99)]
 }
 
 /// Cumulative compositor work. Snapshot before printing into the terminal.
@@ -1340,45 +1560,86 @@ impl Wm {
         self.context = None;
         self.dragging = None;
         self.resizing = None;
-        start_menu::toggle();
+        if start_menu::is_open() {
+            start_menu::close();
+        } else {
+            start_menu::open(self.prefs.dock.pins);
+        }
         invalidate();
     }
 
     fn menu_layout(&self) -> MenuLayout {
-        MenuLayout::new(self.width, self.height, self.menu_reveal.value())
+        let output=self.dock_output();
+        MenuLayout::new(self.work_on_output(output.x), self.menu_reveal.value())
     }
 
     fn draw_scene(&self, frame: &mut [u32], mx: i32, my: i32) {
         let (w,h) = (self.width,self.height);
+        // Overview draws its own tinted wallpaper across the entire scene.
+        if !LOGGED_OUT.load(Ordering::Acquire) && (self.overview.is_some() || self.overview_light.value() != 0) {
+            self.draw_overview(frame);
+            return;
+        }
         frame.copy_from_slice(&self.wallpaper[..w*h]);
         if LOGGED_OUT.load(Ordering::Acquire) {
             let (cx,cy) = (w as i32/2,h as i32/2);
-            voryael_ui::paint::panel(frame,w,Rect::new(cx-211,cy-137,422,247),24,BORDER_ACTIVE,WINDOW_BG);
+            voryael_ui::paint::panel(frame,w,Rect::new(cx-211,cy-137,422,247),24,self.colors.line,self.colors.bg);
             logo::draw(frame,w,h,cx-26,cy-126,52);
-            draw_text_centered(frame,w,h,cx,cy-70,"Welcome to Voryael",FG);
-            draw_text_centered(frame,w,h,cx,cy-30,"Workspace closed. Ready for a fresh start.",MUTED);
+            draw_text_centered(frame,w,h,cx,cy-70,"Welcome to Voryael",self.colors.fg);
+            draw_text_centered(frame,w,h,cx,cy-30,"Workspace closed. Ready for a fresh start.",self.colors.muted);
             let r = welcome_button(w,h);
             rounded_rect(frame,w,h,r.x,r.y,r.w,r.h,16,self.accent);
-            draw_text_centered(frame,w,h,cx,r.y+12,"Enter workspace",WINDOW_BG);
+            draw_text_centered(frame,w,h,cx,r.y+12,"Enter workspace",self.colors.bg);
             return;
         }
-        self.draw_windows(frame,mx,my);
-        self.draw_taskbar(frame,mx,my);
-        if self.menu_reveal.value() != 0 { self.draw_start_menu(frame,mx,my); }
-        self.draw_context(frame,mx,my);
-        self.draw_overlay(frame,mx,my);
-        #[cfg(feature="installed-system")]
-        if self.app_surface.len()==320*200 && w>=320 && h>=200 {
-            let scale=if w>=640 && h>=400{2}else{1};
-            let (left,top)=((w-320*scale)/2,(h-200*scale)/2);
-            for y in 0..200*scale{
-                let row=(top+y)*w+left;
-                for x in 0..320*scale{frame[row+x]=self.app_surface[(y/scale)*320+x/scale];}
+        if self.fullscreen.is_none() {
+            self.draw_widget(frame);
+        }
+        self.draw_windows(frame, mx, my);
+        if self.dragging.is_some_and(|d|d.moved) {
+            if let Some(r)=voryael_ui::layout::snap(self.work_on_output(mx),mx,my) {
+                for x in [r.x+3,r.right()-6] {
+                    fill(frame,w,h,x,r.y+4,3,r.h-8,self.accent);
+                }
+                for y in [r.y+3,r.bottom()-6] {
+                    fill(frame,w,h,r.x+4,y,r.w-8,3,self.accent);
+                }
+            }
+        }
+        if let Some((from,to,icon,light))=self.departure {
+            // Only public app identity survives close. No client pixel cache.
+            let a=i32::from(light.value());
+            let lerp=|x:i32,y:i32|x+(y-x)*a/255;
+            let (x,y)=(lerp(from.x,to.x),lerp(from.y,to.y));
+            let size=lerp(from.w as i32,to.w as i32) as usize;
+            self.app_icon(frame,w,h,x,y,size,icon);
+        }
+        self.remember_dock(frame);
+        self.draw_taskbar(frame, mx, my);
+        if self.fullscreen.is_none() {
+            self.draw_status(frame);
+            self.draw_banner(frame);
+        }
+        if self.menu_reveal.value() != 0 {
+            self.draw_start_menu(frame, mx, my);
+        }
+        self.draw_context(frame, mx, my);
+        self.draw_overlay(frame, mx, my);
+        self.draw_editor(frame, mx, my);
+        #[cfg(feature = "installed-system")]
+        if self.app_surface.len() == 320 * 200 && w >= 320 && h >= 200 {
+            let scale = if w >= 640 && h >= 400 { 2 } else { 1 };
+            let (left, top) = ((w - 320 * scale) / 2, (h - 200 * scale) / 2);
+            for y in 0..200 * scale {
+                let row = (top + y) * w + left;
+                for x in 0..320 * scale {
+                    frame[row + x] = self.app_surface[(y / scale) * 320 + x / scale];
+                }
             }
         }
     }
 
-    fn present_scene(&mut self, frame: &[u32], full: bool) -> usize {
+    fn present_scene(&mut self, frame: &[u32], full: bool, range:core::ops::Range<usize>) -> usize {
         if full {
             display::present(frame,self.width,Rect::new(0,0,self.width,self.height));
             self.presented.clear();
@@ -1389,7 +1650,7 @@ impl Wm {
         let mut damage=None::<Rect>;
         let gpu=display::gpu::active();
         let rows = frame.chunks_exact(self.width).zip(self.presented.chunks_exact_mut(self.width));
-        for (y,(src,dst)) in rows.enumerate() {
+        for (y,(src,dst)) in rows.enumerate().take(range.end).skip(range.start) {
             if src == dst { continue; }
             // Trim equal blocks from both ends of a changed scanline.
             let left = src.chunks(32).zip(dst.chunks(32)).take_while(|(a,b)| a == b).count()*32;
@@ -1412,34 +1673,76 @@ impl Wm {
     fn advance_motion(&mut self, x: i32, y: i32) {
         let now = timer::ticks();
         let duration = self.motion_duration();
-        let active = self.top_visible();
-        let layout = TaskbarLayout::new(self.width, self.height);
+        let active = self.focused_client();
+        self.advance_dock(x,y,now);
+        let layout = self.dock();
         let overlay = self.search.is_some() || self.confirm_action.is_some();
-        self.motion_pending = self.overlay_light.advance(overlay, now, duration) && overlay;
+        let curve=self.prefs.appearance.curve;
+        self.motion_pending = self.overlay_light.ease(overlay, now, duration,curve) && overlay;
+        if let Some((_,_,_,fade))=&mut self.departure {
+            if fade.ease(true,now,duration,curve) {self.motion_pending=true;}
+            else {self.departure=None;}
+        }
+        self.motion_pending |= self
+            .overview_light
+            .ease(self.overview.is_some(), now, duration,curve);
         let menu = start_menu::is_open();
         let menu_duration = if overlay || self.context.is_some() { 0 } else { duration };
-        self.motion_pending |= self.menu_reveal.advance(menu, now, menu_duration);
-        self.motion_pending |= self.start_light.advance(menu || layout.start.contains(x, y), now, duration);
+        self.motion_pending |= self.menu_reveal.ease(menu, now, menu_duration,curve);
+        let start_hover = !self.modal_surface() && layout.start.contains(x, y);
+        self.motion_pending |= self.start_light.ease(menu || start_hover, now, duration,curve);
         for (i, light) in self.focus_light.iter_mut().enumerate() {
-            self.motion_pending |= light.advance(active == Some(i), now, duration);
+            self.motion_pending |= light.ease(active == Some(i), now, duration,curve);
         }
         for w in self.windows.iter_mut().flatten() {
-            self.motion_pending |= w.sample_bounds(now,duration);
+            self.motion_pending |= w.sample_bounds(now,duration,self.prefs.details);
         }
-        for (light, rect) in self.dock_light.iter_mut().zip(layout.apps) {
-            self.motion_pending |= light.advance(rect.contains(x, y), now, duration);
-        }
+    }
+
+    fn glass(&self, frame: &mut [u32], r: Rect, radius: usize, tint: u32) {
+        let slot=if r.w*r.h>60_000 {2} else if r.w*r.h>15_000 {1} else {0};
+        self.glass_cache[slot].borrow_mut().material(
+            frame,
+            self.width,
+            r,
+            radius,
+            tint,
+            if !safe_mode() && !self.prefs.appearance.contrast && self.prefs.preset!=Preset::Economy { self.prefs.style.glass } else { 0 },
+            self.prefs.details.opacity,
+            self.prefs.preset==Preset::Ultra,
+            self.prefs.appearance.refraction,
+        );
     }
 
     fn shadows(&self) -> bool {
-        !safe_mode() && self.prefs.preset != Preset::Economy
+        self.prefs.details.shadows && !safe_mode() && self.prefs.preset != Preset::Economy
+    }
+
+    fn modal_surface(&self) -> bool {
+        #[cfg(feature = "installed-system")]
+        return !self.app_surface.is_empty();
+        #[cfg(not(feature = "installed-system"))]
+        false
+    }
+
+    // The broker owns input while a committed surface covers the desktop.
+    // Retain the MRU stack for when it returns.
+    fn focused_client(&self) -> Option<usize> {
+        if self.modal_surface() { None } else { self.top_visible() }
     }
 
     fn motion_duration(&self) -> u64 {
-        self.prefs.preset.duration(self.prefs.reduced_motion || safe_mode())
+        // A synchronous program can wait for input after its first commit.
+        // Settle outgoing overlays and focus now: there may be no next tick.
+        if self.modal_surface() { return 0; }
+        let a=self.prefs.appearance;
+        let standard=self.prefs.preset.duration(self.prefs.reduced_motion || safe_mode());
+        if standard==0 {return 0;}
+        match a.motion {1=>24,2=>8,3=>0,4=>a.ticks.into(),_=>standard}
     }
 
     fn restore_window(&mut self, i: usize) {
+        self.departure=None;
         let duration = self.motion_duration();
         if let Some(w) = &mut self.windows[i] {
             if w.minimized { w.enter(duration); }
@@ -1447,10 +1750,29 @@ impl Wm {
     }
 
     fn pointer_changes_scene(&self, old: (i32, i32), new: (i32, i32)) -> bool {
-        if old == new { return false; }
-        if self.context.is_some() || self.search.is_some() || self.confirm_action.is_some() || start_menu::is_open() { return true; }
-        let passive = |(x,y)| match self.hit_test(x,y) {
-            Hit::Desktop | Hit::Titlebar(_) | Hit::Resize(_) => true,
+        if old == new {
+            return false;
+        }
+        if self.overview.is_some() {
+            return self.overview_hover(old) != self.overview_hover(new);
+        }
+        let trigger=self.panel_layout().trigger;
+        if let Some((_,trigger,_))=self.status_layout(){
+            if trigger.contains(old.0,old.1)!=trigger.contains(new.0,new.1) {return true;}
+        }
+        if (self.prefs.details.hide!=0 || self.prefs.dock.smart!=0) && trigger.contains(old.0,old.1)!=trigger.contains(new.0,new.1) {return true;}
+        if self.editor.is_some()
+            || self.context.is_some()
+            || self.search.is_some()
+            || self.confirm_action.is_some()
+            || start_menu::is_open()
+        {
+            return true;
+        }
+        let passive = |(x, y)| match self.hit_test(x, y) {
+            Hit::Desktop | Hit::Resize(_) => true,
+            Hit::Titlebar(i) => !self.windows[i].is_some_and(|w| w.kind == WindowKind::Terminal
+                && terminal_add(&w).is_some_and(|r| r.contains(x,y))),
             Hit::Body(i) => self.windows[i].is_some_and(|w| matches!(w.kind,
                 WindowKind::Terminal | WindowKind::About | WindowKind::Monitor)),
             _ => false,
@@ -1484,7 +1806,8 @@ impl Wm {
 
     fn prompt_for_unsaved_draft(&mut self) -> bool {
         if !self.files.dirty() {
-            return false;
+            let Some(i)=self.other_files.iter().position(|f| f.as_ref().is_some_and(|f|f.dirty())) else{return false};
+            self.focus_index(i);
         }
         self.files.request_close(false);
         self.open_window(WindowKind::Files);
@@ -1504,10 +1827,22 @@ impl Wm {
                     native_browser::close();
                     self.browser_controls = browser_window::Controls::new();
                 }
+                self.fullscreen = None;
+                self.space = 0;
+                self.space_names.fill([0;12]);
+                self.search_history=None;
+                start_menu::forget();
+                self.banner_until=0;
+                for cache in &self.glass_cache {cache.borrow_mut().clear();}
+                self.empty = 0;
                 self.windows = [None; MAX_WINDOWS];
+                self.geometry.fill(None);
                 self.tiling = false;
                 self.tile_gap = 12;
                 self.order_len = 0;
+                self.bar.clear();
+                self.primary_files=None;
+                self.other_files=[const {None};MAX_WINDOWS];
                 self.files = files::Files::new();
                 self.files.restore_view(self.prefs.explorer);
                 crate::clipboard::set("");
@@ -1523,6 +1858,7 @@ impl Wm {
     }
 
     fn find(&self, kind: WindowKind) -> Option<usize> {
+        if kind==WindowKind::Files {return self.primary_files;}
         self.windows
             .iter()
             .position(|window| window.map(|window| window.kind == kind).unwrap_or(false))
@@ -1532,12 +1868,27 @@ impl Wm {
         for position in (0..self.order_len).rev() {
             let index = self.order[position];
             if let Some(window) = self.windows[index] {
-                if !window.minimized {
+                if self.visible(window) {
                     return Some(index);
                 }
             }
         }
         None
+    }
+
+    // Focus history remains independent from the pinned paint layer.
+    fn stacking(&self) -> [usize; MAX_WINDOWS] {
+        let mut order = self.order;
+        let mut n = 0;
+        for pinned in [false,true] {
+            for &i in &self.order[..self.order_len] {
+                if self.windows[i].is_some_and(|w| w.pinned == pinned) {
+                    order[n]=i;
+                    n+=1;
+                }
+            }
+        }
+        order
     }
 
     fn settings_focused(&self) -> bool {
@@ -1554,6 +1905,17 @@ impl Wm {
     }
 
     fn focus_index(&mut self, index: usize) {
+        self.control_cursor=None;
+        if let Some(mut other)=self.other_files[index].take(){
+            mem::swap(&mut self.files,&mut other);
+            if let Some(old)=self.primary_files.replace(index){self.other_files[old]=Some(other);}
+        }
+        if self.fullscreen.is_some_and(|(i, _)| i != index) {
+            self.leave_fullscreen();
+        }
+        if let Some(w) = self.windows[index] {
+            self.space = w.space;
+        }
         if !self.windows[index].is_some_and(|w| w.kind == WindowKind::Settings) {
             self.confirm_defaults = false;
         }
@@ -1571,15 +1933,48 @@ impl Wm {
     }
 
     fn open_window(&mut self, kind: WindowKind) {
+        if kind == WindowKind::Control {
+            self.control_cursor = None;
+        }
         if let Some(index) = self.find(kind) {
+            if kind==WindowKind::Control {
+                let window=self.windows[index].as_mut().unwrap();
+                window.calendar=None;
+                window.scroll=0;
+                self.control_layout(self.prefs.shell.compact);
+            }
             self.restore_window(index);
             self.focus_index(index);
             invalidate();
             return;
         }
-        let Some(slot) = self.windows.iter().position(|window| window.is_none()) else {
+        self.create_window(kind);
+    }
+
+    fn explorer_mut(&mut self,index:usize)->&mut files::Files {
+        self.other_files[index].as_deref_mut().unwrap_or(&mut self.files)
+    }
+
+    fn new_explorer(&mut self){
+        if self.primary_files.is_none(){self.files.refresh();}
+        self.create_window(WindowKind::Files);
+    }
+
+    fn create_window(&mut self,kind:WindowKind){
+        let Some(slot)=self.windows.iter().position(Option::is_none) else {
+            crate::notifications::post("Application","Window limit reached");
             return;
         };
+        if kind==WindowKind::Files {
+            if let Some(old)=self.primary_files.replace(slot){
+                let mut next=alloc::boxed::Box::new(files::Files::new());
+                next.restore_view(self.prefs.explorer);
+                next.sidebar_enabled=self.prefs.shell.sidebar;
+                next.refresh();
+                mem::swap(&mut self.files,&mut next);
+                self.other_files[old]=Some(next);
+            }
+        }
         let mut window = self.default_window(kind);
         #[cfg(feature = "native-run")]
         if kind == WindowKind::Browser && native_browser::bundled() { native_browser::open(); }
@@ -1594,7 +1989,21 @@ impl Wm {
         invalidate();
     }
 
+    fn depart(&mut self,index:usize,minimize:bool) {
+        let Some(w)=self.windows[index] else{return};
+        if self.motion_duration()==0 || !self.visible(w) {return;}
+        let from=Rect::new(w.x+(w.w as i32/2)-32,w.y+(w.h as i32/2)-32,64,64);
+        let panel=self.panel_layout();
+        let to=if minimize {
+            let r=panel.apps[w.kind.icon()];
+            if r.w==0 {panel.start}else{r}
+        }else{Rect::new(from.x+26,from.y+26,12,12)};
+        self.departure=Some((from,to,w.kind.icon(),Transition::OFF));
+    }
     fn close_window(&mut self, index: usize) {
+        if self.fullscreen.is_some_and(|(i, _)| i == index) {
+            self.leave_fullscreen();
+        }
         let was_focused = self.top_visible() == Some(index);
         #[cfg(feature = "native-run")]
         if self.windows[index].is_some_and(|w| w.kind == WindowKind::Browser) && native_browser::bundled() {
@@ -1603,7 +2012,8 @@ impl Wm {
             self.browser_controls = browser_window::Controls::new();
         }
         if self.windows[index].is_some_and(|w| w.kind == WindowKind::Files)
-            && !self.files.request_close(true) {
+            && !self.explorer_mut(index).request_close(true) {
+            self.restore_window(index);
             self.focus_index(index);
             invalidate();
             return;
@@ -1611,7 +2021,13 @@ impl Wm {
         if self.windows[index].is_some_and(|w| w.kind == WindowKind::Settings) {
             self.confirm_defaults = false;
         }
+        self.depart(index,false);
         self.windows[index] = None;
+        self.other_files[index]=None;
+        if self.primary_files==Some(index){
+            self.primary_files=self.order[..self.order_len].iter().rev().copied().find(|&i| self.other_files[i].is_some());
+            if let Some(i)=self.primary_files{self.files=*self.other_files[i].take().unwrap();}
+        }
         if let Some(position) = self.order[..self.order_len]
             .iter()
             .position(|&entry| entry == index)
@@ -1633,51 +2049,64 @@ impl Wm {
 
     fn default_window(&self, kind: WindowKind) -> Window {
         let cascade = (self.order_len as i32 % 4) * 26;
-        let available_h = self.height.saturating_sub(TASKBAR_H);
+        let saved=self.geometry[kind as usize].or(self.prefs.placement.windows[kind as usize]);
+        let area=if saved.is_some() {self.work_area()} else {self.shell_work()};
+        let screen=self.shell_output();
+        let available_h = area.h;
         let (w, h) = match kind {
             WindowKind::Browser => (
-                964.min(self.width.saturating_sub(24)),
+                964.min(screen.w.saturating_sub(24)),
                 (600 + TITLEBAR_H + 4).min(available_h.saturating_sub(16)),
             ),
             WindowKind::Terminal => (
-                760usize.min(self.width.saturating_sub(120)).max(360),
+                760usize.min(screen.w.saturating_sub(120)).max(360),
                 500usize.min(available_h.saturating_sub(96)).max(260),
             ),
             WindowKind::Monitor => (
-                560usize.min(self.width.saturating_sub(100)).max(380),
+                560usize.min(screen.w.saturating_sub(100)).max(380),
                 460usize.min(available_h.saturating_sub(60)).max(300),
             ),
             WindowKind::Files | WindowKind::Settings => (
-                600usize.min(self.width.saturating_sub(100)).max(380),
+                772usize.min(area.w.saturating_sub(56)).max(380),
                 580usize.min(available_h.saturating_sub(20)).max(320),
             ),
             WindowKind::Control => (
-                440usize.min(self.width.saturating_sub(24)),
-                462usize.min(available_h.saturating_sub(20)),
+                446usize.min(area.w.saturating_sub(24)),
+                (if self.prefs.shell.compact {254usize}else{522}).min(available_h.saturating_sub(20)),
             ),
             WindowKind::About => (
-                480usize.min(self.width.saturating_sub(100)).max(340),
+                480usize.min(screen.w.saturating_sub(100)).max(340),
                 360usize.min(available_h.saturating_sub(80)).max(280),
             ),
         };
         let (x, y) = match kind {
             WindowKind::Terminal => (
-                ((self.width.saturating_sub(w)) / 2) as i32 - 36,
+                screen.x + ((screen.w.saturating_sub(w)) / 2) as i32 - 36,
                 58,
             ),
             _ => (
-                ((self.width.saturating_sub(w)) / 2) as i32 + cascade,
+                screen.x + ((screen.w.saturating_sub(w)) / 2) as i32 + cascade,
                 ((available_h.saturating_sub(h)) / 2) as i32 + cascade,
             ),
         };
+        let (x,y,w,h)=if let Some(r)=saved {
+            (r.x,r.y-area.y,r.w.min(area.w.saturating_sub(16)),r.h.min(area.h.saturating_sub(16)))
+        } else {(x,y,w,h)};
+        let rule = self.prefs.details.rules[kind as usize];
         Window {
+            calendar:None,
+            compact:self.prefs.shell.compact,
+            pinned: rule == 3,
+            space: self.space,
+            column: self.next_column(),
+            percent: 54,
             tile: None,
-            floating: false,
+            floating: rule >= 2 || (rule == 0 && self.prefs.style.layout == 2 && matches!(kind, WindowKind::Control | WindowKind::About)),
             kind,
-            x: x.max(8),
-            y: y.max(8),
-            w,
-            h,
+            x: x.clamp(area.x+8,(area.right()-w as i32).max(area.x+8)),
+            y: (area.y+y).max(area.y+8).min((area.bottom()-h as i32).max(area.y+8)),
+            w:w.min(area.w.saturating_sub(8)),
+            h:h.min(area.h.saturating_sub(8)),
             minimized: false,
             maximized: false,
             restore: (x, y, w, h),
@@ -1693,8 +2122,18 @@ impl Wm {
                 self.resizing = None;
                 return;
             };
-            let max_w = (self.width as i32 - window.x).max(320) as usize;
-            let max_h = (self.height.saturating_sub(TASKBAR_H) as i32 - window.y).max(220) as usize;
+            if window.tile.is_some() {
+                let delta = x - resize.start_x;
+                let width = (resize.start_w as i32 + delta).max(0) as usize;
+                self.column_width(
+                    resize.window,
+                    width * 100 / self.width.saturating_sub(2 * self.margin).max(1),
+                );
+                invalidate();
+                return;
+            }
+            let max_w = (self.work_area().right() - window.x).max(320) as usize;
+            let max_h = (self.work_area().bottom() - window.y).max(220) as usize;
             window.w =
                 (resize.start_w as i32 + (x - resize.start_x)).clamp(320, max_w as i32) as usize;
             window.h =
@@ -1704,23 +2143,32 @@ impl Wm {
             return;
         }
 
-        let Some(drag) = self.dragging else {
+        let Some(mut drag) = self.dragging else {
             return;
         };
         let Some(mut window) = self.windows[drag.window] else {
             self.dragging = None;
             return;
         };
-        if window.maximized {
-            return;
+        if !drag.moved {
+            if (x-window.x-drag.offset_x).abs().max((y-window.y-drag.offset_y).abs())<4 {return;}
+            drag.moved=true;
+            if window.maximized {
+                window.settle();
+                drag.offset_x=drag.offset_x*window.restore.2 as i32/window.w.max(1) as i32;
+                (window.x,window.y,window.w,window.h)=window.restore;
+                window.maximized=false;
+            }
+            self.dragging=Some(drag);
         }
         let new_x = x - drag.offset_x;
         let new_y = y - drag.offset_y;
         let min_x = 96 - window.w as i32;
         let max_x = self.width as i32 - 96;
-        let max_y = (self.height.saturating_sub(TASKBAR_H)) as i32 - TITLEBAR_H as i32;
+        let area=self.work_area();
+        let max_y = area.bottom() - TITLEBAR_H as i32;
         window.x = new_x.clamp(min_x, max_x);
-        window.y = new_y.clamp(0, max_y);
+        window.y = new_y.clamp(area.y, max_y);
         self.windows[drag.window] = Some(window);
         invalidate();
     }
@@ -1742,6 +2190,7 @@ impl Wm {
 
         if start_menu::is_open() {
             match hit {
+                Hit::Category(n)=>{start_menu::filter(n);invalidate();return Action::None;}
                 Hit::Session(index) => return self.session_action(index),
                 Hit::MenuApp(app) => {
                     start_menu::select_app(app);
@@ -1765,49 +2214,30 @@ impl Wm {
         if let Some(i) = self.window_at(x, y) {
             // A control can belong to a partially covered window. Give it
             // keyboard focus too, as long as the click is in the work area.
-            if !matches!(hit, Hit::Close(_)) && y < self.height.saturating_sub(TASKBAR_H) as i32 {
+            if !matches!(hit, Hit::Close(_)) && !self.dock().panel.contains(x,y) {
                 self.focus_index(i);
             }
         }
         match hit {
-            Hit::StartButton => {
-                start_menu::open();
-                invalidate();
-            }
-            Hit::TaskbarApp(icon) => {
-                let kind = TASKBAR_KINDS[icon.min(TASKBAR_KINDS.len() - 1)];
-                if let Some(index) = self.find(kind) {
-                    let window = self.windows[index].unwrap();
-                    if window.minimized {
-                        self.restore_window(index);
-                        self.focus_index(index);
-                    } else if self.top_visible() == Some(index) {
-                        if let Some(mut window) = self.windows[index] {
-                            window.minimized = true;
-                            self.windows[index] = Some(window);
-                        }
-                        self.dragging = None;
-                    } else {
-                        self.focus_index(index);
-                    }
-                } else {
-                    if kind == WindowKind::Files { self.files.refresh(); }
-                    self.open_window(kind);
-                }
-                invalidate();
-            }
+            Hit::StartButton => self.toggle_menu(),
+            Hit::TaskbarApp(icon) => return self.activate_item(icon as u8),
             Hit::Titlebar(index) => {
                 self.focus_index(index);
+                if let Some(window)=self.windows[index].filter(|w|w.kind==WindowKind::Terminal) {
+                    if terminal_add(&window).is_some_and(|r|r.contains(x,y)){
+                        return Action::Tab(crate::task::TabAction::New);
+                    }
+                }
                 if self.windows[index].is_some_and(|w|w.tile.is_some()){return Action::None}
                 if let Some(w) = &mut self.windows[index] {
                     if !w.maximized { w.motion = None; } // Drag from the displayed position.
                 }
                 if let Some(window) = self.windows[index] {
-                    if window.maximized {
-                        self.dragging = None;
-                    } else {
+                    if self.fullscreen.is_none() {
                         self.dragging = Some(Drag {
                             window: index,
+                            moved:false,
+                            origin:if window.maximized {window.restore}else{(window.x,window.y,window.w,window.h)},
                             offset_x: x - window.x,
                             offset_y: y - window.y,
                         });
@@ -1815,18 +2245,13 @@ impl Wm {
                 }
                 invalidate();
             }
-            Hit::Minimize(index) => {
-                if let Some(mut window) = self.windows[index] {
-                    window.minimized = true;
-                    self.windows[index] = Some(window);
-                }
-                self.dragging = None;
-                self.resizing = None;
-                self.focus_next_visible();
-                invalidate();
-            }
+            Hit::Minimize(index) => self.dock_minimize(index),
             Hit::Maximize(index) => {
-                if self.windows[index].is_some_and(|w|w.tile.is_some()){return Action::None}
+                if self.windows[index].is_some_and(|w| w.tile.is_some()) {
+                    self.column_width(index, 100);
+                    invalidate();
+                    return Action::None;
+                }
                 if let Some(mut window) = self.windows[index] {
                     let current = window.bounds();
                     window.settle();
@@ -1839,10 +2264,11 @@ impl Wm {
                         window.maximized = false;
                     } else {
                         window.restore = (window.x, window.y, window.w, window.h);
-                        window.x = 8;
-                        window.y = 8;
-                        window.w = self.width.saturating_sub(16);
-                        window.h = self.height.saturating_sub(TASKBAR_H + 16);
+                        let area=self.work_on_output(window.x + (window.w / 2) as i32);
+                        window.x = area.x+8;
+                        window.y = area.y+8;
+                        window.w = area.w.saturating_sub(16);
+                        window.h = area.h.saturating_sub(16);
                         window.maximized = true;
                     }
                     let target = window.bounds();
@@ -1856,7 +2282,6 @@ impl Wm {
             Hit::Close(index) => self.close_window(index),
             Hit::Resize(index) => {
                 self.focus_index(index);
-                if self.windows[index].is_some_and(|w|w.tile.is_some()){return Action::None}
                 if let Some(w) = &mut self.windows[index] { w.motion = None; }
                 if let Some(window) = self.windows[index] {
                     self.resizing = Some(Resize {
@@ -1871,7 +2296,9 @@ impl Wm {
             }
             Hit::ShortcutHelp(index) => {
                 self.focus_index(index);
-                if let Some(w) = &mut self.windows[index] {
+                if self.windows[index].is_some_and(|w| w.kind == WindowKind::Settings) {
+                    self.search_scope(true);
+                } else if let Some(w) = &mut self.windows[index] {
                     w.shortcut_help = !w.shortcut_help;
                 }
                 invalidate();
@@ -1879,6 +2306,13 @@ impl Wm {
             Hit::Body(index) => {
                 self.focus_index(index);
                 if let Some(w) = self.windows[index] {
+                    if w.kind==WindowKind::Terminal {
+                        if let Some((r,tab,selected))=terminal_tabs(&w).find(|(r,..)|r.contains(x,y)) {
+                            return Action::Tab(if selected && x>=r.right()-24 {
+                                crate::task::TabAction::Close
+                            }else{crate::task::TabAction::Select(tab)});
+                        }
+                    }
                     if w.shortcut_help {
                         self.windows[index].as_mut().unwrap().shortcut_help = false;
                         invalidate();
@@ -1891,12 +2325,23 @@ impl Wm {
                         self.save_explorer_view();
                     }
                     let content_y = y + w.offset(self.settings_page);
+                    if w.kind==WindowKind::Settings && self.settings_page==Page::Network {
+                        if let Some(i)=settings::network_click(&settings::content(&w),x,content_y){
+                            return Action::Network(i);
+                        }
+                    }
+                    if w.kind==WindowKind::Settings && self.settings_page==Page::Dock {
+                        if let Some(i)=(0..dock::SECTIONS.len()).find(|&i|dock::section_button(&settings::content(&w),i).contains(x,content_y)){
+                            self.edit_dock(i);
+                            return Action::None;
+                        }
+                    }
                     #[cfg(feature="installed-system")]
                     if w.kind==WindowKind::Settings && self.settings_page==Page::Updater {
                         for (i,(_,op)) in settings::update_actions().iter().enumerate() {
                             if settings::update_button(&settings::content(&w),i).contains(x,content_y) {
                                 if *op=="repository" && crate::setup::session_owner() {
-                                    if let Some(url)=option_env!("VORYAEL_PACKAGE_REPOSITORY") {
+                                    if let Some(url)=crate::updater::REPOSITORY {
                                         self.open_window(WindowKind::Browser);
                                         native_browser::input(native_browser::event::NAVIGATE,0,0,0,url);
                                         invalidate();
@@ -1927,6 +2372,9 @@ impl Wm {
             }
             Hit::SettingsPage(page) => {
                 self.settings_page = page;
+                if let Some(i) = self.find(WindowKind::Settings) {
+                    self.windows[i].as_mut().unwrap().scroll = 0;
+                }
                 self.confirm_defaults = false;
                 self.display_input_active = false;
                 invalidate();
@@ -1934,6 +2382,7 @@ impl Wm {
             Hit::SampleInterval => {
                 self.cycle_interval();
             }
+            Hit::EditStyle => self.edit(),
             Hit::Defaults => {
                 self.confirm_defaults = !self.confirm_defaults;
                 invalidate();
@@ -1941,14 +2390,17 @@ impl Wm {
             Hit::ConfirmDefaults => self.restore_defaults(),
             Hit::Motion(index) => self.change_motion(index),
             Hit::Swatch(swatch) => {
-                self.accent = ACCENTS[swatch.min(ACCENTS.len() - 1)];
+                self.prefs.style.automatic = false;
+                self.prefs.appearance.custom[0]=None;
                 self.prefs.accent = swatch as u8;
+                self.update_accent();
                 self.save_preferences();
                 invalidate();
             }
             Hit::Wallpaper => {
                 self.prefs.wallpaper = self.prefs.wallpaper.next();
                 fill_wallpaper(&mut self.wallpaper, self.width, self.height, self.prefs.wallpaper);
+                self.update_accent();
                 self.save_preferences();
                 invalidate();
             }
@@ -1991,8 +2443,13 @@ impl Wm {
                 invalidate();
                 return self.launch(app);
             }
+            Hit::Category(_)=>{},
             Hit::Control => self.open_window(WindowKind::Control),
-            Hit::Session(_) | Hit::MenuInside | Hit::Taskbar | Hit::Desktop => {}
+            Hit::Calendar => {
+                self.open_window(WindowKind::Control);
+                self.calendar(Some(0));
+            }
+            Hit::Session(_) | Hit::MenuInside | Hit::Taskbar | Hit::Desktop | Hit::InactiveOutput => {}
         }
         Action::None
     }
@@ -2004,12 +2461,16 @@ impl Wm {
     }
 
     fn window_at(&self, x: i32, y: i32) -> Option<usize> {
-        self.order[..self.order_len].iter().rev().copied().find(|&i| {
-            self.windows[i].is_some_and(|w| !w.minimized && window_contains(&w,x,y))
+        if let Some((i,_))=self.fullscreen {
+            return self.windows[i]?.bounds().contains(x, y).then_some(i);
+        }
+        self.stacking()[..self.order_len].iter().rev().copied().find(|&i| {
+            self.windows[i].is_some_and(|w| self.visible(w) && self.window_contains(&w,x,y))
         })
     }
 
     fn launch(&mut self, app: usize) -> Action {
+        start_menu::launched(app);
         match app {
             #[cfg(feature="installed-system")]
             0 => return Action::Foreground("terminal"),
@@ -2041,6 +2502,9 @@ impl Wm {
         if start_menu::is_open() {
             let menu = self.menu_layout();
             if y < menu.clip_bottom && menu.panel.contains(x, y) {
+                for i in 0..start_menu::GROUPS.len(){
+                    if menu.category(i).contains(x,y){return Hit::Category(i);}
+                }
                 for (index, rect) in menu.session.iter().enumerate() {
                     if rect.contains(x, y) { return Hit::Session(index); }
                 }
@@ -2053,7 +2517,7 @@ impl Wm {
             }
         }
 
-        let taskbar = TaskbarLayout::new(self.width, self.height);
+        let taskbar = self.dock();
         if taskbar.start.contains(x, y) {
             return Hit::StartButton;
         }
@@ -2063,16 +2527,20 @@ impl Wm {
             }
         }
         if taskbar.panel.contains(x, y) {
-            if x > taskbar.panel.right() - 122 { return Hit::Control; }
+            let tray=taskbar.tray;
+            if tray.contains(x,y) {
+                let clock=if self.prefs.details.edge>=2 {y<tray.y+36}else{x>=tray.right()-108};
+                return if clock && self.clock.is_some(){Hit::Calendar}else{Hit::Control};
+            }
             return Hit::Taskbar;
         }
+        if self.fullscreen.is_some(){return self.window_at(x,y).map_or(Hit::InactiveOutput,Hit::Body);}
 
-        for position in (0..self.order_len).rev() {
-            let index = self.order[position];
+        for &index in self.stacking()[..self.order_len].iter().rev() {
             let Some(window) = self.windows[index] else {
                 continue;
             };
-            if window.minimized || !window_contains(&window, x, y) {
+            if !self.visible(window) || !self.window_contains(&window, x, y) {
                 continue;
             }
             let [minimize, maximize, close] = control_rects(&window);
@@ -2110,6 +2578,9 @@ impl Wm {
                         if self.confirm_defaults {
                             return if confirm.contains(x,y) { Hit::ConfirmDefaults } else { Hit::Body(index) };
                         }
+                        if style_button(&content).contains(x, y) {
+                            return Hit::EditStyle;
+                        }
                         if let Some(i) = motion_buttons(&content).iter().position(|r| r.contains(x, y)) {
                             return Hit::Motion(i);
                         }
@@ -2136,22 +2607,69 @@ impl Wm {
     // -- drawing ------------------------------------------------------------
 
     fn draw_windows(&self, frame: &mut [u32], mouse_x: i32, mouse_y: i32) {
-        let active = self.top_visible();
-        for position in 0..self.order_len {
-            let index = self.order[position];
+        let active = self.focused_client();
+        let stacking=self.stacking();
+        for (z,&index) in stacking[..self.order_len].iter().enumerate() {
             let Some(window) = self.windows[index] else {
                 continue;
             };
-            if window.minimized {
+            if self.fullscreen.is_some_and(|(i, _)| i != index)
+                || !self.visible(window)
+                || window.x >= self.width as i32
+                || window.bounds().right() <= 0
+            {
                 continue;
             }
-            self.draw_window(frame, &window, active == Some(index), mouse_x, mouse_y);
+            let clip=self.output_clip(window);
+            if window.bounds().intersection(clip).is_none() {continue;}
+            // Skip only fully covered inactive clients, including the entire
+            // shadow. Glass and rounded edges can still sample the backdrop.
+            if active!=Some(index) && stacking[z+1..self.order_len].iter().any(|&upper|{
+                let Some(front)=self.windows[upper] else {return false;};
+                if !self.visible(front) || front.kind==WindowKind::Control || self.output_clip(front)!=clip {return false;}
+                let inset=i32::from(self.prefs.details.corners)+1;
+                front.x+inset<=window.x-14 && front.y+inset<=window.y-8
+                    && front.bounds().right()-inset>=window.bounds().right()+14
+                    && front.bounds().bottom()-inset>=window.bounds().bottom()+20
+            }){continue;}
+            // A scrolled column can cross the seam of an extended desktop.
+            // Preserve only the spill strip, including the shadow footprint.
+            let spill=if clip.w!=self.width {
+                let other=if clip.x==0 {Rect::new(clip.right(),0,self.width-clip.w,self.height)}
+                    else {Rect::new(0,0,clip.x as usize,self.height)};
+                Rect::new(window.x-14,window.y-8,window.w+28,window.h+28).intersection(other)
+            } else {None};
+            let mut saved=Vec::new();
+            if let Some(r)=spill {
+                if saved.try_reserve_exact(r.w*r.h).is_err(){continue;}
+                for y in r.y..r.bottom() {
+                    let start=y as usize*self.width+r.x as usize;
+                    saved.extend_from_slice(&frame[start..start+r.w]);
+                }
+            }
+            let radius=if self.fullscreen.is_some(){0}else{self.prefs.details.corners as usize};
+            let bounds=window.bounds();
+            if !window.maximized && self.fullscreen.is_none() && self.shadows() {
+                soft_shadow(frame,self.width,self.height,window.x,window.y,window.w,window.h);
+            }
+            let under=voryael_ui::paint::Corners::save(frame,self.width,bounds,radius);
+            self.draw_window(frame, index, &window, active == Some(index), mouse_x, mouse_y);
+            let focus=self.focus_light[index].value();
+            let rim=blend(self.colors.line,self.accent,focus/2);
+            under.finish(frame,self.width,if self.fullscreen.is_some(){0}else{self.prefs.details.border as usize},rim);
+            if let Some(r)=spill {
+                for (y,src) in (r.y..r.bottom()).zip(saved.chunks_exact(r.w)) {
+                    let start=y as usize*self.width+r.x as usize;
+                    frame[start..start+r.w].copy_from_slice(src);
+                }
+            }
         }
     }
 
     fn draw_window(
         &self,
         frame: &mut [u32],
+        index: usize,
         window: &Window,
         active: bool,
         mouse_x: i32,
@@ -2166,76 +2684,27 @@ impl Wm {
             return;
         }
 
-        // Drop shadow, border and surfaces. A perimeter shadow keeps the
-        // wallpaper visible around the window instead of painting a black slab.
-        if !window.maximized && self.shadows() {
-            soft_shadow(frame, stride, height, x, y, w, h);
-        }
-        let light = self.find(window.kind).map_or(0, |i| self.focus_light[i].value());
-        let border = blend(BORDER_IDLE, blend(BORDER_ACTIVE, self.accent, 80), light);
-        rounded_rect(frame, stride, height, x, y, w, h, 12, border);
-        let title_bg = blend(TITLE_IDLE, TITLE_ACTIVE, light);
-        rounded_rect(frame, stride, height, x + 1, y + 1, w - 2, h - 2, 11, title_bg);
-        rounded_rect(
-            frame,
-            stride,
-            height,
-            x + 1,
-            y + TITLEBAR_H as i32,
-            w - 2,
-            h - TITLEBAR_H - 1,
-            11,
-            WINDOW_BG,
-        );
-        fill(
-            frame,
-            stride,
-            height,
-            x + 1,
-            y + TITLEBAR_H as i32,
-            w - 2,
-            10,
-            WINDOW_BG,
-        );
-        fill(
-            frame,
-            stride,
-            height,
-            x + 1,
-            y + TITLEBAR_H as i32 - 1,
-            w - 2,
-            1,
-            border,
-        );
-        // A faint sheen across the title bar separates it from the body.
-        fill(
-            frame,
-            stride,
-            height,
-            x + 12,
-            y + 1,
-            w.saturating_sub(24),
-            1,
-            0x0032_4258,
-        );
-        if light > 0 {
-            fill(
-                frame,
-                stride,
-                height,
-                x + 14,
-                y,
-                12 + 80 * usize::from(light) / 255,
-                2,
-                blend(border, self.accent, light),
+        let light = self.focus_light[index].value();
+        let border = self.colors.line;
+        let radius=self.prefs.details.corners as usize;
+        if window.kind == WindowKind::Control {
+            self.glass(frame, window.bounds(), radius, self.colors.bg);
+        } else {
+            rounded_rect(frame, stride, height, x, y, w, h, radius, border);
+            let title_bg = blend(self.colors.bg, self.colors.panel, light);
+            rounded_rect(frame, stride, height, x + 1, y + 1, w - 2, h - 2, radius.saturating_sub(1), title_bg);
+            rounded_rect(
+                frame, stride, height, x + 1, y + TITLEBAR_H as i32,
+                w - 2, h - TITLEBAR_H - 1, radius.saturating_sub(1), self.colors.bg,
             );
+            fill(frame, stride, height, x + 1, y + TITLEBAR_H as i32, w - 2, radius, self.colors.bg);
+            fill(frame, stride, height, x + 1, y + TITLEBAR_H as i32 - 1, w - 2, 1, border);
         }
-
         // App icon and title.
         let icon_x = x + 12;
         let icon_y = y + (TITLEBAR_H as i32 - 22) / 2;
-        app_icon(frame, stride, height, icon_x, icon_y, 22, window.kind.icon());
-        let title_color = if active { FG } else { MUTED };
+        self.app_icon(frame, stride, height, icon_x, icon_y, 22, window.kind.icon());
+        let title_color = if active { self.colors.fg } else { self.colors.muted };
         let help = help_button(window);
         draw_text(
             frame,
@@ -2244,25 +2713,41 @@ impl Wm {
             x + 42,
             y + (TITLEBAR_H as i32 - GLYPH_HEIGHT as i32) / 2,
             help.as_ref().map_or(x + w as i32 - 160, |r| r.x - 4),
-            if window.kind == WindowKind::Monitor && self.monitor.paused { "Paused - Voryael Monitor" } else { window.kind.title() },
+            if window.pinned {
+                match window.kind {
+                    WindowKind::Terminal=>"Terminal  /  Pinned",
+                    WindowKind::Files=>"Explorer  /  Pinned",
+                    WindowKind::Settings=>"Settings  /  Pinned",
+                    WindowKind::Monitor=>"Monitor  /  Pinned",
+                    WindowKind::About=>"About  /  Pinned",
+                    WindowKind::Browser=>"Browser  /  Pinned",
+                    WindowKind::Control=>"Control Center  /  Pinned",
+                }
+            } else if window.kind == WindowKind::Monitor && self.monitor.paused { "Paused - Voryael Monitor" } else { window.kind.title() },
             title_color,
         );
 
         // Window controls with rounded hover pills.
+        if window.kind==WindowKind::Terminal {
+            if let Some(r)=terminal_add(window){
+                draw_button(frame,stride,height,&r,"+",false,r.contains(mouse_x,mouse_y),self.colors);
+            }
+        }
         if let Some(r) = help {
-            draw_button(frame, stride, height, &r, "Help", window.shortcut_help,
-                r.contains(mouse_x, mouse_y), self.accent);
+            let label = if window.kind == WindowKind::Settings { "Search" } else { "Help" };
+            draw_button(frame, stride, height, &r, label, window.shortcut_help,
+                r.contains(mouse_x, mouse_y), self.colors);
         }
         let controls = control_rects(window);
         for (control, glyph) in controls.iter().zip(["min", "max", "close"].iter()) {
             let hovered = control.contains(mouse_x, mouse_y);
             if hovered {
                 let background = if mouse::buttons() & mouse::BUTTON_LEFT != 0 {
-                    MENU_TILE_SELECTED
+                    self.colors.selected
                 } else if *glyph == "close" {
                     CLOSE_HOVER
                 } else {
-                    0x0032_3F50
+                    self.colors.hover
                 };
                 rounded_rect(
                     frame,
@@ -2278,10 +2763,10 @@ impl Wm {
             }
             let center_x = control.x + control.w as i32 / 2;
             let center_y = control.y + control.h as i32 / 2;
-            let color = if *glyph == "close" || hovered {
+            let color = if *glyph == "close" && hovered {
                 0x00FF_FFFF
             } else {
-                MUTED
+                self.colors.muted
             };
             match *glyph {
                 "min" => fill(frame, stride, height, center_x - 6, center_y, 12, 2, color),
@@ -2325,20 +2810,20 @@ impl Wm {
             let top = y + TITLEBAR_H as i32 + 8;
             self.card(frame, x + 8, top, w - 16, 164, "Keyboard shortcuts");
             for (i, line) in rows.iter().chain(["Esc: back   Shift+F1: Launchpad"].iter()).enumerate() {
-                draw_text(frame, stride, height, x + 22, top + 38 + 20 * i as i32, x + w as i32 - 16, line, FG);
+                draw_text(frame, stride, height, x + 22, top + 38 + 20 * i as i32, x + w as i32 - 16, line, self.colors.fg);
             }
             return;
         }
         match window.kind {
-            WindowKind::Files => self.files.draw(frame,stride,height,window,self.accent),
+            WindowKind::Files => self.other_files[index].as_deref().unwrap_or(&self.files).draw(frame,stride,height,window,self.colors),
             WindowKind::Browser => {
                 #[cfg(feature = "native-run")]
                 if native_browser::bundled() {
-                    self.browser_controls.draw(frame, stride, height, window);
+                    self.browser_controls.draw(frame, stride, height, window, self.colors);
                     return;
                 }
                 draw_text(frame, stride, height, x + 16, y + 60, x + w as i32 - 8,
-                    "Browser is available on the graphical Live ISO.", FG);
+                    "Browser is available on the graphical Live ISO.", self.colors.fg);
             }
             WindowKind::Terminal => self.draw_terminal(frame, window, active),
             WindowKind::Monitor | WindowKind::Settings | WindowKind::About | WindowKind::Control => {
@@ -2359,7 +2844,7 @@ impl Wm {
                     let thumb = (track*track/(track+max)).max(16);
                     let pos = offset * (track-thumb) / max;
                     rounded_rect(frame,stride,height,x+w as i32-8,y+(TITLEBAR_H+8+pos) as i32,
-                                 3,thumb,1,DIM);
+                                 3,thumb,1,self.colors.muted);
                 }
             }
         }
@@ -2387,17 +2872,30 @@ impl Wm {
     fn draw_terminal(&self, frame: &mut [u32], window: &Window, active: bool) {
         let (stride, height) = (self.width, self.height);
 
-        // Inset console panel: the terminal reads as a recessed dark well
-        // inside the window rather than text painted directly on the chrome.
+        let a=self.prefs.appearance;
+        let (paper,ink)=match a.console {
+            1=>(0x090d14,0xd4e3fc),
+            2=>(0x18130e,0xffcf81),
+            3=>(0x091812,0x93f6cd),
+            _=>(self.colors.well,self.colors.fg),
+        };
         let panel_x = window.x + 12;
-        let panel_y = window.y + TITLEBAR_H as i32 + 10;
+        let mut tab_height=0;
+        for (r,tab,selected) in terminal_tabs(window) {
+            tab_height=32;
+            let label=if r.w<94 {alloc::format!("{}",tab+1)}else{alloc::format!("Shell {}",tab+1)};
+            rounded_rect(frame,stride,height,r.x,r.y,r.w,r.h,7,if selected{self.colors.selected}else{self.colors.tile});
+            draw_text(frame,stride,height,r.x+10,r.y+4,r.right()-20,&label,if selected{self.accent}else{self.colors.muted});
+            if selected {draw_text(frame,stride,height,r.right()-18,r.y+4,r.right()-2,"x",self.colors.fg);}
+        }
+        let panel_y = window.y + (TITLEBAR_H+tab_height) as i32 + 10;
         let panel_w = window.w.saturating_sub(24);
-        let panel_h = window.h.saturating_sub(TITLEBAR_H + 22);
+        let panel_h = window.h.saturating_sub(TITLEBAR_H + 22+tab_height);
         if panel_w < 40 || panel_h < 40 {
             return;
         }
         rounded_rect(
-            frame, stride, height, panel_x, panel_y, panel_w, panel_h, 9, TERM_LINE,
+            frame, stride, height, panel_x, panel_y, panel_w, panel_h, 9, self.colors.line,
         );
         rounded_rect(
             frame,
@@ -2408,8 +2906,20 @@ impl Wm {
             panel_w - 2,
             panel_h - 2,
             8,
-            TERM_BG,
+            paper,
         );
+        if a.transparency!=0 && !safe_mode() && !a.contrast && self.prefs.preset!=Preset::Economy {
+            // Sample public wallpaper only, never another client's text.
+            let r=Rect::new(panel_x+1,panel_y+1,panel_w-2,panel_h-2);
+            if let Some(c)=r.intersection(Rect::new(0,0,stride,height)){
+                for y in c.y..c.bottom(){
+                    for x in c.x..c.right(){
+                        let i=y as usize*stride+x as usize;
+                        if frame[i]==paper {frame[i]=blend(paper,self.wallpaper[i],a.transparency*13);}
+                    }
+                }
+            }
+        }
 
         let left = panel_x + 10;
         let top = panel_y + 8;
@@ -2425,16 +2935,7 @@ impl Wm {
 
         let clip_w = (right - left) as usize;
         let clip_h = (bottom - top) as usize;
-        fb::draw_console_into(
-            frame,
-            stride,
-            height,
-            left as usize,
-            top as usize,
-            clip_w,
-            clip_h,
-            FG,
-        );
+        fb::draw_console_into(frame, stride, height, left, top, clip_w, clip_h, ink);
 
         if active && fb::scroll_offset() == 0 && (timer::ticks() / 25) % 2 == 0 {
             let (column, row) = fb::console_cursor();
@@ -2498,17 +2999,7 @@ impl Wm {
     ) {
         let stride = self.width;
         let height = frame.len() / stride;
-        voryael_ui::paint::panel(frame,stride,Rect::new(x,y,w,h),design::PANEL_RADIUS,CARD_LINE,CARD_BG);
-        fill(
-            frame,
-            stride,
-            height,
-            x + 18,
-            y + 1,
-            w.saturating_sub(36),
-            1,
-            0x002D_3C4F,
-        );
+        rounded_rect(frame,stride,height,x,y,w,h,design::PANEL_RADIUS,self.colors.panel);
         draw_text(frame, stride, height, x + 14, y + 12, x + w as i32 - 14, title, self.accent);
     }
 
@@ -2528,7 +3019,7 @@ impl Wm {
         let (mouse_x, mouse_y) = mouse::position();
 
         // System card.
-        self.card(frame, x, y, card_w, 116, "System");
+        self.card(frame, x, y, card_w, 116, backend_label());
         let mut value = TextBuffer::new();
         value.push_dec(timer::ticks() / 100);
         value.push_str(" s");
@@ -2570,8 +3061,8 @@ impl Wm {
             label_x,
             bar_y + 14,
             max_x,
-            "Heap usage of the 128 MiB pool",
-            DIM,
+            &alloc::format!("Heap usage of the {} MiB pool",crate::allocator::HEAP_SIZE>>20),
+            self.colors.muted,
         );
 
         // Display and input card.
@@ -2616,8 +3107,8 @@ impl Wm {
     ) {
         let height = frame.len() / self.width;
         let split = x + ((max_x-x)*2/5).min(230);
-        draw_text(frame, self.width, height, x, y, split-8, label, MUTED);
-        draw_text(frame, self.width, height, split, y, max_x, value, FG);
+        draw_text(frame, self.width, height, x, y, split-8, label, self.colors.muted);
+        draw_text(frame, self.width, height, split, y, max_x, value, self.colors.fg);
     }
 
     fn draw_appearance(&self, frame: &mut [u32], window: &Window, mouse_x: i32, mouse_y: i32) {
@@ -2629,40 +3120,64 @@ impl Wm {
         let max_x = x + card_w as i32 - 14;
         let label_x = x + 14;
 
+        let style = style_button(window);
+        draw_button(
+            frame,
+            stride,
+            height,
+            &style,
+            "Desktop & panel   /   Super+P",
+            false,
+            style.contains(mouse_x, mouse_y),
+            self.colors,
+        );
         // Appearance card.
         self.card(frame, x, y, card_w, 142, "Appearance");
-        self.monitor_row(frame, label_x, y + 42, max_x, "Theme", "Afterglow Dark");
+        self.monitor_row(frame, label_x, y + 42, max_x, "Theme", design::SCHEMES[self.prefs.appearance.scheme as usize]);
+        if card_w>=550 {
+            let rx=max_x-140;
+            rounded_rect(frame,stride,height,rx,y+12,140,68,9,self.colors.well);
+            rounded_rect(frame,stride,height,rx+12,y+21,84,48,7,self.colors.tile);
+            rounded_rect(frame,stride,height,rx+21,y+30,52,4,2,self.colors.fg);
+            rounded_rect(frame,stride,height,rx+21,y+42,30,4,2,self.colors.muted);
+            rounded_rect(frame,stride,height,rx+61,y+51,63,20,6,self.accent);
+        }
 
-        let accent_index = ACCENTS
-            .iter()
-            .position(|color| *color == self.accent)
-            .unwrap_or(0);
+        let accent_index = self.prefs.accent as usize;
         let mut accent = TextBuffer::new();
         accent.push_hex_rgb(self.accent);
         accent.push(b' ');
-        accent.push_str(ACCENT_NAMES[accent_index]);
+        accent.push_str(if self.prefs.appearance.contrast {
+            "Contrast"
+        } else if self.prefs.appearance.custom[0]==Some(self.accent) {
+            "Custom"
+        } else if self.prefs.style.automatic {
+            "Wallpaper"
+        } else {
+            ACCENT_NAMES[accent_index]
+        });
         self.monitor_row(frame, label_x, y + 66, max_x, "Accent", accent.as_str());
 
         let swatches = settings_swatches(window);
         let [first, confirm] = defaults_buttons(window);
         draw_button(frame, stride, height, &first,
             if self.confirm_defaults { "Cancel" } else { "Restore defaults" },
-            false, first.contains(mouse_x,mouse_y), self.accent);
+            false, first.contains(mouse_x,mouse_y), self.colors);
         if self.confirm_defaults {
-            draw_text(frame,stride,height,label_x,first.y-28,max_x,"Reset appearance and motion?",FG);
-            draw_button(frame,stride,height,&confirm,"Restore",false,confirm.contains(mouse_x,mouse_y),self.accent);
+            draw_text(frame,stride,height,label_x,first.y-28,max_x,"Reset appearance and motion?",self.colors.fg);
+            draw_button(frame,stride,height,&confirm,"Restore",false,confirm.contains(mouse_x,mouse_y),self.colors);
         }
-        self.card(frame, x, y + 282, card_w, 124, "Motion and performance");
+        self.card(frame, x, y + 154, card_w, 124, "Motion and performance");
         self.draw_motion_buttons(frame, motion_buttons(window), mouse_x, mouse_y);
-        draw_text(frame,stride,height,label_x,y+370,max_x,
-            if safe_mode() { "Safe graphics: effects off" } else { "P: cycle preset    M: reduce motion" }, MUTED);
+        draw_text(frame,stride,height,label_x,y+242,max_x,
+            if safe_mode() { "Safe graphics: effects off" } else { "P: cycle preset    M: reduce motion" }, self.colors.muted);
         let r = wallpaper_button(window);
-        rounded_rect(frame,stride,height,r.x,r.y,r.w,r.h,5,MENU_TILE_SELECTED);
-        draw_text_centered(frame,stride,height,r.x+r.w as i32/2,r.y+1,
-            self.prefs.wallpaper.label(),FG);
+        rounded_rect(frame,stride,height,r.x,r.y,r.w,r.h,5,self.colors.selected);
+        draw_text_centered(frame,stride,height,r.x+r.w as i32/2,r.y+4,
+            self.prefs.wallpaper.label(),self.colors.fg);
         for (index, swatch) in swatches.iter().enumerate() {
-            let selected = ACCENTS[index] == self.accent;
-            let border = if selected { FG } else { 0x004A_5B70 };
+            let selected = !self.prefs.style.automatic && self.prefs.appearance.custom[0].is_none() && index==accent_index;
+            let border = if selected { self.colors.fg } else { 0x004A_5B70 };
             rounded_rect(
                 frame,
                 stride,
@@ -2695,7 +3210,7 @@ impl Wm {
                     swatch.w + 6,
                     swatch.h + 6,
                     6,
-                    MUTED,
+                    self.colors.muted,
                 );
                 rounded_rect(
                     frame,
@@ -2744,7 +3259,7 @@ impl Wm {
         self.monitor_row(frame, label_x, display_y + 154, max_x, "Preferred rate", rate.as_str());
         if !display::available() {
             draw_text(frame, stride, height, label_x, display_y + 76, max_x,
-                "Mode switching unavailable on this adapter", MUTED);
+                "Mode switching unavailable on this adapter", self.colors.muted);
             return;
         }
 
@@ -2756,7 +3271,7 @@ impl Wm {
             display_y + 64,
             max_x,
             "Resolution",
-            MUTED,
+            self.colors.muted,
         );
 
         for (index, preset) in controls.presets.iter().enumerate() {
@@ -2770,7 +3285,7 @@ impl Wm {
                 label,
                 selected,
                 preset.contains(mouse_x, mouse_y),
-                self.accent,
+                self.colors,
             );
         }
 
@@ -2782,13 +3297,13 @@ impl Wm {
             display_y + 124,
             max_x,
             "Custom",
-            MUTED,
+            self.colors.muted,
         );
 
         let field_border = if self.display_input_active {
             self.accent
         } else {
-            CARD_LINE
+            self.colors.line
         };
         rounded_rect(
             frame,
@@ -2810,14 +3325,14 @@ impl Wm {
             controls.custom.w.saturating_sub(2),
             controls.custom.h.saturating_sub(2),
             4,
-            SEARCH_BG,
+            self.colors.well,
         );
         let input = core::str::from_utf8(&self.display_input[..self.display_input_len])
             .unwrap_or("");
         let (field_text, field_color) = if input.is_empty() && !self.display_input_active {
-            ("1920x1080", DIM)
+            ("1920x1080", self.colors.muted)
         } else {
-            (input, FG)
+            (input, self.colors.fg)
         };
         draw_text(
             frame,
@@ -2837,16 +3352,16 @@ impl Wm {
             "Apply",
             false,
             controls.apply.contains(mouse_x, mouse_y),
-            self.accent,
+            self.colors,
         );
 
         if self.display_status_len > 0 {
             let status = core::str::from_utf8(&self.display_status[..self.display_status_len])
                 .unwrap_or("");
             let color = if status.starts_with("Applied") {
-                STATUS_OK
+                self.colors.good
             } else {
-                STATUS_WARN
+                self.colors.warn
             };
             draw_text(
                 frame,
@@ -2916,10 +3431,10 @@ impl Wm {
         let max_x = window.x + window.w as i32 - 24;
 
         // A compact identity card with a separate system details section.
-        rounded_rect(frame,stride,height,x,top,window.w-48,124,14,TITLE_ACTIVE);
+        rounded_rect(frame,stride,height,x,top,window.w-48,124,14,self.colors.panel);
         logo::draw(frame,stride,height,center-29,top+2,58);
         let y = top + 78;
-        draw_text_centered(frame,stride,height,center,y-19,"Voryael",FG);
+        draw_text_centered(frame,stride,height,center,y-19,"Voryael",self.colors.fg);
         draw_text_centered(frame,stride,height,center,y+10,concat!("v", env!("CARGO_PKG_VERSION"), " - ", env!("VORYAEL_CODENAME")),self.accent);
         draw_text_centered(
             frame,
@@ -2928,7 +3443,7 @@ impl Wm {
             center,
             y + 52,
             "SYSTEM DETAILS",
-            MUTED,
+            self.colors.muted,
         );
 
         let mut boot = TextBuffer::new();
@@ -2957,199 +3472,17 @@ impl Wm {
         ];
         for (index, (label, value)) in rows.iter().enumerate() {
             let row_y = y + 82 + index as i32 * 24;
-            draw_text(frame, stride, height, x, row_y, max_x, label, DIM);
+            draw_text(frame, stride, height, x, row_y, max_x, label, self.colors.muted);
             if *label == "Display" {
                 let mut display = TextBuffer::new();
                 display.push_dec(self.width as u64);
                 display.push(b'x');
                 display.push_dec(self.height as u64);
-                draw_text(frame, stride, height, x + 150, row_y, max_x, display.as_str(), FG);
+                draw_text(frame, stride, height, x + 150, row_y, max_x, display.as_str(), self.colors.fg);
             } else {
-                draw_text(frame, stride, height, x + 150, row_y, max_x, value, FG);
+                draw_text(frame, stride, height, x + 150, row_y, max_x, value, self.colors.fg);
             }
         }
-    }
-
-    fn draw_taskbar(&self, frame: &mut [u32], mouse_x: i32, mouse_y: i32) {
-        let stride = self.width;
-        let height = self.height;
-        let layout = TaskbarLayout::new(self.width, self.height);
-        let panel = layout.panel;
-
-        // Floating glass dock: a soft shadow, a one-pixel rim and a slightly
-        // lighter inner surface. It hovers over the wallpaper instead of
-        // spanning the screen edge-to-edge.
-        if self.shadows() {
-            soft_shadow(frame, stride, height, panel.x, panel.y, panel.w, panel.h);
-        }
-        rounded_rect(
-            frame,
-            stride,
-            height,
-            panel.x,
-            panel.y,
-            panel.w,
-            panel.h,
-            18,
-            TASKBAR_LINE,
-        );
-        rounded_rect(
-            frame,
-            stride,
-            height,
-            panel.x + 1,
-            panel.y + 1,
-            panel.w.saturating_sub(2),
-            panel.h.saturating_sub(2),
-            17,
-            TASKBAR_BG,
-        );
-        fill(
-            frame,
-            stride,
-            height,
-            panel.x + 18,
-            panel.y + 1,
-            panel.w.saturating_sub(36),
-            1,
-            0x002C_3D52,
-        );
-
-        // Start button.
-        let start_light = self.start_light.value();
-        if start_light != 0 {
-            let highlight = if mouse::buttons() & mouse::BUTTON_LEFT != 0 { MENU_TILE_SELECTED } else { TASKBAR_HOVER };
-            rounded_rect(
-                frame,
-                stride,
-                height,
-                layout.start.x + 2,
-                layout.start.y + 2,
-                48,
-                48,
-                12,
-                blend(TASKBAR_BG, highlight, start_light),
-            );
-        }
-        logo::draw(
-            frame,
-            stride,
-            height,
-            layout.start.x + 7,
-            layout.start.y + 7 - i32::from(start_light) * 3 / 255,
-            38,
-        );
-        if layout.start.contains(mouse_x,mouse_y) && !start_menu::is_open() {
-            self.dock_tooltip(frame, layout.start.x + 26, panel.y, "Start (Windows key)");
-        }
-
-        // Pinned applications.
-        for (index, kind) in TASKBAR_KINDS.iter().enumerate() {
-            let rect = layout.apps[index];
-            let hovered = rect.contains(mouse_x, mouse_y);
-            let light = self.dock_light[index].value();
-            if light != 0 {
-                rounded_rect(
-                    frame,
-                    stride,
-                    height,
-                    rect.x + 2,
-                    rect.y + 2,
-                    48,
-                    48,
-                    12,
-                    blend(TASKBAR_BG, TASKBAR_HOVER, light),
-                );
-            }
-            app_icon(frame, stride, height, rect.x+8, rect.y+5-i32::from(light)*3/255, 36, kind.icon());
-            if hovered && !start_menu::is_open() {
-                self.dock_tooltip(frame, rect.x + 26, panel.y, kind.title());
-            }
-
-            if let Some(window) = self.find(*kind).and_then(|index| self.windows[index]) {
-                let focused = self.top_visible() == self.find(*kind);
-                let indicator = if focused { self.accent } else { 0x0055_6677 };
-                rounded_rect(
-                    frame,
-                    stride,
-                    height,
-                    rect.x + if focused {16} else {22},
-                    rect.y + 45,
-                    if focused {20} else {8},
-                    4,
-                    2,
-                    indicator,
-                );
-                let _ = window;
-            }
-        }
-
-        // Separator between the launcher cluster and the tray.
-        let separator_x = layout.apps[4].x + 52 + 12;
-        fill(
-            frame,
-            stride,
-            height,
-            separator_x,
-            panel.y + 18,
-            1,
-            28,
-            0x0030_4054,
-        );
-
-        // System tray: network link indicator, then the real-time clock.
-        let link_up = e1000::link_up();
-        let net_x = panel.right() - 126;
-        let net_y = panel.y + 24;
-        for (index, bar_height) in [5usize, 8, 11, 14].iter().enumerate() {
-            let color = if link_up { 0x0060_C080 } else { 0x0050_5860 };
-            fill(
-                frame,
-                stride,
-                height,
-                net_x + index as i32 * 4,
-                net_y + 14 - *bar_height as i32,
-                3,
-                *bar_height,
-                color,
-            );
-        }
-
-        let mut clock = TextBuffer::new();
-        if let Some(t) = self.clock { clock.push_time(t.hour, t.minute); }
-        else { clock.push_str("--:--"); }
-        draw_text(
-            frame,
-            stride,
-            height,
-            panel.right() - 16 - 5 * COL_PITCH as i32,
-            panel.y + 12,
-            panel.right() - 16,
-            clock.as_str(),
-            FG,
-        );
-        let mut date = TextBuffer::new();
-        if let Some(t) = self.clock {
-            date.push_dec(t.year as u64);
-            date.push(b'-');
-            if t.month < 10 { date.push(b'0'); }
-            date.push_dec(t.month as u64);
-            date.push(b'-');
-            if t.day < 10 { date.push(b'0'); }
-            date.push_dec(t.day as u64);
-        } else { date.push_str("RTC unavailable"); }
-        draw_text(frame, stride, height, panel.right()-110, panel.y+35, panel.right()-8, date.as_str(), MUTED);
-        let clock_area = Rect::new(panel.right()-110, panel.y+6, 102, panel.h-12);
-        if clock_area.contains(mouse_x, mouse_y) && !start_menu::is_open() {
-            self.dock_tooltip(frame, clock_area.x + 51, panel.y, date.as_str());
-        }
-    }
-
-    fn dock_tooltip(&self, frame: &mut [u32], center: i32, top: i32, label: &str) {
-        let w = ui_art::text_width(label) as usize + 20;
-        let left = (center - w as i32 / 2).clamp(0, self.width.saturating_sub(w) as i32);
-        rounded_rect(frame,self.width,self.height,left,top-32,w,26,8,TASKBAR_BG);
-        draw_text(frame,self.width,self.height,left+10,top-29,left+w as i32,label,FG);
     }
 
     fn draw_start_menu(&self, frame: &mut [u32], mouse_x: i32, mouse_y: i32) {
@@ -3159,31 +3492,21 @@ impl Wm {
         let frame = &mut frame[..height * stride];
         let panel = menu.panel;
 
-        if self.shadows() { soft_shadow(frame,stride,height,panel.x,panel.y,panel.w,panel.h); }
+        if self.shadows() {
+            soft_shadow(frame, stride, height, panel.x, panel.y, panel.w, panel.h);
+        }
+        self.glass(frame, panel, 16, self.colors.panel);
         rounded_rect(
             frame,
             stride,
             height,
-            panel.x,
-            panel.y,
-            panel.w,
-            panel.h,
-            12,
-            MENU_BORDER,
+            panel.x + 8,
+            panel.y + 8,
+            panel.w - 16,
+            43,
+            10,
+            self.colors.panel,
         );
-        rounded_rect(
-            frame,
-            stride,
-            height,
-            panel.x + 1,
-            panel.y + 1,
-            panel.w - 2,
-            panel.h - 2,
-            11,
-            MENU_BG,
-        );
-
-        rounded_rect(frame,stride,height,panel.x+8,panel.y+8,panel.w-16,43,10,TITLE_ACTIVE);
         logo::draw(frame, stride, height, panel.x + 16, panel.y + 10, 36);
         let version = concat!("v", env!("CARGO_PKG_VERSION"));
         let version_right = panel.right() - 16;
@@ -3195,8 +3518,8 @@ impl Wm {
             panel.x + 56,
             panel.y + 18,
             version_x - 12,
-            concat!(env!("VORYAEL_CODENAME"), "   /   Launchpad"),
-            FG,
+            "Launchpad",
+            self.colors.fg,
         );
         draw_text(
             frame,
@@ -3206,7 +3529,7 @@ impl Wm {
             panel.y + 20,
             version_right,
             version,
-            DIM,
+            self.colors.muted,
         );
 
         // Search field.
@@ -3219,9 +3542,9 @@ impl Wm {
             search.y,
             search.w,
             search.h,
-            10, blend(MENU_BORDER,self.accent,58),
+            10, blend(self.colors.line,self.accent,58),
         );
-        rounded_rect(frame,stride,height,search.x+1,search.y+1,search.w-2,search.h-2,9,SEARCH_BG);
+        rounded_rect(frame,stride,height,search.x+1,search.y+1,search.w-2,search.h-2,9,self.colors.well);
         // Magnifier.
         let glass_x = search.x + 20;
         let glass_y = search.y + 15;
@@ -3265,7 +3588,7 @@ impl Wm {
                 height,
                 glass_x + dx,
                 glass_y + dy,
-                MUTED,
+                self.colors.muted,
             );
         }
         draw_line(
@@ -3276,7 +3599,7 @@ impl Wm {
             glass_y + 4,
             glass_x + 9,
             glass_y + 9,
-            MUTED,
+            self.colors.muted,
         );
 
         let (search_bytes, search_len) = start_menu::search_text();
@@ -3289,7 +3612,7 @@ impl Wm {
                 search.y + 12,
                 search.right() - 10,
                 "Search apps",
-                DIM,
+                self.colors.muted,
             );
         } else {
             let text = core::str::from_utf8(&search_bytes[..search_len]).unwrap_or("");
@@ -3301,23 +3624,19 @@ impl Wm {
                 search.y + 12,
                 search.right() - 10,
                 text,
-                FG,
+                self.colors.fg,
             );
         }
 
-        draw_text(
-            frame,
-            stride,
-            height,
-            panel.x + 24,
-            panel.y + 108,
-            panel.right(),
-            "Applications",
-            MUTED,
-        );
-        let hint = "Tab: session controls";
-        let right = panel.right()-24;
-        draw_text(frame,stride,height,right-ui_art::text_width(hint),panel.y+108,right,hint,DIM);
+        for (i,name) in start_menu::GROUPS.iter().enumerate(){
+            let r=menu.category(i);
+            let current=start_menu::group()==i;
+            if current || r.contains(mouse_x,mouse_y) {
+                rounded_rect(frame,stride,height,r.x,r.y,r.w,r.h,8,self.colors.hover);
+            }
+            draw_text_centered(frame,stride,height,r.x+r.w as i32/2,r.y+4,name,
+                if current {self.accent} else {self.colors.muted});
+        }
 
         if menu.count == 0 {
             draw_text(
@@ -3328,7 +3647,7 @@ impl Wm {
                 panel.y + 150,
                 panel.right(),
                 "No matching apps",
-                DIM,
+                self.colors.muted,
             );
         }
 
@@ -3338,13 +3657,13 @@ impl Wm {
             let app = menu.apps[entry];
             let hovered = rect.contains(mouse_x, mouse_y);
             let background = if entry == selected {
-                MENU_TILE_SELECTED
+                self.colors.selected
             } else if hovered {
-                MENU_TILE_HOVER
+                self.colors.hover
             } else {
-                MENU_TILE
+                self.colors.tile
             };
-            rounded_rect(
+            if hovered || entry==selected {rounded_rect(
                 frame,
                 stride,
                 height,
@@ -3354,23 +3673,27 @@ impl Wm {
                 rect.h,
                 8,
                 background,
-            );
+            );}
             let stacked = rect.h >= 70;
             let icon_x = if stacked { rect.x+(rect.w as i32-38)/2 } else { rect.x+14 };
             let size = if stacked { 38 } else { 32 };
-            app_icon(frame,stride,height,icon_x,if stacked {rect.y+7} else {rect.y+(rect.h as i32-32)/2},size,app);
+            self.app_icon(frame,stride,height,icon_x,if stacked {rect.y+7} else {rect.y+(rect.h as i32-32)/2},size,app);
+            if self.prefs.dock.pins.ids().contains(&(app as u8)){
+                rounded_rect(frame,stride,height,rect.right()-18,rect.y+8,10,3,2,self.accent);
+            }
             if entry == selected {
                 rounded_rect(frame, stride, height, rect.x, rect.y+(rect.h as i32-20)/2, 3, 20, 1, self.accent);
             }
+            let name=match app {1=>"Monitor",2=>"Settings",6=>"Explorer",_=>start_menu::APPS[app].0};
             draw_text(
                 frame,
                 stride,
                 height,
-                if stacked { rect.x+(rect.w as i32-ui_art::text_width(start_menu::APPS[app].0))/2 } else { rect.x+54 },
+                if stacked { rect.x+(rect.w as i32-ui_art::text_width(name))/2 } else { rect.x+54 },
                 if stacked { rect.y+rect.h as i32-26 } else { rect.y+(rect.h as i32-20)/2 },
                 rect.right() - 8,
-                start_menu::APPS[app].0,
-                FG,
+                name,
+                self.colors.fg,
             );
         }
 
@@ -3383,17 +3706,17 @@ impl Wm {
             footer_y,
             panel.w - 40,
             1,
-            MENU_BORDER,
+            self.colors.line,
         );
         for (i, label) in ["Log out", "Restart", "Shut down"].iter().enumerate() {
             let r = menu.session[i];
-            let tint = [0x0085_DDD0, self.accent, 0x00FF_BA8C][i];
+            let tint = [self.colors.good, self.accent, self.colors.warn][i];
             let hovered = r.contains(mouse_x, mouse_y) || start_menu::session() == Some(i);
             if start_menu::session() == Some(i) {
                 rounded_rect(frame,stride,height,r.x-2,r.y-2,r.w+4,r.h+4,16,tint);
             }
             rounded_rect(frame, stride, height, r.x, r.y, r.w, r.h, 14,
-                blend(WINDOW_BG, tint, if hovered { 80 } else { 28 }));
+                blend(self.colors.bg, tint, if hovered { 80 } else { 28 }));
             rounded_rect(frame, stride, height, r.x+10, r.y+14, 3, 12, 1, tint);
             draw_text_centered(frame, stride, height, r.x+r.w as i32/2+4, r.y+10, label, tint);
         }
@@ -3405,6 +3728,10 @@ impl Wm {
 // ---------------------------------------------------------------------------
 
 enum Hit {
+    InactiveOutput,
+    Calendar,
+    Category(usize),
+    EditStyle,
     Motion(usize),
     Defaults,
     ConfirmDefaults,
@@ -3433,26 +3760,42 @@ enum Hit {
     Desktop,
 }
 
-struct TaskbarLayout {
-    panel: Rect,
-    start: Rect,
-    apps: [Rect; TASKBAR_KINDS.len()],
-}
-
-impl TaskbarLayout {
-    fn new(width: usize, height: usize) -> Self {
-        let panel_y = height.saturating_sub(DOCK_H + DOCK_MARGIN) as i32;
-        let panel_w = 484usize.min(width.saturating_sub(24));
-        let panel_x = (width.saturating_sub(panel_w) / 2) as i32;
-        let item = 52;
-        let row_y = panel_y + (DOCK_H as i32 - item as i32) / 2;
-        let group_x = panel_x + 12;
-        TaskbarLayout {
-            panel: Rect::new(panel_x, panel_y, panel_w, DOCK_H),
-            start: Rect::new(group_x, row_y, item as usize, item as usize),
-            apps: core::array::from_fn(|i| Rect::new(group_x+54*(i as i32+1),row_y,item,item)),
+impl Wm {
+    fn accent_seed(&self)->u32 {
+        let seed = if self.prefs.style.automatic {
+            voryael_ui::style::wallpaper_accent(&self.wallpaper[..self.width * self.height])
+        } else {
+            ACCENTS[self.prefs.accent as usize]
+        };
+        self.prefs.details.accent(seed)
+    }
+    fn update_accent(&mut self) {
+        self.colors=self.prefs.appearance.colors(self.accent_seed());
+        self.accent=self.colors.accent;
+        ui_art::select(self.prefs.appearance.font);
+        self.files.sidebar_enabled=self.prefs.shell.sidebar;
+        for files in self.other_files.iter_mut().flatten(){files.sidebar_enabled=self.prefs.shell.sidebar;}
+        self.control_layout(self.prefs.shell.compact);
+    }
+    fn work_area(&self)->Rect {self.status_layout().map_or_else(||self.panel_layout().work,|(_,_,work)|work)}
+    fn fit_panel(&mut self) {
+        let area=self.work_area();
+        for i in 0..self.windows.len() {
+            let Some(mut w) = self.windows[i].filter(|w| w.tile.is_none()) else {continue};
+            w.settle();
+            if w.maximized {
+                let area = self.work_on_output(w.x + (w.w / 2) as i32);
+                w.set_bounds(Rect::new(area.x+8,area.y+8,area.w-16,area.h-16));
+            } else {
+                w.w=w.w.min(area.w-16).max(320);
+                w.h=w.h.min(area.h-16).max(220);
+                w.x=w.x.clamp(area.x,area.right()-w.w as i32);
+                w.y=w.y.clamp(area.y,area.bottom()-w.h as i32);
+            }
+            self.windows[i] = Some(w);
         }
     }
+
 }
 
 struct MenuLayout {
@@ -3470,13 +3813,19 @@ struct MenuLayout {
 }
 
 impl MenuLayout {
+    fn category(&self,i:usize)->Rect {
+        let width=(self.panel.w-40)/start_menu::GROUPS.len();
+        Rect::new(self.panel.x+20+(width*i) as i32,self.panel.y+104,width-3,28)
+    }
     fn columns(width:usize) -> usize { if width>=900 {3} else {2} }
-    fn new(width: usize, height: usize, reveal: u8) -> Self {
+    fn new(area:Rect, reveal: u8) -> Self {
+        let width=area.w;
         let cols = Self::columns(width);
         let panel_w = (if cols==3 {548usize} else {470}).min(width.saturating_sub(24));
-        let panel_h = 466usize.min(height.saturating_sub(TASKBAR_H + 24));
-        let panel_x = (width.saturating_sub(panel_w) / 2) as i32;
-        let clip_bottom = height.saturating_sub(TASKBAR_H) as i32;
+        let panel_h = 466usize.min(area.h.saturating_sub(24));
+        let slack = width.saturating_sub(panel_w);
+        let panel_x = area.x+(slack / 2) as i32;
+        let clip_bottom = area.bottom();
         let travel = panel_h as i32 + 8;
         let panel_y = clip_bottom - travel * i32::from(reveal) / 255;
         let mut apps = [0usize; start_menu::APP_COUNT];
@@ -3516,14 +3865,17 @@ impl MenuLayout {
     }
 }
 
-fn window_contains(window: &Window, x: i32, y: i32) -> bool {
-    x >= window.x
-        && y >= window.y
-        && x < window.x + window.w as i32
-        && y < window.y + window.h as i32
+impl Wm {
+    fn window_contains(&self,window: &Window, x: i32, y: i32) -> bool {
+        self.output_clip(*window).contains(x,y) &&
+        voryael_ui::paint::coverage(window.bounds(), self.prefs.details.corners as usize, x, y) >= 128
+    }
 }
 
 fn help_button(window: &Window) -> Option<Rect> {
+    if window.kind == WindowKind::Settings && window.w >= 420 {
+        return Some(Rect::new(control_rects(window)[0].x - 86, window.y + 6, 82, 28));
+    }
     matches!(window.kind, WindowKind::Files | WindowKind::Monitor).then(|| {
         let [minimize, _, _] = control_rects(window);
         Rect::new(minimize.x - 54, window.y + 6, 50, 28)
@@ -3542,19 +3894,38 @@ fn control_rects(window: &Window) -> [Rect; 3] {
     [minimize, maximize, close]
 }
 
+fn style_button(w: &Window) -> Rect {
+    Rect::new(w.x + 16, w.y + TITLEBAR_H as i32 + 304, w.w - 32, 32)
+}
+
+fn terminal_add(w:&Window)->Option<Rect>{
+    (w.w>=390 && fb::tabs().1.count_ones() < fb::TAB_LIMIT as u32)
+        .then(||Rect::new(w.bounds().right()-185,w.y+6,30,28))
+}
+
+fn terminal_tabs(w:&Window)->impl Iterator<Item=(Rect,usize,bool)> {
+    let (active,open)=fb::tabs();
+    let count=open.count_ones() as usize;
+    let pitch=((w.w-20)/count.max(1)).min(132);
+    let (x,y)=(w.x+12,w.y+TITLEBAR_H as i32+6);
+    (0..fb::TAB_LIMIT).filter(move |&i|count>1 && open & (1<<i)!=0).enumerate()
+        .map(move |(n,i)|(Rect::new(x+(pitch*n) as i32,y,pitch-4,28),i,i==active))
+}
+
 fn wallpaper_button(window: &Window) -> Rect {
-    Rect::new(window.x+208,window.y+TITLEBAR_H as i32+110,90,22)
+    let gap=if window.w>=360 {22}else{10};
+    Rect::new(window.x+204+gap,window.y+TITLEBAR_H as i32+107,if window.w>=360 {116}else{94},28)
 }
 
 fn motion_buttons(window: &Window) -> [Rect; 2] {
     let width = (window.w - 60 - design::GAP) / 2;
     core::array::from_fn(|i| Rect::new(window.x+30+(i*(width+design::GAP)) as i32,
-        window.y+TITLEBAR_H as i32+340, width, 28))
+        window.y+TITLEBAR_H as i32+212, width, 28))
 }
 
 fn defaults_buttons(window: &Window) -> [Rect; 2] {
     let x = window.x + 30;
-    let y = window.y + TITLEBAR_H as i32 + 198;
+    let y = window.y + TITLEBAR_H as i32 + 376;
     [Rect::new(x,y,150,28), Rect::new(x+158,y,88,28)]
 }
 
@@ -3566,7 +3937,9 @@ pub fn snap_key(key: Key) -> bool {
     let Some(i) = wm.top_visible() else { return false; };
     let mut w = wm.windows[i].unwrap();
     let current = w.bounds();
-    if w.tile.is_some(){return true}
+    if w.tile.is_some() || wm.fullscreen.is_some() {
+        return true;
+    }
     w.settle();
     if key == Key::Down {
         if !w.maximized { return false; }
@@ -3574,11 +3947,9 @@ pub fn snap_key(key: Key) -> bool {
         w.maximized = false;
     } else {
         if !w.maximized { w.restore = (w.x, w.y, w.w, w.h); }
-        let half = wm.width / 2;
-        w.x = if key == Key::Left { 0 } else { half as i32 };
-        w.w = if key == Key::Left { half } else { wm.width - half };
-        w.y = 0;
-        w.h = wm.height.saturating_sub(TASKBAR_H);
+        let area=wm.work_on_output(w.x + (w.w / 2) as i32);
+        let edge=if key==Key::Left {area.x} else {area.right()-1};
+        w.set_bounds(voryael_ui::layout::snap(area,edge,area.y+(area.h/2) as i32).unwrap_or(area));
         w.maximized = true;
     }
     let target = w.bounds();
@@ -3595,6 +3966,7 @@ pub fn snap_key(key: Key) -> bool {
 pub fn settings_navigation(event: KeyEvent) -> bool {
     let mut wm = WM.lock();
     if !wm.settings_focused() || wm.display_input_active { return false; }
+    if wm.settings_page==Page::Dock && event.key==Key::Enter && !event.repeat {wm.edit_dock(0);return true;}
     if wm.confirm_defaults {
         match event.key {
             Key::Enter if !event.repeat => wm.restore_defaults(),
@@ -3769,9 +4141,9 @@ fn draw_button(
     label: &str,
     selected: bool,
     hovered: bool,
-    accent: u32,
+    palette: design::Colors,
 ) {
-    let colors = design::ControlColors::resolve(selected, hovered, accent);
+    let colors = palette.control(selected, hovered);
     let size = frame.len().min(stride.saturating_mul(height));
     voryael_ui::paint::panel(&mut frame[..size],stride,*rect,design::CONTROL_RADIUS,colors.rim,colors.surface);
     let text_width = ui_art::text_width(label);
@@ -3781,7 +4153,7 @@ fn draw_button(
         stride,
         height,
         text_x.max(rect.x + 6),
-        rect.y + 4,
+        rect.y + if rect.h>32 { (rect.h as i32-20)/2 } else {4},
         rect.x + rect.w as i32 - 4,
         label,
         colors.text,
@@ -3800,6 +4172,17 @@ fn preferred_refresh_label() -> TextBuffer {
 }
 
 fn fill_wallpaper(buffer: &mut [u32], width: usize, height: usize, artwork: prefs::Wallpaper) {
+    paint_artwork(buffer,width,height,artwork);
+}
+
+#[cfg(all(feature="installed-system",feature="ext4-qualification"))]
+pub(crate) fn setup_artwork(buffer:&mut [u32],w:usize,h:usize,index:u8){
+    paint_artwork(buffer,w,h,match index{
+        0=>prefs::Wallpaper::Landscape,1=>prefs::Wallpaper::Gradient,_=>prefs::Wallpaper::Meridian
+    });
+}
+
+fn paint_artwork(buffer: &mut [u32], width: usize, height: usize, artwork: prefs::Wallpaper) {
     let pixels = width.saturating_mul(height);
     if width == 0 || height == 0 || buffer.len() < pixels {
         return;
@@ -3823,18 +4206,6 @@ fn fill_wallpaper(buffer: &mut [u32], width: usize, height: usize, artwork: pref
     }
 
     dither(buffer, width, height);
-    let label = concat!("Voryael   /   ",env!("VORYAEL_CODENAME"));
-    let right = 61+ui_art::text_width(label);
-    rounded_rect(buffer,width,height,16,12,(right-16+14) as usize,36,17,0x182036);
-    logo::draw(buffer,width,height,23,14,31);
-    draw_text(buffer,width,height,61,20,right, label,FG);
-    let mut refresh = TextBuffer::new();
-    refresh.push_str("Preferred: ");
-    refresh.push_str(preferred_refresh_label().as_str());
-    let badge_width = ui_art::text_width(refresh.as_str()) + 28;
-    let x = width as i32 - badge_width - 16;
-    rounded_rect(buffer, width, height, x, 12, badge_width as usize, 36, 17, 0x182036);
-    draw_text(buffer, width, height, x + 14, 20, width as i32 - 30, refresh.as_str(), FG);
 }
 
 // Two families of luminous orbital contours, scaled to the viewport.
@@ -3885,53 +4256,130 @@ fn dither(buffer: &mut [u32], width: usize, height: usize) {
     }
 }
 
-// A classic arrow cursor: '.' outline, '#' fill, ' ' transparent.
-const CURSOR_ROWS: [&[u8]; 19] = [
-    b"X.............",
-    b"XX............",
-    b"X#X...........",
-    b"X##X..........",
-    b"X###X.........",
-    b"X####X........",
-    b"X#####X.......",
-    b"X######X......",
-    b"X#######X.....",
-    b"X########X....",
-    b"X#########X...",
-    b"X##########X..",
-    b"X#####XXXXXX..",
-    b"X##X##X.......",
-    b"X#X.X##X......",
-    b"XX...X##X.....",
-    b"X.....X##X....",
-    b"......X##X....",
-    b".......XX.....",
-];
-
-const CURSOR_W: usize = CURSOR_ROWS[0].len();
-
-fn cursor_rect(width: usize, height: usize, (x,y): (i32,i32)) -> Rect {
-    Rect::new(x.clamp(0,width.saturating_sub(CURSOR_W) as i32),
-        y.clamp(0,height.saturating_sub(CURSOR_ROWS.len()) as i32),
-        width.min(CURSOR_W),height.min(CURSOR_ROWS.len()))
+/// Fresh wallpaper and an independent credential panel. No window data is read.
+#[cfg(feature = "installed-system")]
+pub(crate) fn authentication_surface(title: &str, hint: &str, secret: bool,cancel:bool) -> (usize, usize) {
+    let (w, h) = fb::dimensions();
+    let (cx, cy) = (w as i32 / 2, h as i32 / 2);
+    let pixels = w.saturating_mul(h);
+    // The presentation buffer is empty while locked. Borrow its capacity
+    // instead of allocating another full 4K framebuffer next to the scene.
+    let mut frame = mem::take(&mut WM.lock().presented);
+    frame.clear();
+    if pixels > MAX_SURFACE_PIXELS || w < 400 || h < 340 || frame.try_reserve_exact(pixels).is_err() {
+        fb::text(24, 28, title, FG);
+        fb::text(24, 68, hint, MUTED);
+        WM.lock().presented=frame;
+        return (24, 120);
+    }
+    frame.resize(pixels, 0);
+    // On lock take only appearance values. Never sample a desktop or app surface.
+    let (wall,c)={let wm=WM.lock();(wm.prefs.wallpaper,wm.colors)};
+    paint_artwork(&mut frame, w, h, wall);
+    let card = Rect::new(cx - 196, cy - 160, 392, 320);
+    voryael_ui::paint::panel(&mut frame, w, card, 24, c.line, c.bg);
+    if c.light {rounded_rect(&mut frame,w,h,cx-174,cy-72,44,44,14,0x30274b);}
+    logo::draw(&mut frame, w, h, cx - 174, cy - 72, 44);
+    draw_text(&mut frame, w, h, cx-116, cy - 61,cx+178, title, c.fg);
+    fill(&mut frame,w,h,cx-174,cy-20,348,1,c.line);
+    draw_text(&mut frame, w, h, cx-172, cy - 9,cx+172, hint, c.accent);
+    voryael_ui::paint::panel(
+        &mut frame,
+        w,
+        Rect::new(cx - 178, cy + 18, 356, 42),
+        10,
+        c.accent,
+        design::WELL,
+    );
+    draw_text_centered(
+        &mut frame,
+        w,
+        h,
+        cx,
+        cy + 78,
+        if cancel {
+            "Esc   Cancel      Enter   Continue"
+        }else if secret {
+            "F2   Show / hide      Enter   Sign in"
+        } else {
+            "Enter   Continue"
+        },
+        c.muted,
+    );
+    draw_text_centered(&mut frame,w,h,cx,cy+116,env!("VORYAEL_RELEASE_ASCII"),c.muted);
+    if net::mac()!=[0;6] && w>=650 {
+        let label=net::label();
+        rounded_rect(&mut frame,w,h,w as i32-206,18,188,34,16,c.bg);
+        draw_text_centered(&mut frame,w,h,w as i32-112,25,label,c.muted);
+    }
+    fb::present(&frame);
+    frame.clear();
+    if WM.lock().initialized {WM.lock().presented=frame;}
+    ((cx - 172) as usize, (cy + 28) as usize)
 }
 
-fn draw_cursor(frame: &mut [u32], width: usize, height: usize, rect: Rect) {
-    for (row, row_data) in CURSOR_ROWS.iter().enumerate() {
-        for (column, &pixel) in row_data.iter().enumerate() {
-            let color = match pixel {
-                b'X' => 0x0010_1010,
-                b'#' => 0x00FF_FFFF,
-                _ => continue,
-            };
-            put(
-                frame,
-                width,
-                height,
-                rect.x + column as i32,
-                rect.y + row as i32,
-                color,
-            );
-        }
+#[cfg(feature="installed-system")]
+pub(crate) fn credential_clock(){
+    let (w,h)=fb::dimensions();
+    if w<400 || h<340 {return;}
+    if let Some(t)=rtc::local(){
+        let c=WM.lock().colors;
+        let time=rtc::time(t);
+        let date=rtc::date(t);
+        let x=w/2-172;
+        let y=h/2-134;
+        fb::fill_rect(x,y,344,48,c.bg);
+        fb::clock_text(x,y+4,&time,c.fg);
+        fb::text(w/2+172-ui_art::text_width(&date) as usize,y+12,&date,c.muted);
     }
+}
+
+/// Render validated GPT extents and actual volume information on the
+/// foreground inspection screen. No allocation of a fourth full-size surface.
+#[cfg(any(feature="installed-system",feature="installer-media"))]
+pub(crate) fn disk_surface(report:&str,sectors:usize,entries:&[(usize,usize)])->bool{
+    let (w,h)=fb::dimensions();
+    if w<540 || h<440 || sectors==0 {return false;}
+    let mut wm=WM.lock();
+    let n=w.saturating_mul(h);
+    if !wm.initialized || wm.frame.len()<n || wm.wallpaper.len()<n {return false;}
+    let mut frame=mem::take(&mut wm.frame);
+    let f=&mut frame[..n];
+    f.copy_from_slice(&wm.wallpaper[..n]);
+    let width=(w-32).min(802);
+    let left=((w-width)/2) as i32;
+    let y=(h/2) as i32-204;
+    let c=wm.colors;
+    let x=left+24;
+    let right=x+width as i32-48;
+    let track=width-48;
+    voryael_ui::paint::panel(f,w,Rect::new(left,y,width,408),20,c.line,c.bg);
+    wm.app_icon(f,w,h,x,y+18,34,4);
+    draw_text(f,w,h,x+46,y+24,right,&alloc::format!("Disks   /   {} MiB   /   Read only",sectors/2048),c.fg);
+    rounded_rect(f,w,h,x,y+68,track,26,6,c.well);
+    let pos=|s:usize|((s.min(sectors) as u128*track as u128)/sectors as u128) as usize;
+    for (i,&(start,len)) in entries.iter().enumerate(){
+        let l=pos(start);
+        let r=pos(start.saturating_add(len));
+        if r>l {rounded_rect(f,w,h,x+l as i32,y+68,r-l,26,4,ACCENTS[i%4]);}
+    }
+    let mut part=0;
+    for (i,line) in report.lines().take(9).enumerate(){
+        let row=y+114+i as i32*27;
+        if line.starts_with("GPT ") {
+            rounded_rect(f,w,h,x,row+4,11,11,4,ACCENTS[part%4]);
+            part+=1;
+        }
+        draw_text(f,w,h,x+22,row,right,line,c.fg);
+    }
+    if let Ok(sb)=crate::fs::volume(|v|v.space()){
+        let used=sb.total_blocks.saturating_sub(sb.free_blocks);
+        let label=alloc::format!("Profile   {} / {} KiB used",used*sb.block_size/1024,sb.total_blocks*sb.block_size/1024);
+        draw_text(f,w,h,x,y+360,right-142,&label,c.accent);
+    }
+    draw_text(f,w,h,right-138,y+360,right,"Enter   Return",c.muted);
+    fb::present(f);
+    wm.frame=frame;
+    wm.presented.clear();
+    true
 }

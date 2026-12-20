@@ -1,8 +1,233 @@
 # Voryael - Project Status
 
+## Pulsar kernel
+
+**[Voryael v0.7.0 — Pulsar](https://github.com/18zrr/Voryael/releases/tag/v0.7.0)**
+uses the [`p11-pool` checkpoint](docs/overhaul-progress.md#kernel-development-report)
+on `overhaul/rebirth`. See the [system requirements](README.md#pulsar-system-requirements).
+Results in the sections below this one
+refer to their respective earlier builds.
+
+[DONE] `cargo build --workspace --locked` and
+`cargo test --workspace --locked` passed: **185 passed, zero failed,
+one ignored**. The opt-in
+FAT recovery case passed separately. Both freestanding release feature
+sets compiled. `build.sh`, `test_build.sh`, both disk image scripts and
+the installer and Live builds passed. The two ISO source bundles matched
+across 748 entries. Offline kernel tests and both freestanding builds
+from the extracted installer sources passed with the local toolchain,
+cached dependencies and application archive.
+
+[DONE] The [QEMU matrix](docs/overhaul-progress.md#kernel-verification-matrix)
+covered direct PVH, SeaBIOS, OVMF, 1/2/4/8/16/32 vCPUs and 256 MiB–6 GiB
+across distinct probes. All 32 CPUs came online in the largest guest.
+Two-socket SMT probes passed with sparse APIC IDs on xAPIC and x2APIC.
+Verified per-CPU state, weighted preemption, migration, TLS and SIMD,
+cross-CPU TLB invalidation, service COW, event and pipe waits, memory
+pressure cleanup, supervisor permissions, timer delivery, power button,
+shutdown, watchdog and crash recovery. Installed pipelines returned
+every frame and process lease after 39 launches at each of four CPU counts.
+USB, NVMe, ext4 recovery, Ethernet, Browser failover, account isolation,
+signed updates and rollback passed their respective gates.
+
+[DONE] Reproduced a [32-CPU timeout](docs/overhaul-progress.md#frame-allocator-contention)
+and replaced the single physical allocator lock with 32 independently
+locked banks. The rebuilt Live kernel completed the same workload with
+all 31 secondary CPUs confined to one host CPU. It returned all 1,517,959
+free frames. A stopped-guest table walk confirmed 32 private entry states,
+64 unmapped guards and 512 distinct worker stack pages. Also fixed blank
+Terminal file previews and removed redundant VGA text scrolling.
+
+[DONE] The [installer and Live images](docs/filesystem-overhaul-progress.md#pulsar-kernel-media)
+passed SHA-256 verification in the project and permanent archive. Both
+firmware paths passed diskless Try and Live file readback after a cold boot.
+Five [fresh installations](docs/filesystem-overhaul-progress.md#installed-systems-after-frame-banking)
+passed disk-only enrollment and login: SeaBIOS and OVMF on ATA, OVMF on
+ICH9 AHCI, and OVMF on NVMe with TCG and KVM. Every installed ESP contained
+the expected kernel. OVMF ATA safe graphics passed.
+
+[PARTIAL] In the [matched four-vCPU KVM comparison](docs/overhaul-progress.md#current-kvm-results),
+median costs fell 32.0% for scalar calls, 9.8% for thread creation and
+join, 58.8% for paired messages and 21.6% for the complete 8 MiB mapping
+lifecycle. First touch cost 75.4% more and voluntary yields 42.5% more.
+Separate [stack-size controls](docs/overhaul-progress.md#thread-creation-and-stack-size)
+showed slower 4 KiB thread creation and faster 64–128 KiB cases on KVM.
+Cold boot to the prompt took 2.116 → 2.087 s. An [installed ext4
+replacement](docs/overhaul-progress.md#installed-ext4-transactions) took
+122.32 → 91.97 ms and warm `cat` 14.52 → 0.95 ms. The latter issued
+zero disk I/O. The [static kernel footprint](docs/overhaul-progress.md#kernel-footprint)
+including BSS grew by about 6 MiB.
+
+[DONE] With [32 requested vCPUs](docs/overhaul-progress.md#current-tcg-scaling)
+the baseline brought eight online; the new kernel brought all 32 online.
+Over three idle seconds the QEMU vCPU threads used 47.65 → 0.22 host CPU
+seconds in the TCG sample. The former excess came primarily from the
+unstarted CPUs. In the [installed desktop comparison](docs/overhaul-progress.md#current-installed-desktop),
+the move, resize, workspace and overview medians changed by at most
+1.3 ms. Browser start-page captures matched pixel for pixel.
+In a [four-process pipeline](docs/overhaul-progress.md#installed-process-setup),
+the median gap between launch records fell from 1,416 to 355 µs.
+KVM tracing showed eight data-port exits instead of 2,048 for the same
+eight ATA sectors. Removing invisible VGA scrolling also reduced the
+delay between command output and the next prompt.
+
+[PARTIAL] Independent address spaces can run in parallel in batches of
+four. A shared address space runs one thread at a time. The boot processor
+owns brokers, device progress and the 100 Hz ABI tick. Two NVMe reads can
+overlap; writes and barriers serialize. Intel VT-d passed on a restricted
+virtual Q35 topology. AMD IVRS is detected without DMA remapping.
+See the [remaining work](docs/overhaul-progress.md#kernel-continuation).
+
+[BUG] KVM/OVMF can spend over 120 seconds loading emulated ATAPI or
+ATA media before kernel entry. The current ATA disk reached setup in
+120.90 seconds. The KVM/OVMF optical matrix uses firmware VirtIO-SCSI.
+An earlier [NVMe disk boot](docs/filesystem-overhaul-progress.md#nvme-firmware-investigation)
+failed before the kernel banner. The byte-verified disk reached setup
+under TCG and with different KVM host affinity. The cause is unresolved.
+[UNTESTED] Physical SMP, IOMMU, installation, storage durability, power
+management and network hardware.
+
+## Pulsar native networking
+
+[DONE] At the networking checkpoint, locked workspace build and tests:
+172 passed, zero failed, one opt-in FAT recovery test skipped and passed
+separately. Both freestanding
+kernel builds passed, including from the archived sources. The [networking
+installer](docs/filesystem-overhaul-progress.md#native-networking-installer)
+booted in QEMU on SeaBIOS and OVMF with automatic DHCP and offline
+continuation. The same payload passed fresh offline installation, disk-only
+enrollment, ext4, two-account and application checks on both firmware paths
+and safe graphics on OVMF. Both installed kernels matched the final ISO
+and the Ethernet fixture byte-for-byte.
+
+[DONE] In QEMU, VirtIO-Net, E1000 and E1000e passed NAT DHCP, ping and link cycling,
+host-only IPv4 and IPv6 link-local and guest-to-guest IPv4 on a TAP
+bridge. Snapshots of the fresh offline installation resolved `example.com`
+and rendered it over HTTPS on all three devices. Additional tests verified
+HTTP, TLS certificate rejection, routing, login traffic policy, owner-only
+interface changes, DNS recovery, signed package handoff, installer Ethernet
+and encrypted first-run profile import. After a link failure, new Browser
+requests used E1000e and then returned to VirtIO when its lease recovered.
+See [build-specific results and
+measurements](docs/overhaul-progress.md#stage-pulsar-native-networking).
+
+[PARTIAL] The native [Intel Gen3 station](docs/wifi.md) includes offline
+firmware, scan, open/WPA2/WPA3 join, key handling, reconnect, diagnostics
+and power control. Its 63 `wlan` tests include firmware, station, security,
+reorder and encrypted storage cases. [BLOCKED] Physical AX211 acceptance
+needs a dedicated machine boot or separately assigned adapter. No physical
+RF, Ethernet or suspend/resume result. VMXNET3 is detected but unsupported.
+
+## Pulsar native dock
+
+[DONE] The [native dock](docs/desktop_manual.md#dock) and Settings preview
+are integrated. Locked workspace build and tests passed (109 passed, one
+ignored). Installed QEMU checks include grouped Explorer windows across
+desktops, dock reordering, materials, five motion profiles, live Browser
+preview, Code and Photos focus handoff, ZP7/8/9 profiles, mixed-scale
+VirtIO output selection, VirGL presentation and 4K lock/recovery. See the
+[verification record](docs/visual-overhaul-progress.md#pulsar-native-dock).
+
+[DONE] The [dock installer](docs/filesystem-overhaul-progress.md#native-dock-installer)
+passed archive checksums, source and payload inspection, fresh QEMU BIOS and
+UEFI installations, disk-only enrollment and login, ext4 checks and UEFI
+safe graphics. Both installed kernels match the desktop test kernel.
+
+[PARTIAL] One dock on a selected logical head. The software compositor
+uses the existing GPU presentation path where available. Other clients
+show window geometry rather than Browser-style committed pixels. Physical
+display hardware is unverified.
+
+## Advanced Afterglow
+
+[DONE] The desktop and setup share the 22×22 Bibata Modern Classic pointer.
+QEMU verified switching setup to 44×44 and back without leaving a trail.
+
+[DONE] The previous [Bibata installer](docs/filesystem-overhaul-progress.md#advanced-afterglow-installer)
+passed source, checksum, GPT and FAT32 checks. Locked workspace build and
+tests passed (101 passed, one ignored). Before the pointer refresh, separate bare-metal
+`installer-media` and `installed-system` builds with ext4 qualification passed.
+That earlier ISO passed QEMU BIOS and OVMF ATA, OVMF NVMe and ICH9 SATA
+installation. The installed kernel passed safe graphics, wrong-root
+refusal and signed update/rollback testing. See the [measured desktop
+results](docs/visual-overhaul-progress.md#advanced-afterglow-measurements).
+
+[PARTIAL] Native palette and panel editing, shell and application updates
+on the Pulsar ext4 desktop. QEMU verified the ZP8 round trip, VT1 and VT2
+preview, theme exchange, dock reordering, notification filtering, transfer
+retry, separate profile state, mixed-scale output revocation and owner
+unlock. See [guest screenshots](docs/visual-overhaul-progress.md#qemu-screenshot-index)
+and the [desktop verification record](docs/visual-overhaul-progress.md#advanced-afterglow--pulsar-working-tree)
+for build-specific results and remaining work.
+
+## Pulsar setup and first boot
+
+[DONE] The development ISO starts the standalone native installer. The
+installed kernel handles first boot and subsequent authentication. QEMU
+exercised offline installs, RAM-only Try, Ethernet, disk-only boot, two
+private profiles, manual sizing, password retries, login after enrollment,
+safe graphics, interrupted copy and torn enrollment publication.
+QEMU also verified Spanish enrollment after ejecting the ISO, retained
+desktop choices, copy-only v5 migration, signed update approval and rollback
+on ATA, and snapshot boot trials on NVMe and ICH9 AHCI.
+See the [build-specific verification record](docs/filesystem-overhaul-progress.md#development-installer-iso)
+and [Chromium reuse ledger](installer/slint/README.md).
+
+[PARTIAL] Manual layout is limited to the two-profile split on blank
+disks. Wired DHCP works; Wi-Fi authentication still needs AP testing.
+Physical installation, VirtualBox and VMware are [UNTESTED].
+
+## Pulsar filesystem transition
+
+[DONE] Locked workspace build and test (97 passed, one opt-in FAT test
+ignored, previously passed separately), bare-metal qualification compilation
+using portable backends, and 16 optimized journal cases. BIOS and OVMF installed the
+gated ext4 system and private profiles; both users, Code and Browser were
+exercised. ATA and NVMe data probes passed dirty restart and clean detach.
+A Linux QEMU guest mounted native ext4 and replayed wrapped JBD2. A v5
+copy migrated, booted and passed signed update, package and rollback tests.
+[PARTIAL] The desktop `/` remains a private account namespace. The kernel
+owns the separate system mount for credentials and package data.
+[BLOCKED] Enrolled-system conversion, wider durability testing and v5
+retirement remain outstanding. [DONE] The pre-OOBE Pulsar installer
+passed a 50 GiB BIOS installation and final-group cold readback on ATA.
+Host replay and independent
+checks passed on a 51,024 MiB profile. QEMU rejected 51,201 MiB without
+writes. QEMU/OVMF installed on a decimal 50 GB disk, verified both
+accounts and read a saved file after a safe graphics reboot.
+The previous 16 GiB build passed host
+replay and allocation checks in the last group of a 16,208 MiB profile.
+QEMU BIOS installed on 16 GiB and refused a disk containing only a
+nonzero final byte. On a private copy, QEMU/KVM wrote a file in the
+last block group and read it after a cold boot. Offline checks passed.
+QEMU/OVMF installed on 6 GiB, verified two 2,992 MiB profiles, and
+read a saved file after rebooting into safe graphics. Earlier two-account
+QEMU installs on 192 MiB BIOS and 1 GiB OVMF passed disk-only login, account
+isolation and offline checks. The OVMF safe entry also passed. A decimal
+5 GB QEMU ATA installation booted and verified a 4,592 MiB profile. At
+the previous 5 GiB limit, QEMU/KVM verified a 4,944 MiB profile, file persistence
+across restart and refusal of a disk with only its final byte set. Both ISO
+copies and the previous fixed-size ext4 backups were verified by SHA-256. See the
+[filesystem ledger](docs/filesystem-overhaul-progress.md).
+
+## Desktop work in progress
+
+The [visual overhaul log](docs/visual-overhaul-progress.md) covers native
+scrollable columns, workspace switching, the appearance preview, software
+glass, and the installed authentication UI. [PARTIAL] VirtIO contact
+gestures and optional VirGL presentation are implemented; GPU scene effects,
+physical touchpads and general application surfaces remain open. The
+development series is **Voryael v0.7.0 — Pulsar**. [DONE] Locked workspace
+build, 74 tests and dual-copy development installer checksums passed.
+[DONE] BIOS and UEFI offline installs, disk-only authentication, safe
+graphics, Browser, contact gestures, 4K lock recovery, mixed-scale 2D
+and VirGL readback passed in QEMU. [PARTIAL] The scene-time results vary
+by workload and exceed the 60 FPS budget. See the
+[Pulsar captures](docs/visual-overhaul-progress.md#pulsar-screenshots).
+
 Published release: [Voryael v0.6.0 — Eclipse](https://github.com/18zrr/Voryael/releases/tag/v0.6.0).
 The previous release is ZenithOS v0.5.0 — Nebula.
-The default ISO boots a freestanding Slint port of the Archinstall-ZFS
+The published Eclipse ISO boots a freestanding Slint port of the Archinstall-ZFS
 interface. The [Eclipse verification record](docs/eclipse-installer.md) covers
 the installer, supported target, comparison captures and release gates.
 Earlier phase results remain in the [overhaul ledger](docs/overhaul-progress.md).
@@ -35,18 +260,24 @@ and [stage evidence](docs/overhaul-progress.md#stage-updater-and-packages).
 
 ## Wireless and Bluetooth stage
 
-**Wireless stage: hardware acceptance open.** The selected AX211 has a native
-PCI/CSR probe and packaged runtime/PNVM intake. Initial WPA2-PSK exchange
-and USB HCI scan-state unit tests run on the host. The desktop has a passive
-BLE scan control for a responding controller. No Voryael RF link, physical
-BLE scan or secure pairing has passed; Ethernet remains the only network
-transport. See [actual scope and blockers](docs/overhaul-progress.md#stage-wireless-and-bluetooth).
+The [historical discovery stage](docs/overhaul-progress.md#stage-wireless-and-bluetooth)
+preceded the [Pulsar station port](#pulsar-native-networking). The desktop
+has a passive BLE scan control for a responding controller. USB HCI
+scan-state tests passed on the host; physical BLE scan and secure pairing
+remain unverified.
 
 ## Local installer and accounts stage
 
-The default ISO is installer-only. It carries an offline BIOS/UEFI disk
+The default ISO starts setup. It carries an offline BIOS/UEFI disk
 payload with the full desktop and Servo. Setup accepts one explicitly
-confirmed blank 192 MiB ATA primary master; existing disks are refused.
+confirmed blank 192 MiB–50 GiB disk on primary ATA, NVMe namespace 1
+or ICH9 AHCI port 0. Nonblank disks are refused except verified copy retries.
+[DONE] Click Select disk or press Enter to proceed without typing the serial.
+QEMU verified direct selection, inline errors, rescan and Back. The installer
+still verifies disk identity and scans every sector before writing.
+[DONE] New passwords accept 4–16 printable ASCII characters. QEMU BIOS
+verified both limits, retries for invalid lengths and confirmation mismatch,
+and disk-only login. Existing credentials remain valid.
 The installed system requires a named account, mounts its private profile
 and provides Disks, lock and logout. Installer USB persistence is limited to
 language, keyboard and a sanitized status code. See the [acceptance record,
@@ -270,8 +501,8 @@ storage regression also preserved an unrecognized disk byte for byte. See
   storage is limited to xHCI bulk-only media, LUN zero. Only the installer
   has a write path, restricted to its separately marked USB preference sector.
 - The kernel mount table exposes bounded FAT32 root-file edits only on
-  provisioned images. NTFS scans a small contiguous MFT; ext4 admits only a
-  clean journal-less subset. Both are read-only. V5 retains its extent layout
+  provisioned images. NTFS scans a small contiguous MFT; external ext4 admits
+  clean supported media with or without a journal. Both are read-only. V5 retains its extent layout
   and inode permissions, with stronger journal verification; no snapshots.
   See [storage acceptance and limits](docs/overhaul-progress.md#stage-storage).
 - Framebuffer graphics are provided by Limine (VBE/GOP). Live resolution

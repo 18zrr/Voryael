@@ -1,5 +1,7 @@
 # Release identity
 
+Current development identity is **Voryael v0.7.0 — Pulsar**.
+
 Published release: **[Voryael v0.6.0 — Eclipse](https://github.com/18zrr/Voryael/releases/tag/v0.6.0)**.
 The previous release is ZenithOS v0.5.0 — Nebula.
 
@@ -10,7 +12,8 @@ native Intel blitter acceptance remain open.
 The OS version is `workspace.package.version` in the root `Cargo.toml`.
 `kernel/Cargo.toml` inherits it. The official major/minor codename registry is
 `release-codenames.txt`; patch releases never select a different codename.
-Other crates have independent component versions, not OS release versions.
+The installer UI and updater crates also inherit it. Other crates use
+independent component versions.
 
 `kernel/build.rs` validates the version series and generates the kernel's
 release labels. An unassigned series fails the build: ask for approval rather
@@ -18,11 +21,14 @@ than inventing a codename. The current framebuffer fonts support ASCII, so
 screens use a hyphen in place of the canonical title's em dash.
 
 `python3 tools/release_metadata.py title` prints the official GitHub release
-title. The `iso`, `bios` and `uefi` fields print canonical artifact filenames:
+title. The `iso` field prints the compatibility alias. The installer and
+Live images have separate names:
 
-- `voryael-v0.6.0-eclipse-x86_64.iso`
-- `voryael-v0.6.0-eclipse-x86_64-bios.img`
-- `voryael-v0.6.0-eclipse-x86_64-uefi.img`
+- `voryael-v0.7.0-pulsar-x86_64-installer.iso` (`./build_iso.sh`)
+- `voryael-v0.7.0-pulsar-x86_64-live.iso` (`./build_iso.sh --live`)
+- `voryael-v0.7.0-pulsar-x86_64.iso` (installer alias)
+- `voryael-v0.7.0-pulsar-x86_64-bios.img`
+- `voryael-v0.7.0-pulsar-x86_64-uefi.img`
 
 New short aliases are `voryael.iso`, `voryael.img` and `voryael-uefi.img`.
 Existing `zenithos-*` releases, short `zenith*` images and Git tags retain

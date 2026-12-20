@@ -69,7 +69,7 @@ struct Device {
     discovery: bluetooth::Discovery,
 }
 impl Device {
-    fn new(port: u8, parent: usize, downstream: u8, speed: u32, wide: bool) -> Result<Self> {
+    fn new(dev: Function, port: u8, parent: usize, downstream: u8, speed: u32, wide: bool) -> Result<Self> {
         Ok(Self {
             port,
             parent,
@@ -78,11 +78,11 @@ impl Device {
             hub_ports: 0,
             changed: 0,
             power_ready: 0,
-            out: Dma::new(wide)?,
-            input: Dma::new(wide)?,
-            buf: Dma::new(wide)?,
-            ep0: Ring::new(wide)?,
-            pipes: [Ring::new(wide)?, Ring::new(wide)?],
+            out: Dma::new(dev, wide)?,
+            input: Dma::new(dev, wide)?,
+            buf: Dma::new(dev, wide)?,
+            ep0: Ring::new(dev, wide)?,
+            pipes: [Ring::new(dev, wide)?, Ring::new(dev, wide)?],
             interface: Interface {
                 kind: Kind::None,
                 number: 0,
@@ -160,9 +160,9 @@ impl Host {
         buffers
             .try_reserve_exact(scratch_count as usize)
             .map_err(|_| "no scratchpad memory")?;
-        let scratch = Dma::new(wide)?;
+        let scratch = Dma::new(dev, wide)?;
         for i in 0..scratch_count {
-            let page = Dma::new(wide)?;
+            let page = Dma::new(dev, wide)?;
             scratch.put64(i as usize * 2, page.addr());
             buffers.push(page);
         }
@@ -176,10 +176,10 @@ impl Host {
             ports,
             slots,
             wide,
-            commands: Ring::new(wide)?,
-            event: Dma::new(wide)?,
-            erst: Dma::new(wide)?,
-            dcbaa: Dma::new(wide)?,
+            commands: Ring::new(dev, wide)?,
+            event: Dma::new(dev, wide)?,
+            erst: Dma::new(dev, wide)?,
+            dcbaa: Dma::new(dev, wide)?,
             scratch,
             buffers,
             index: 0,
@@ -468,7 +468,7 @@ impl Host {
         self.add_slot(port, 0, 0, speed)
     }
     fn add_slot(&mut self, port: u8, parent: usize, downstream: u8, speed: u32) -> Result<()> {
-        let dev = Device::new(port, parent, downstream, speed, self.wide)?;
+        let dev = Device::new(self.dev, port, parent, downstream, speed, self.wide)?;
         let s = self.cmd(9, 0, 0)?.slot();
         if s == 0 || s > usize::from(self.slots) || self.devices[s].is_some() {
             self.stop();

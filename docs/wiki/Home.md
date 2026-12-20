@@ -1,5 +1,7 @@
 # Voryael Wiki
 
+Current development identity is **Voryael v0.7.0 — Pulsar**.
+
 Published release: **[Voryael v0.6.0 — Eclipse](https://github.com/18zrr/Voryael/releases/tag/v0.6.0)** (previous: ZenithOS v0.5.0 — Nebula). Release identity is derived
 from the workspace manifest and `release-codenames.txt`. See
 [release identity](Release-Identity.md) for naming and artifact conventions.
@@ -24,9 +26,12 @@ for changes since Aurora.
 - [Boot Process](Boot-Process.md) — Limine, trampoline, kernel entry.
 - [Kernel](Kernel.md) — subsystems inside the kernel.
 - [Memory Management](Memory-Management.md) — page tables and demand paging.
-- [Interrupts](Interrupts.md) — IDT, PIC, PIT, exceptions.
-- [Scheduling](Scheduling.md) — tasks and the cooperative scheduler.
-- [Drivers](Drivers.md) — PCI, ATA, ACPI, e1000, USB, NVIDIA probing.
+- [Interrupts](Interrupts.md) — IDTs, IOAPIC, PIC, clocks and faults.
+- [Scheduling](Scheduling.md) — weighted queues, preemption and migration.
+- [Kernel verification](../overhaul-progress.md#pulsar-kernel-checkpoints) — audit, checkpoints, compatibility and benchmarks.
+- [Drivers](Drivers.md) — PCI, ATA, ACPI, Ethernet, USB, NVIDIA probing.
+- [Network guide](../wifi.md) — virtual Ethernet, experimental Intel Wi-Fi,
+  profile transfer, diagnostics and measured results.
 - [Filesystems](Filesystems.md) — Voryael FS, FAT32, NTFS, ext4, VFS.
 - [Graphics](Graphics.md) — framebuffer desktop and consoles.
 - [Display Settings](Display-Settings.md) — live VM resolution, presets and refresh limits.
@@ -37,7 +42,13 @@ for changes since Aurora.
 - [Roadmap](Roadmap.md) — planned work.
 - [FAQ](FAQ.md) — short answers to common questions.
 
-## Verified baseline
+## Verification
+
+See the [current kernel measurements](../overhaul-progress.md#pulsar-kernel-checkpoints),
+[development images](../filesystem-overhaul-progress.md#pulsar-kernel-media)
+and [build instructions](Build-System.md#kernel-checkpoints).
+
+### Eclipse release baseline
 
 ```
 cargo build --workspace   → clean build
@@ -50,10 +61,10 @@ Boot paths: PVH direct load (text), Limine BIOS image, Limine UEFI image, bootab
 ```
 boot/           Limine bootloader configurations
 kernel/         Rust kernel + x86_64 assembly + linker scripts
-drivers/        Driver framework and device skeletons
+drivers/        Driver framework, HID and networking libraries
 filesystem/voryael-fs/  Voryael FS v5, FAT32, NTFS, ext4, VFS
 gui/voryael-ui/  Voryael UI Surface/theme model
-userland/       Seven application libraries and host binaries
+userland/       Native applications, Browser, SDK, libraries and host binaries
 tools/          Image builders and filesystem image generators
 docs/wiki/      This wiki
 ```

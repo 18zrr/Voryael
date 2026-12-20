@@ -7,6 +7,11 @@ pub(super) struct Transfer {
     cut: bool,
     pending: VecDeque<(String, u32)>,
 }
+pub(super) struct Job {
+    remaining: VecDeque<(String, u32)>,
+    destination: String,
+    next: u64,
+}
 
 impl Files {
     pub(super) fn toggle_mark(&mut self) {
@@ -59,39 +64,69 @@ impl Files {
     }
 
     pub(super) fn paste_selection(&mut self) {
-        let Some(mut transfer) = self.transfer.take() else {
+        let Some(transfer) = &self.transfer else {
             self.status = "No entries on the file clipboard".into();
             return;
         };
+        self.job = Some(Job {
+            remaining: transfer.pending.clone(),
+            destination: self.tab.dir.clone(),
+            next: 0,
+        });
+        self.step_transfer(timer::ticks(), false);
+    }
+
+    /// One filesystem transaction per step. Keep source identity checks on
+    /// every item; cancellation and errors leave only unfinished entries queued.
+    pub(in crate::wm) fn step_transfer(&mut self, now: u64, cancel: bool) {
+        let Some(job) = self.job.as_mut() else { return };
+        if !cancel && now < job.next {
+            return;
+        }
+        let Some(transfer) = self.transfer.as_ref() else {
+            self.job = None;
+            return;
+        };
         let total = transfer.pending.len();
-        let mut remaining = transfer.pending.clone();
-        let mut error = None;
-        while let Some((path, expected)) = remaining.front() {
+        let mut error =
+            cancel.then(|| format!("Stopped after {} of {total}", total - job.remaining.len()));
+        if let Some((path, expected)) = job.remaining.front().filter(|_| !cancel) {
             let result = volume(|fs| {
                 let id = fs.resolve(path)?;
                 if id != *expected {
                     return Err(FsError::FileNotFound);
                 }
                 if transfer.cut {
-                    return fs.move_into(path, &self.tab.dir);
+                    return fs.move_into(path, &job.destination);
                 }
                 if fs.stat(id)?.0 > 256 * 1024 {
                     return Err(FsError::DiskFull);
                 }
-                let data = fs.read(id)?;
+                let data = fs.contents(id)?;
                 let name = path.rsplit('/').next().ok_or(FsError::InvalidPath)?;
-                fs.create_with_data(&format!("{}/{}", self.tab.dir, name), &data)?;
+                fs.create_with_data(&format!("{}/{}", job.destination, name), &data)?;
                 Ok(())
             });
             if let Err(e) = result {
                 error = Some(format!(
                     "{} of {total} done; {path}: {e}",
-                    total - remaining.len()
+                    total - job.remaining.len()
                 ));
-                break;
+            } else {
+                job.remaining.pop_front();
             }
-            remaining.pop_front();
         }
+        invalidate();
+        if error.is_none() && !job.remaining.is_empty() {
+            job.next = now + 5;
+            self.status = format!(
+                "{} of {total} transferred   /   Esc to stop",
+                total - job.remaining.len()
+            );
+            return;
+        }
+        let remaining = self.job.take().unwrap().remaining;
+        let mut transfer = self.transfer.take().unwrap();
         self.tab.query.clear();
         self.refresh();
         self.status = error.unwrap_or_else(|| format!("{total} entries transferred"));
@@ -102,5 +137,10 @@ impl Files {
         } else if !transfer.cut {
             self.transfer = Some(transfer);
         }
+    }
+
+    pub(super) fn progress(&self) -> Option<(usize, usize)> {
+        let total = self.transfer.as_ref()?.pending.len();
+        Some((total - self.job.as_ref()?.remaining.len(), total))
     }
 }

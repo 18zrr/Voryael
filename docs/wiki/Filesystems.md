@@ -1,10 +1,11 @@
 # Filesystems
 
-All filesystem code lives in `filesystem/voryael-fs/`.
+All filesystem code lives in `filesystem/voryael-fs/`. The Pulsar
+development installer uses [native ext4](#native-ext4) for new installations.
 
 ## Voryael FS v5
 
-The primary filesystem uses ATA by default, or an explicitly selected NVMe
+The v5 developer fixture uses ATA by default, or an explicitly selected NVMe
 namespace. A blank or unrecognized volume is never automatically formatted.
 To provision a **new disposable image file** with a v5 volume at the guest's
 normal offset, use `cargo run --locked -p voryael-fs --example data_image -- scratch.img 64`
@@ -28,7 +29,7 @@ Key source: `disk.rs`, `journal.rs`, `vfs.rs`, `lib.rs`.
 
 ## Selecting a mount
 
-The normal boot mounts v5 at `/` and probes the disk builders' fixed-offset
+The developer disk boot mounts v5 at `/` and probes the disk builders' fixed-offset
 fixtures at `/fat32`, `/ntfs` and `/ext4` read-only. A mount cannot hide an
 existing native entry. `mounts` shows successful mounts and flags; `ls /`
 includes their names. The shell selects the longest matching path component
@@ -71,34 +72,50 @@ The reader requires NTFS 3.1 with zero volume flags and an empty (`0xff`)
 prevents mounting. Only bounded, supported unnamed streams can be read;
 there is no Windows ACL or journal replay implementation.
 
-## ext4 (read-only)
+## Native ext4
 
-`ext4.rs` parses the superblock, group descriptors, extents, and directories.
-It admits clean, journal-less filesystems with supported feature flags, small
-group tables and 1–4 KiB blocks. Reads support direct blocks and depth-zero
-extent leaves; deeper trees and indexed directories are unsupported. An
-unsupported inode can fail on access even after the superblock was admitted.
-`tools/make_ext4_image.sh` creates the tested subset with `mkfs.ext4`.
+`ext4.rs` connects the native Rust driver in `ext4-core/` to the VFS.
+External inspection admits supported clean 1, 2 and 4 KiB ext4 volumes
+with or without an internal journal. Dirty or unsupported media are
+refused without replay. Use `fsinfo /ext4`, `ls /ext4`, `cat /ext4/name`
+and `umount /ext4` in the system console.
+
+The Pulsar ISO enables `ext4-qualification` to install a system root and
+UUID-bound private profiles with full-data JBD2. Blank ATA primary,
+single-controller NVMe namespace 1 and ICH9 AHCI port 0 disks from
+192 MiB to 50 GiB are supported by the development layout. The profile slots
+grow with the target; the ESP and system volume stay fixed in size.
+`fsinfo /` reports the profile's total and free blocks. `fscheck /` checks
+the profile; `fscheck --system` checks the system partition for the first
+account. Neither repairs media. See the [feature matrix](../filesystem-overhaul-progress.md#compatibility-matrix)
+and [copy-only migration and recovery guide](../filesystem-overhaul-progress.md#installer-and-recovery-guide).
 
 ## Block device interface
 
 ```rust
 pub trait BlockDevice {
     fn read_block(&mut self, block: usize, buffer: &mut [u8; 512]) -> Result<(), FsError>;
+    fn read_blocks(&mut self, first: usize, out: &mut [[u8; 512]]) -> Result<(), FsError>;
     fn write_block(&mut self, block: usize, data: &[u8; 512]) -> Result<(), FsError>;
     fn block_count(&self) -> usize;
     fn sync(&mut self) -> Result<(), FsError>;
 }
 ```
 
-The kernel implements this over the selected disk with the same LBA offsets
-for each test partition. The writable volume also implements `sync` to flush
-the selected device. The xHCI installer source has a separate read-only
-adapter for 512-byte disks and 2048-byte optical media.
+`read_blocks` has a default implementation that checks the whole range
+before calling `read_block` for each sector. Aligned ext4 reads can use
+the selected controller's batched path. NVMe can have two reads in flight;
+the controller retires each command by its ID. Writes and `sync` remain
+ordered. `sync` defaults to success for write-through media; the writable
+disk implementation flushes the selected device. See [DMA ownership and
+completion](../../INTERFACES.md#dma-and-block-completion) and the [installed
+ext4 transaction measurements](../overhaul-progress.md#installed-ext4-transactions).
+The xHCI installer source has a separate read-only adapter for 512-byte
+disks and 2048-byte optical media.
 
 ## Limits
 
-- NTFS and ext4 are read-only, including on an explicitly writable disk.
+- NTFS and external `ext4-ro` are read-only, including on a writable disk.
 - V5 has a 16-sector write-through cache and full-record CRC on new journal
   transactions. This does not checksum all existing files or create snapshots.
 - No dynamic userspace mount syscall. Native apps keep the [v1 object ABI](../native-app-abi.md).

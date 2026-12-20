@@ -1,7 +1,9 @@
-//! Read-only GPT selection. Validate the matching backup and the complete
+//! GPT selection. Validate the matching backup and the complete
 //! allocation map before exposing any writable partition-relative addresses.
 use crate::{disk::BlockDevice, journal::crc_update, FsError};
 use alloc::{collections::BTreeSet, vec::Vec};
+
+pub mod install;
 
 fn word(b: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
@@ -32,6 +34,26 @@ fn header(dev: &mut impl BlockDevice, lba: usize, peer: usize) -> Result<[u8; 51
 
 /// Return (first LBA, sector count) for a one-based primary GPT entry.
 pub fn select(dev: &mut impl BlockDevice, index: usize) -> Result<(usize, usize), FsError> {
+    let mut chosen = None;
+    scan(dev, index, |number, e, range| {
+        if number == index {
+            if quad(e, 48) != 0 {
+                return Err(FsError::PermissionDenied);
+            }
+            chosen = Some(range);
+        }
+        Ok(())
+    })?;
+    chosen.ok_or(FsError::FileNotFound)
+}
+
+// Keep all selections private until the complete pair of tables passes CRC,
+// bounds, overlap and identity checks.
+fn scan(
+    dev: &mut impl BlockDevice,
+    index: usize,
+    mut entry: impl FnMut(usize, &[u8], (usize, usize)) -> Result<(), FsError>,
+) -> Result<(), FsError> {
     let last = dev
         .block_count()
         .checked_sub(1)
@@ -72,7 +94,6 @@ pub fn select(dev: &mut impl BlockDevice, index: usize) -> Result<(usize, usize)
     }
     let mut ranges = Vec::new();
     let mut ids = BTreeSet::new();
-    let mut chosen = None;
     let mut crc = u32::MAX;
     for i in 0..blocks {
         let mut p = [0; 512];
@@ -100,17 +121,16 @@ pub fn select(dev: &mut impl BlockDevice, index: usize) -> Result<(usize, usize)
                 return Err(FsError::IoError);
             }
             ranges.push((first, final_lba));
-            if i * 4 + j + 1 == index {
-                if quad(e, 48) != 0 {
-                    return Err(FsError::PermissionDenied);
-                }
-                chosen = Some((first as usize, (final_lba - first + 1) as usize));
-            }
+            entry(
+                i * 4 + j + 1,
+                e,
+                (first as usize, (final_lba - first + 1) as usize),
+            )?;
         }
     }
     ranges.sort_unstable();
     if !crc != word(&a, 88) || ranges.windows(2).any(|r| r[0].1 >= r[1].0) {
         return Err(FsError::IoError);
     }
-    chosen.ok_or(FsError::FileNotFound)
+    Ok(())
 }

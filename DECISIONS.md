@@ -3,7 +3,100 @@
 ## Overview
 This document records key architectural and implementation decisions made during the development of Voryael. Each decision is documented with its rationale, alternatives considered, and current status.
 
+## Bibata desktop and setup pointer
+
+Use the single GPLv3 Bibata Modern Classic arrow, including its SVG and
+license in the source bundle. Rasterize offline for the existing clipped
+RGBA compositor. Neither an SVG renderer nor Xcursor is needed in Voryael.
+
 ## Core Technology Choices
+
+### Pulsar networking: RustOS transport, Voryael socket ownership
+
+[PARTIAL] Port [RustOS 13da151](LICENSES/RustOS.md) `wlan`, Gen3
+transport and MVM command builders. Adapt its VirtIO-Net, Intel Ethernet
+initialization and interface management to the existing native PCI and
+smoltcp 0.12 paths. Keep one network stack and the existing process ABI.
+Bound work per service cycle; firmware waits have independent TSC deadlines.
+Use heap-backed contiguous DMA rather than consuming the frame reserve
+needed for Browser. Allow 160 MiB in installed kernels for the compositor,
+DMA, login KDF and signed review. Embedding the runtimes exceeds the old
+16 MiB review image; use [24 MiB when needed](docs/updater.md#on-disk-and-wire-formats).
+
+Pin API 72 and the matching PNVM to the supported layouts. Firmware
+redistribution follows Intel's separate unchanged-binary terms. The earlier
+boot-module probes are diagnostics. Never infer permission to transmit
+from PCI IDs or the presence of firmware. Reject unknown RF combinations,
+invalid firmware replies and channels without validated regulatory data.
+Treat binary MCC zero as world domain `00` without synthesizing channels.
+Without an indoor location source or AFC service, restrict 6 GHz joins to
+validated very-low-power (VLP) APs on VLP-client channels, using SAE
+hash-to-element and mandatory protected management frames.
+Select SoC stabilization and latency-tolerance reporting (LTR) from the
+PCI platform independently of RF identity. Require the v2 configuration
+command and use only antenna chains supported by both firmware and NVM.
+Intel split A-MSDUs start at index one. Allow a shared packet number only
+for consecutive indices in the same sequence, key and TID up to LAST.
+Keep robust management and non-QoS data replay state independent.
+QEMU Ethernet and station protocol tests cannot qualify an AX211.
+
+Keep profile operations in setup and authenticated desktop code. Use
+RustCrypto XChaCha20-Poly1305 with fresh random nonces and distinct Argon2id
+derivations. The transfer passphrase allows an offline, optional handoff
+before a user account exists. Import and reseal only for the first user;
+publication removes the pending envelope. This does not encrypt the volume
+or guarantee erasure of old journal blocks. The combined GPLv3 kernel ships
+with corresponding source, dependency archives and notices. See the
+[license and modification ledger](LICENSES/RustOS.md).
+
+Use the portable RustCrypto backends for `x86_64-unknown-none`. This
+target disables SIMD, and LLVM failed to generate code for some of the
+runtime-dispatched implementations. Set the target-specific flags in
+`.cargo/config.toml` and the SHA-1/SHA-2 0.10 `force-soft` features in
+`drivers/network/wlan/Cargo.toml`. The Limine release link uses the
+existing kernel Makefile. Include the target configuration in the
+corresponding source archive so both builds are reproducible.
+
+### Pulsar dock: native port with bounded state
+
+Port the [MIT Noctalia dock logic](LICENSES/desktop-review.md#pulsar-native-dock)
+to the existing Rust compositor. Use the launcher catalog rather than
+desktop-file matching. Each capture owns an application ID, not an array
+offset that can change under the pointer. The eight window slots fit a
+bitset; the synchronous app broker supplies only its actual displayed job.
+Explorer is multi-instance; independent windows require independently owned
+state. Terminal tabs, Disks, and modal foreground programs retain their own
+lifetimes. Do not synthesize task windows for them.
+
+Use integer neighboring magnification, rest-position drag boundaries and
+hover latching. Adapt quality during expensive animations, then resolve the
+requested material at rest. Keep composition in software and submit damaged
+pixels to existing display backends. Only a client with a committed surface
+can supply a live thumbnail. Avoid screen crops and persistent thumbnail
+storage. Keep additional local policy out of theme files via ZP9.
+
+### Advanced Afterglow: resolve colors and materials inside Voryael UI
+
+Keep the freestanding Rust compositor and its existing input, scene and
+damage paths. The [upstream review](LICENSES/desktop-review.md) identified
+useful navigation, grouping, and control-state patterns. A second window
+system would duplicate focus, input and rendering. A framebuffer-wide
+filter would also recolor web content and user images. Resolve a palette on
+preference changes and pass semantic colors to chrome instead. Use bounded
+material caches; use only the wallpaper for terminal transparency. Lock
+repaints a fresh background, independent of the last client frame.
+
+Keep the four shell grids and scrollback buffers off the task stack.
+The existing shell switches prompts only between commands. This preserves
+input history without introducing concurrent execution or a new process ABI.
+Theme files exchange visual choices, while local policy, extra placements,
+bindings and display modes stay in the profile.
+
+On the supported extended desktop, use the wider logical head for shared
+horizontal controls (left on ties). Centering across the entire strip
+could cut the clock and menus at the seam. Keep one continuous coordinate
+space for dragging and intersect the reserved work area with the destination
+head for snapping. Fullscreen remains exclusive, including pointer routing.
 
 ### Compile the installer views; replace the Linux controllers
 
@@ -28,8 +121,11 @@ module ordering, version, hardware target or installer desktop is necessary.
 The host's AX211 PCI/subsystem pair selects the first bring-up target.
 Recognizing that pair or parsing its runtime and PNVM cannot register a
 smoltcp interface. Neither file intake nor a WPA2 key-exchange test proves
-that a radio installed keys or can pass traffic. Keep Ethernet as the only
-network backend until radio and security gates pass. USB HCI version and
+that a radio installed keys or can pass traffic. In Pulsar, register the
+experimental station after firmware and regulatory initialization. Require
+a successful association session start, then association and any required
+key installation before signaling carrier. Ethernet remains the verified
+VM path. USB HCI version and
 advertising reports are likewise separate from pairing and profile support.
 See the [wireless stage ledger](docs/overhaul-progress.md#stage-wireless-and-bluetooth).
 
@@ -55,7 +151,146 @@ manifest writer was retired with the old installer in Eclipse. USB optical media
 provide a separate read-only source. See the [driver audit and QEMU
 results](docs/overhaul-progress.md#stage-xhci-and-nvme).
 
-### Rebirth core: keep the v1 trap stack and user contexts on the BSP
+### Pulsar kernel: make entry ownership local before moving work
+
+The original BSP-only constraint below described the initial Rebirth stage.
+Use a private GDT/TSS, IDT, GS save area and RSP0 stack per CPU. Keep
+the kernel GS base out of user mode via SWAPGS and disable FSGSBASE.
+Standard XSAVE for x87/SSE and optionally YMM needs at most 832 bytes;
+require matching component layouts before moving contexts. Use FXSAVE
+on older CPUs. Do not copy a live kernel stack or transfer a lock guard.
+Keep the BSP as the single device and account broker. Boot interrupt
+destinations before drivers, including setup. Serialize the CF8/CFC pair
+and bound critical sections rather than serializing all PCI callbacks.
+
+### Pulsar kernel: transfer stopped contexts, not live borrows
+
+Use FIFO tickets and pin the CPU before taking a ticket. Mask local IRQs
+before any lock shared with its handler. On a service dispatch borrow one
+address space per CPU exclusively; join before changing grants, dropping
+frames or copying a message. Re-entry reloads CR3 with global pages off.
+Do not recover from a missing remote acknowledgement by freeing memory.
+Move only owned contexts, not Browser's stream callbacks or desktop objects.
+Scheduling requests use a common bounded virtual-service scale. Charge
+residency on the queue owner's clock, excluding paused native brokers;
+never subtract samples from different CPUs. Cap one charge at four
+requests, bound sleeper credit and rotate equally eligible deadlines.
+Independent foreground roots can run in waves of four. Keep one executing
+thread per shared root until fault, grant and broker state can be owned
+concurrently. Capture CR2 on the CPU that took the fault.
+
+Use counted 4 KiB frames for service COW and a separate immutable zero page
+for v1 lazy mappings. Preserve the linear supervisor alias for checked
+ABI copies without reserving 512 MiB of contiguous RAM. Back it with
+reclaimable 64 KiB runs, reserve before publication and flush before
+reuse. Size the buddy trees from validated usable ranges, accounting for
+metadata and holes. This trades more expensive first touches for cheaper
+reservations and better behavior under memory pressure. Use
+fallible, bounded queues and defer copying asynchronous results until the
+requesting process supplies a valid destination. Preserve ext4's existing
+barrier and account authority; never inherit a device or file grant on fork.
+
+### Pulsar kernel: distribute whole buddy zones across frame banks
+
+The 32-vCPU stress workload hit the worker-join timeout. A controlled
+reproduction showed up to 31 pending frame tickets with the allocation
+count still advancing. One descheduled ticket owner delayed every CPU.
+Keep FIFO ordering within a bank, and keep the original fatal timeout:
+the BSP cannot safely reclaim unacknowledged mappings or borrowed jobs.
+
+Partition the metadata once, at whole-zone boundaries, before starting
+APs. Prefer the bank matching the logical slot, without reserving any
+RAM for a particular CPU. Try every bank on a miss, one lock at a time.
+The physical token identifies the bank even when the last reference is
+dropped elsewhere. Use an atomic free-page count to arbitrate competing
+extent claims without a second lock. A DMA ceiling miss must never
+suppress a subsequent unrestricted allocation. See the [reproduction
+and regression check](docs/overhaul-progress.md#frame-allocator-contention).
+
+### Pulsar kernel: limit remapping to qualified device paths
+
+Use built-in driver ownership with inventory snapshots, not callbacks
+under a registry lock. Enable legacy VT-d only with a covered emulated
+Q35 bus, a single usable segment-zero unit and supported DMA paths.
+Issue identity IOVAs per requester and page, flush non-coherent table
+updates and synchronously invalidate before reuse. An unsupported or
+firmware-owned topology cannot be assumed safe to take over. AMD IVRS
+describes a different device-table and command/event-queue interface;
+detect it and report no OS isolation until it has its own implementation.
+
+NVMe can issue two reads on different PRP pairs. Match by CID, retain DMA
+on uncertain completion, and serialize writes and flushes. Preserve journal
+order instead of treating command submission as a durability boundary.
+Guard cache fills against a newer generation while I/O was in progress.
+
+### Pulsar kernel: verify live mappings and preserve the clock ABI
+
+ELF permissions alone left writable direct aliases and low mappings in
+the Limine handoff. Keep the handoff root for AP startup and use a
+private four-level root with non-executable direct aliases, read-only
+text/rodata aliases and no low identity map. Inspect guest page tables
+through QMP. Use validated supervisor copies with WP and feature-gated
+SMEP/SMAP. Gate scalar fast returns by personality and CPU, not call
+number alone.
+
+Reserve the direct-load stack in the PVH image and put the test fault
+above the identity map. A fixed stack at 4 MiB and a probe in the 6–8 MiB
+leaf both overlapped the growing executable. Removing a live leaf before
+installing the IDT reset the VM. Test the direct entry independently of
+Limine and require the fault, readback, prompt and scheduler statistics.
+
+PIT mode 3 delivered about 200 ticks/s under the tested IOAPIC. Use
+mode 2 for the public 100 Hz tick and select the monotonic source
+independently. Mask idle AP timers. The BSP still wakes for input,
+deadlines and service work. Expose firmware design and nominal values
+separately from live thermal margin.
+
+### Pulsar kernel: keep failure reporting independent of ordinary locks
+
+Bound UART waits and pin each short BSP console record across preemption.
+Bulk output releases its pin between chunks. This keeps the heartbeat
+from splitting `kstats` without turning off timer IRQs. The fatal path
+uses a separate writer, numeric breadcrumbs and kernel-only stack frames;
+it never formats user data or calls the allocator, filesystem or driver
+queues. Optional VM retention uses a pre-provisioned two-slot journal.
+CRC and a final marker distinguish interrupted writes; they provide no
+authentication or guarantee of host power-loss durability.
+
+Use `virtio-scsi-pci` plus `scsi-cd` for the KVM/OVMF optical tests.
+Comparisons isolated intermittent ATAPI delays before kernel entry.
+Keep BIOS ATAPI, xHCI optical and native disk tests independent of the
+firmware transport. See the [measurements](docs/overhaul-progress.md#pulsar-kernel-checkpoints).
+
+### Pulsar kernel: select ATA write width from the host controller
+
+The installed ext4 overwrite test exposed a regression with `rep outsw`.
+Keeping the same command, 512-byte data phase, readiness checks and
+barriers, replacing only the transfer with individual `outw` instructions
+reduced the median by 19 ms on this KVM host. Reads still use `rep insw`.
+
+Default to 16-bit writes. Pack pairs of words into `outl` only for an
+unambiguous virtual PIIX3 primary channel with both PCI I/O and channel
+decode enabled. Select once during boot. A shell `pci` rescan cannot
+change the width or reprobe the crash journal. Do not infer the host port
+width from the drive, change controller timings or replay a failed write.
+The [QEMU IDE data port](https://github.com/qemu/qemu/blob/v11.1.0/hw/ide/core.c)
+and [PIIX capability distinctions](https://github.com/torvalds/linux/blob/v6.14/drivers/ata/ata_piix.c)
+were implementation references. No third-party code was incorporated.
+See the [installed I/O comparison](docs/overhaul-progress.md#installed-ext4-transactions).
+
+### Pulsar kernel: select one visible console at boot
+
+QEMU tracing of a warm `cat` showed more than 15,000 accesses to the
+legacy text aperture even though the desktop owned the display. Keep
+COM1 as the boot log and select VGA text only in the absence of a
+linear framebuffer. Cache that decision on the BSP before the first
+clear. Do not query the framebuffer lock from a diagnostic writer.
+Keep recovery output on its own renderer and raw serial-only diagnostics
+out of Terminal. The shell retrieves an owned file preview and releases
+the mount table before sanitizing or printing it. Verify the graphical
+result against `echo`, and read back actual VGA cells on direct PVH.
+
+### Rebirth core (historical): keep the v1 trap stack and user contexts on the BSP
 
 The existing syscall return path has one TSS/RSP0 and one saved kernel
 stack. Letting those contexts migrate would invalidate the desktop broker
@@ -96,6 +331,96 @@ records the upstream revisions, alternatives and tested limits.
 - **Status**: Active
 
 ## Filesystem Design Choices
+
+### Pulsar: gate native ext4 behind independent recovery evidence
+
+[WIP] Adapt the MIT `rust-fs-ext4` driver at `caf015b339a697936289c0b35eff540ea0c76a9b`
+in one `no_std` workspace crate. Use its standard ext4 metadata and JBD2
+encoding with native I/O, locks, CRC32C and runtime callbacks. Require an
+internal checksummed log and immediate checkpointing rather than direct
+home writes. Keep read-only inspection separate from exclusive recovery.
+Constrain account mounts by GPT bounds, expected UUID, trusted identity
+and verified inode ownership. Keep boot updates and package rollback
+separate from filesystem replay. Use the existing 192 MiB geometry, rebuild
+the test ESP at 141 MiB and place the 16 MiB system partition in GPT 6.
+Keep root-owned credentials and package sets off the user volumes. Retain
+dual receipt sectors so an interrupted inactive-bank write cannot select
+itself. Refuse migration of enrolled or populated stores until the transfer
+can preserve their trust and replay state. Preserve v5 until conversion and rollback
+can be verified without losing the source. See [source comparison and gates](docs/filesystem-overhaul-progress.md).
+
+The local Pulsar installer ISO pairs `installer-media,ext4-qualification`
+with `installed-system,ext4-qualification`. Keep ISO9660 and the FAT32
+ESP for boot compatibility. Ship zeroed ext4 slots so setup generates
+independent filesystem identities on each confirmed install. Preserve the
+previous v5 image by digest. This development build does not retire v5 or
+authorize production deployment.
+
+### Pulsar: Chromium OOBE on the native framebuffer (2026-12-20)
+
+Reviewed Chromium `109d80b848a8da0275b1a4d8fad79452007c76cc`
+(`chrome/browser/resources/chromeos/login`, `docs/login/oobe.md`) and
+platform2 `6a1b89b982c5a18a11775ebfd599992ac3fa0204` (`installer`).
+The Chromium BSD terms allow adaptation and redistribution alongside GPLv3
+Slint with the notices retained. Source snapshots are under `target/oobe/upstream`.
+Before replacing the previous wizard, the following boundaries were chosen:
+
+| Upstream | Decision and reason |
+|---|---|
+| Welcome, Network, OsInstall, LocalPasswordSetup, ThemeSelection | Compile the pinned HTML/TS subset offline. Preserve `for-step`, `initializeLoginScreen`, button handlers, `setUIStep`, `userActed`, localization keys and loading states. No guest JS parser. |
+| DisplayManager, MultiStepMixin, LoginScreenMixin | Port hide/show, event dispatch, step lookup, focus and reset to a single native window. Chromium WebUI bindings, Polymer, Mojo and the privileged `chrome.send` bridge do not exist on bare metal. The current Browser is a post-login client and cannot provide Ash or WebUI. |
+| Adaptive/loading dialogs, buttons, i18n, accessibility, transitions | Translate slots, orientation sizing, focus rings, language bindings and motion to Slint software rendering. Replace Lottie, Google art/fonts, ChromeVox, webviews and online catalogs with local assets, native controls and bounded plain text. |
+| NetworkSelectLogin, password and theme services | Replace CrosNetworkConfig, Gaia tokens and Ash PrefService with native driver status, Argon2id and Voryael preferences. Never dispatch unsupported enterprise, telemetry or Quick Start actions. |
+| platform2 chromeos-install / postinst | Retain partition, copy, verify and publish phases. Its Rust CLI uses nix, subprocesses, Linux devices, cgpt, vboot and ChromeOS partition slots. Those are incompatible with Limine and the native ext4 layout. Keep native GPT, FAT32 image, JBD2, device barriers and readback. |
+
+### Pulsar: SATA path for the native installer
+
+Reviewed Redox `drivers/storage/ahcid` (Cargo.toml and src/main.rs, 2026-12-20).
+Its daemon uses Redox syscalls, pcid, event queues and DiskScheme. No code
+import. Use the existing Voryael PCI BAR and DMA page APIs for a bounded
+AHCI 1.3.1 polling path, restricted to an Intel ICH9 AHCI function and
+port zero. Identify, 512-byte logical sectors, LBA48 DMA and FLUSH CACHE EXT
+are required. Never redirect a failed installed route to another disk.
+
+### Pulsar: deployment and enrollment have separate commit points
+
+The installer owns one offline, SHA-256-bound template. Blank-check and
+flush before writing a retry marker. A retry rechecks the full device,
+including expanded gaps, and permits only zeroes or the same routed payload.
+Remove retry authority before formatting: a partially formatted filesystem
+cannot be distinguished safely from newly added user data by a copy check.
+The installed kernel alone exchanges the pending account file for real
+credentials. An independent intent bridges JBD2 and the raw root locator;
+recovery can publish the prepared result but cannot grant a session.
+Use fixed-width disk selectors in both Limine entries. Offline QEMU trials
+reconstruct the controller from a bounded ESP copy, never arbitrary arguments
+from the boot menu. See [wire formats](INTERFACES.md).
+
+### Pulsar: bound system updates by review media capacity
+
+The installed kernel with the shared first-run renderer is about 15 MB.
+The old 8 MiB system limit rejected a real signed test candidate. Use the
+existing 32,768-sector medium minus sector zero for the complete signed
+bundle in the signer, downloader, host verifier and guest. Package sets
+remain bounded by their separate 480 KiB banks. No change to signed
+fields, replay policy, ticket location or on-disk layout is required.
+
+### Pulsar: expand installed ext4 storage without expanding the ISO
+
+Use the 192 MiB image as a template and support blank ATA targets through
+50 GiB. Keep the BIOS area and transaction sectors fixed. Shift the 141 MiB
+ESP and 16 MiB system partition together, preserving their internal offsets.
+Use whole MiB for the profile expansion, keeping the minimum second slot
+blank on single-account systems. The installer and login broker share the
+checked layout. The updater independently derives it and streams partition
+fingerprints. Keep the namespace audit at 8,192 inodes per volume by
+adjusting inode density rather than scaling the kernel heap with disk size.
+The installer sector limit and its error message derive from the ext4
+audit limit. At 50 GiB the block ownership map is at most 1,600 KiB.
+Up to 400 groups fit seven descriptor blocks per table and need at least
+one inode-table block (16 inodes) per group. The largest installed profile
+has 399 groups and 6,384 inodes. This stays within LBA28 and preserves
+the existing per-file limits and layout of previously installed disks.
 
 ### Rebirth storage: retain v5 and defer persistent snapshots
 
@@ -292,3 +617,27 @@ available for login, installer and recovery. Preserve the CPU scene on every
 backend. A fenced VirGL resource test is a separate capability from desktop
 acceleration. Intel plane inspection and the boot-gated offscreen BLT
 exercise use one exact device ID; neither enables physical modesetting.
+
+### Decision 24: retain native window ownership during desktop modernization
+
+Keep pure layout, motion, materials and style decoding in Voryael UI. Keep
+dispatch in the current compositor until userspace has an isolated graphical
+shell protocol. Preview only geometry and public app identity. Use bounded
+CPU filtering where no accelerated scene implementation exists. Preserve
+both existing installer isolation and the installed login gate.
+
+### Decision 25: Pulsar input, presentation and personalization
+
+Reuse modern PCI capability validation and split queues for one optional
+VirtIO multitouch device. Interpret slot/tracking reports in the no_std UI
+crate, with no mouse-to-touch inference. Keep credential entry separate.
+Use a persistent VirGL texture for optional final blits; keep the CPU scene
+authoritative for screenshots, fallback and reproducible pixel comparisons.
+Use exact backdrop comparison instead of a hash to prevent stale content.
+Cache only three bounded size classes and clear them on lock.
+
+Keep ZP v5/v6 readable. ZP v7 validates all indexed fields and bindings.
+Theme and icon exchange uses separate bounded data-only records; complex
+asset conversion stays in host tools. Keep existing application ABI and
+filesystem versions. Stage and verify ISO copies before replacing aliases,
+preserve differing builds by digest and guard published tags.

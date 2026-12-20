@@ -180,7 +180,7 @@ def verify(work, kernel):
     refused(ntfs, "volume=ntfs-ro")
     refused(altered(ext, "bad-groups.img", 1024 + 32, bytes(4)), "volume=ext4-ro")
     # In this 1 KiB-block image the first group descriptor is in block 2.
-    # Make the root's inline extent tree claim an unsupported depth.
+    # Treat a leaf as an index, so its first pointer is not a valid subtree.
     with ext.open("rb") as f:
         f.seek(1024 + 88)
         inode_size = int.from_bytes(f.read(2), "little")
@@ -200,8 +200,13 @@ def verify(work, kernel):
         f.write(b"\x02\x00")
     refused(ext, "volume=ext4-ro")
     run("mkfs.ext4", "-Fq", ext)
-    refused(ext, "volume=ext4-ro")
-    print("PASS: NTFS/ext4 reads, write denials, dirty, hibernation and journal refusals; malformed fixups, attributes, geometry and extents")
+    before = digest(ext)
+    with boot(iso, work, ext) as vm:
+        await_log(work, "[fs] mounted /ext4 ro")
+        vm.enter("ls /ext4")
+        await_log(work, "lost+found")
+    assert digest(ext) == before
+    print("PASS: NTFS/ext4 reads, clean journal inspection, write denials, dirty and hibernation refusals; malformed fixups, attributes, geometry and extents")
 
 
 if __name__ == "__main__":

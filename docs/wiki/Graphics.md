@@ -1,5 +1,9 @@
 # Graphics
 
+The [desktop guide](../desktop_manual.md) describes the two-panel layout,
+color editor, fonts, motion profiles and solid fallback. See the
+[preference contract](../desktop-style.md) for ZP9 and VT2.
+
 See [Display settings](Display-Settings.md) for live resolution switching in
 QEMU/VirtualBox, the Full HD boot default, custom modes and monitor
 refresh-rate limitations.
@@ -17,51 +21,58 @@ secondary VirtIO GPU. See [graphics controls](../../INTERFACES.md#graphics-contr
   on Bochs VBE adapters (QEMU standard VGA and VirtualBox VBE). Pitch and
   address come from the bootloader tag; the Bochs backend updates dimensions
   and pitch after a successful mode switch.
-- On the Limine path the kernel keeps Limine's page tables and HHDM rather than
-  replacing CR3 (see [Memory Management](Memory-Management.md)).
+- The kernel preserves the framebuffer mapping and HHDM offset in its private
+  supervisor root (see [Memory Management](Memory-Management.md)).
 
 ## Desktop
 
 The Afterglow desktop is a software compositing environment implemented in
 `kernel/src/wm.rs`.
 
-- **Compositor**: a layered landscape is generated once per display mode and cached.
-  Safe graphics uses a simple gradient. On each
-  redraw the wallpaper, every visible window, the taskbar, the Start menu and
-  the mouse cursor are composed into a full-screen RAM buffer (about 6 MiB at
-  1024×768×32 bpp), which is then blitted to the framebuffer in one pass. This
-  avoids the tearing and flicker of direct per-widget framebuffer drawing.
+- **Compositor**: the selected wallpaper is generated once per display mode
+  and cached. On a scene redraw the wallpaper, visible windows, dock, Start menu and
+  the mouse cursor are composed into RAM. The visible area of one 1024×768
+  32-bit surface occupies 3 MiB. The compositor reserves three surfaces up
+  to 3840×2160 and compares against retained pixels to submit changed spans.
+  Passive cursor movement uses a separate fast path. Fully covered windows
+  can be skipped if their shadows, corner cutouts and output clip permit.
+  Overview shows public application marks and geometry, including the
+  direction of a scrolled-out column. It never saves client thumbnails.
+- **Extended layout**: one firmware and one VirtIO output can share a
+  strip at the shorter logical height. The wider logical head hosts
+  horizontal panels and shell overlays, so control labels stay together
+  across a scale change. Snap previews use the head under the pointer.
+  See the [QEMU checks](../visual-overhaul-progress.md#advanced-afterglow--pulsar-working-tree).
 - **Dirty redraws**: a frame is only composed when something changed (input,
-  focus, window state, menu state, caret blink or clock minute) and never more
-   than 100 times per second. This is a software frame cap, not monitor Hz.
-- **Windows**: Terminal, System Monitor, Settings, About and Browser. Each has a title
+  focus, window state, menu state, caret blink or clock minute). The preset
+  schedules up to 30 or 60 frames per second, independently of monitor Hz.
+- **Windows**: Terminal, Explorer, Monitor, Settings, About, Control Center and Browser. Each has a title
   bar with a pictogram, minimise / maximise / close buttons, rounded
   corners, a drop shadow while floating, and a bottom-right resize grip.
   Clicking a window focuses and raises it; dragging the title bar moves it;
   dragging the grip resizes it within the screen bounds.
-- **Typography**: desktop labels and the installer use proportional DejaVu Sans;
+- **Typography**: desktop labels use proportional DejaVu Sans;
   Terminal and recovery keep fixed-width text. Run `python3 tools/generate_ui_art.py`
-  with Pillow and DejaVu Sans installed to regenerate the embedded glyph and icon masks.
-- **Taskbar**: a centred Start button and pinned app icons with
+  with Pillow, rsvg-convert and DejaVu Sans installed to regenerate the glyphs,
+  icons and Bibata Modern Classic pointer.
+- **Dock**: a configurable four-edge panel with Launchpad, pinned and running apps,
   running/focused indicators and hover feedback, a link-status indicator, and
   a real-time clock read from CMOS. The clock asks for a repaint when the
   minute changes, so it advances without input.
-- **Start menu**: click Start or press **F1**. It has a search field, app
-  tiles, keyboard navigation (arrows, Enter, Esc) and mouse selection. Typing
-  filters the list; clicking outside the panel closes it.
-- **Settings**: four accent swatches change the accent colour live — window
-  accents, Start button, taskbar indicators, headings and the terminal caret.
+- **Launchpad**: click the Voryael mark or tap **Super**. Type to filter and
+  use arrows and Enter to launch. Right-click a tile or use Insert to change
+  its pin. Escape or a click outside the panel closes it.
+- **Settings**: Ctrl+F searches page names and related terms. Four swatches
+  set an accent seed. Super+P opens the full palette and panel editor.
 
 The verbose boot log is suppressed on screen: `boot_complete()` switches to
 the compositor only after all subsystems are ready, so the screen opens on a
 clean desktop instead of debug spam. Full logs still go to COM1 serial.
 
-Two other full-screen surfaces are drawn: the boot splash during
-initialisation (see [Boot Process](Boot-Process.md)) and the installer's
-Slint interface on the installation ISO. In Eclipse the installer occupies
-the whole machine and renders through Slint's software renderer; the
-installed desktop has no wizard and shows read-only **Disks** information.
-See the [installer guide](../eclipse-installer.md).
+The boot splash (see [Boot Process](Boot-Process.md)), standalone installer,
+installed first run and authentication run outside the ordinary desktop
+scene. Installer and first run use the [Slint software backend](../../installer/slint/README.md).
+The installed desktop has a separate read-only **Disks** view.
 
 ## Mouse
 
@@ -74,7 +85,9 @@ See the [installer guide](../eclipse-installer.md).
   polled from the shell loop. Reports provide the same three buttons and X/Y
   deltas. PCI config space disables PS/2 legacy routing so HID reports reach the
   driver.
-- Both devices feed one shared queue (128 entries). The cursor is clamped to the
+- xHCI also accepts boot HID, including tested detach and reattach. Device
+  interrupts are acknowledged separately from report processing.
+- These devices feed one shared queue (128 entries). The cursor is clamped to the
   screen and drawn by the compositor; the shell loop drains the queue, so
   neither the PS/2 interrupt handler nor USB polling draws.
 - The System Monitor shows the active source (`USB HID, 3-button`,
@@ -90,9 +103,9 @@ window:
   scaling is applied.
 - Glyph coverage is alpha-blended over the composited background, so edges stay
   smooth on the wallpaper, window backgrounds and menus.
-- A shadow text buffer of up to 100 columns × 40 rows. The visible console size
-  is recomputed from the Terminal window's content area (73×21 at the default
-  window size), so resizing the window changes the number of columns and rows.
+- Up to four shell tabs each have a 100×40 shadow buffer, 480 scrollback
+  rows, a cursor, input draft and history. Window size determines the
+  visible grid. Background tabs do not run commands or paint.
 - The compositor repaints the window background every frame, so glyphs need no
   per-cell clear and characters do not ghost or overlap.
 - When the cursor passes the last visible row, the shadow buffer scrolls up by
@@ -124,7 +137,35 @@ See [Troubleshooting](Troubleshooting.md) for display problems.
   Physical Intel modesetting is not supported. Window snapping, tiling
   and animations are supported. Alt+Tab cycles open windows;
   Alt+Shift+Tab reverses direction.
-- Mouse input works over PS/2 and USB HID. USB keyboard, mouse and root-port
-  hotplug support require UHCI; EHCI/xHCI are not supported.
+- Mouse input works over PS/2 and USB HID. See the [xHCI tests](../overhaul-progress.md#stage-xhci-and-nvme).
+  Desktop contact gestures require a compatible VirtIO multitouch device.
 - The graphical desktop needs a Limine-provided linear framebuffer. QEMU's
   direct PVH/multiboot load has none and stays on the text shell.
+
+### Development compositor
+
+Settings → System and Monitor report CPU composition with the active
+presentation path. A two-pass box blur runs on 4×4 area averages inside
+the clipped backdrop. Three size classes retain scratch (up to 512 KiB
+per class) and exact input/output pixels. Ultra interpolates the filter
+field. Lock clears cached scene samples. Oversize regions and scratch allocation failure use opaque
+panels. Liquid Glass offsets samples within the clipped backdrop for subtle
+software refraction. Economy, high contrast and safe graphics disable filtering.
+There is no VSync guarantee or hardware scene renderer. See [measurements](../visual-overhaul-progress.md).
+
+On `virtio-gpu-gl-pci`, `gpu blit` after `gpu on` uses an independent
+VirGL context, dirty texture upload, fenced nearest-neighbor blit and flush.
+`gpu verify` compares five 32×32 tiles read back from the output texture.
+`gpu status` reports the blit count. `gpu 2d` returns to CPU expansion;
+`gpu off` restores firmware. This is optional GPU presentation of CPU
+frames, including transitions. It does not accelerate the blur kernel.
+
+## Pulsar dock
+
+The [native dock](../desktop_manual.md#dock) can follow the shell display
+or target the left or right logical head. One instance is painted at a time.
+Window reservations are stable during magnification and auto-hide. The
+detached workspace selector is shown when there is room. Blur, refraction
+and reflections are software effects. VirtIO/VirGL presentation does not
+provide a general GPU glass shader or hardware VSync.
+See the [QEMU captures and measurements](../visual-overhaul-progress.md#pulsar-native-dock).

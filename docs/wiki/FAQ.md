@@ -2,8 +2,8 @@
 
 ## Is Voryael based on Linux?
 
-No. It is an independent x86_64 OS with a custom monolithic Rust kernel, its own
-filesystem (Voryael FS), and its own framebuffer desktop. A Linux compatibility
+No. It is an independent x86_64 OS with a custom monolithic Rust kernel,
+native filesystem drivers including ext4/JBD2, and its own framebuffer desktop. A Linux compatibility
 layer is not implemented and is out of scope. See
 [Architecture](Architecture.md).
 
@@ -38,22 +38,21 @@ rebuild with `VORYAEL_FB_FLIP=xy ./build_iso.sh`. See
 
 ## Does networking work?
 
-Yes. The [Browser](../browser-port.md) fetched HTTP and certificate-validated
-HTTPS pages using the guest e1000 NIC in QEMU. The transport supports IPv4.
+Yes. Use **VirtIO-Net** with NAT in a Pulsar VM, even if the host uses
+Wi-Fi. The [Browser](../browser-port.md) fetched HTTP and certificate-validated
+HTTPS over VirtIO-Net, E1000 and E1000e in QEMU. The [Intel station
+driver](../wifi.md) still needs physical radio testing.
 
 ## Do USB devices work?
 
-Partially. The UHCI host controller is initialised and a USB HID boot-protocol
-mouse is supported: the driver resets the port, enumerates the device through
-control transfers, selects the boot protocol, and polls its interrupt endpoint
-from the shell loop. It moves the cursor and clicks like the PS/2 mouse.
-UHCI also supports keyboard input and root-port hotplug. EHCI and xHCI
-are not supported. See [Drivers](Drivers.md).
+UHCI and xHCI support boot-protocol keyboards and mice. QEMU xHCI
+checks include unplug/replug, a hub keyboard and bulk-only storage
+including an optical disc. EHCI is unsupported. See [Drivers](Drivers.md).
 
 ## Do the mouse and window manager work?
 
 Yes on the Limine BIOS, UEFI and ISO boot paths. The desktop is a software
-compositor: a PS/2 mouse on IRQ12 or a USB HID boot-protocol mouse on UHCI
+compositor: a PS/2 mouse on IRQ12 or a USB HID boot-protocol mouse on UHCI or xHCI
 moves the cursor, and windows can be focused, dragged, resized, minimised,
 maximised, restored and closed. Both devices share one event queue, and the
 System Monitor shows the active source. The Start menu opens with **F1** or a
@@ -75,8 +74,9 @@ There is a window manager, but it is CPU-drawn, not GPU-accelerated. See
 
 ## What is the current test status?
 
-The locked workspace build passed, as did all 61 workspace tests for the
-v0.6.0 development tree. The installer ISO completes a BIOS and UEFI disk
+See the [Pulsar kernel matrix](../overhaul-progress.md#pulsar-kernel-checkpoints)
+for current development results. The locked workspace build passed, as did all 61 workspace tests for the
+v0.6.0 Eclipse release. The installer ISO completes a BIOS and UEFI disk
 install and the installed disk boots to the login prompt; the Live image
 reaches the graphical desktop. See
 [Status](Status.md) and [Release Notes](Release-Notes.md).

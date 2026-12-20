@@ -3,10 +3,11 @@
 use crate::diagnostics;
 use crate::io::{inb, outb};
 use crate::{keyboard, timer};
+pub(crate) mod ioapic;
 
 /// Register state pushed by the assembly stubs before calling the Rust handler.
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct InterruptFrame {
     pub rax: u64,
     pub rbx: u64,
@@ -43,7 +44,7 @@ pub struct IdtEntry {
 }
 
 impl IdtEntry {
-    /// Build an interrupt gate. Flags are the low byte of `ist_flags`.
+    /// Build an interrupt gate. Flags are the high byte of `ist_flags`.
     const fn new(offset: u64, selector: u16, flags: u8) -> Self {
         IdtEntry {
             offset_low: offset as u16,
@@ -63,8 +64,10 @@ struct Idtr {
     base: u64,
 }
 
-/// Global IDT.
+/// Boot IDT, immutable after publication. APs load private copies.
 pub static mut IDT: [IdtEntry; 256] = [IdtEntry::new(0, 0, 0); 256];
+static mut AP_IDTS: [[IdtEntry; 256]; crate::cpu::LIMIT - 1] =
+    [[IdtEntry::new(0, 0, 0); 256]; crate::cpu::LIMIT - 1];
 
 extern "C" {
     fn isr0();
@@ -118,6 +121,7 @@ extern "C" {
     fn isr240();
     fn isr80();
     fn isr81();
+    fn isr82();
     fn isr241();
     fn isr242();
     fn isr255();
@@ -144,18 +148,21 @@ pub fn init() {
         }
 
         let selector = if crate::limine::is_active() {
-            crate::limine::code_selector()
+            8 // CPU-local GDT kernel code selector
         } else {
             LEGACY_CODE_SELECTOR
         };
         for (vector, handler) in ISRS.iter().enumerate() {
             IDT[vector] = IdtEntry::new(*handler as usize as u64, selector, GATE_FLAGS);
         }
+        if crate::limine::is_active() {
+            IDT[8].ist_flags |= 1; // private emergency stack in this CPU's TSS
+        }
         for (vector, handler) in [(240, isr240 as unsafe extern "C" fn()), (241, isr241),
-                                   (242, isr242), (255, isr255), (80,isr80), (81,isr81)] {
+                                   (242, isr242), (255, isr255), (80,isr80), (81,isr81), (82,isr82)] {
             IDT[vector] = IdtEntry::new(handler as usize as u64, selector, GATE_FLAGS);
         }
-        load_idt();
+        load_idt(0);
 
         init_pic();
     }
@@ -163,11 +170,17 @@ pub fn init() {
     diagnostics::debug("IDT and PIC initialized");
 }
 
-/// All APs install a private GDTR with the same kernel code selector before
-/// loading this immutable IDT; only the BSP handles legacy PIC interrupts.
-pub(crate) unsafe fn load_idt() {
+/// Load after installing this core's GDT, before enabling interrupts. Each
+/// AP owns a unique index and copies the published boot table exactly once.
+pub(crate) unsafe fn load_idt(index: usize) {
+    let mut base = core::ptr::addr_of!(IDT);
+    if index != 0 {
+        let dst = core::ptr::addr_of_mut!(AP_IDTS[index - 1]);
+        dst.copy_from_nonoverlapping(base, 1);
+        base = dst;
+    }
     let idtr = Idtr { limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
-                      base: core::ptr::addr_of!(IDT) as u64 };
+                      base: base as u64 };
     core::arch::asm!("lidt [{}]", in(reg) &idtr, options(nostack));
 }
 
@@ -219,6 +232,7 @@ where
 #[no_mangle]
 pub extern "C" fn rust_interrupt_handler(frame: &mut InterruptFrame) {
     crate::crash::stop_if_fatal();
+    if frame.vector >= 32 { diagnostics::trace::count(diagnostics::trace::Counter::Irq); }
     match frame.vector {
         14 => page_fault(frame),
         0..=31 => crate::crash::exception(frame),
@@ -226,7 +240,7 @@ pub extern "C" fn rust_interrupt_handler(frame: &mut InterruptFrame) {
         33 => keyboard::irq(),
         44 => crate::mouse::irq(),
         240..=242 => crate::smp::irq(frame.vector),
-        80 | 81 => {
+        80..=82 => {
             DEVICE_IRQS[(frame.vector-80) as usize].fetch_add(1,core::sync::atomic::Ordering::Relaxed);
             crate::smp::device_eoi();
         }
@@ -235,9 +249,21 @@ pub extern "C" fn rust_interrupt_handler(frame: &mut InterruptFrame) {
     }
 
     if (32..48).contains(&frame.vector) {
+        eoi(frame.vector);
+        if frame.vector == 32 && frame.cs & 3 == 0 {
+            crate::task::preempt();
+        }
+    }
+}
+
+/// Acknowledge the active legacy interrupt route, including PIT user traps.
+pub(crate) fn eoi(vector: u64) {
+    if ioapic::active() {
+        crate::smp::device_eoi();
+    } else {
         unsafe {
             // Acknowledge the slave first when the IRQ came through it.
-            if frame.vector >= 40 {
+            if vector >= 40 {
                 outb(0xA0, 0x20);
             }
             outb(0x20, 0x20);
@@ -245,11 +271,11 @@ pub extern "C" fn rust_interrupt_handler(frame: &mut InterruptFrame) {
     }
 }
 
-pub(crate) static DEVICE_IRQS:[core::sync::atomic::AtomicUsize;2]=
-    [const {core::sync::atomic::AtomicUsize::new(0)};2];
+pub(crate) static DEVICE_IRQS:[core::sync::atomic::AtomicUsize;3]=
+    [const {core::sync::atomic::AtomicUsize::new(0)};3];
 
 /// Hardware pushes the user stack and SS after RFLAGS on a privilege change.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct UserFrame {
     pub regs: InterruptFrame,
@@ -258,8 +284,18 @@ pub struct UserFrame {
 }
 
 #[no_mangle]
-pub extern "C" fn rust_user_interrupt_handler(frame: &mut UserFrame, _fx: &mut [u8;512]) {
+pub extern "C" fn rust_user_interrupt_handler(frame: &mut UserFrame, _fx: &mut crate::cpu::State) {
     crate::crash::stop_if_fatal();
+    use diagnostics::trace::{count, record, Counter, Event};
+    match frame.regs.vector {
+        256 => count(Counter::Syscall),
+        32 | 242 => count(Counter::Irq),
+        v @ 0..=31 => {
+            count(Counter::Fault);
+            if v != 14 || frame.regs.error_code & !7 != 0 { record(Event::Fault, v as u16); }
+        }
+        _ => {}
+    }
     if crate::native::trap(frame, _fx) {
         return;
     }

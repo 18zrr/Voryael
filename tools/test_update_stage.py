@@ -21,7 +21,7 @@ from unittest.mock import patch
 import system_update
 from system_update import ROOT, digest
 from test_desktop_polish import Desktop, boot
-from test_installer import wait
+from test_installer import FIRST_PASSWORD, SECOND_PASSWORD, wait
 from test_servo_desktop import expect_page
 
 
@@ -51,12 +51,22 @@ def account_and_profiles(image):
         f.seek(2048 * 512)
         account = f.read(512)
         f.seek(4096 * 512)
-        return (account, hashlib.sha256(f.read(32 << 20)).digest())
+        # Cover both slots up to the shifted ESP, including an unused slot.
+        extra = system_update.extra_bytes(image.stat().st_size)
+        profiles = hashlib.sha256()
+        for _ in range(32 + (extra >> 20)):
+            chunk = f.read(1 << 20)
+            assert len(chunk) == 1 << 20
+            profiles.update(chunk)
+        return (account, profiles.digest())
+
+
+FIXTURE_PASSWORDS = ("firsttestpassword", "secondtestpassword")
 
 
 def login(vm, w, first=True):
     vm.enter("alice" if first else "blair")
-    vm.enter("firsttestpassword" if first else "secondtestpassword")
+    vm.enter(FIXTURE_PASSWORDS[0 if first else 1])
     wait(w, "voryael> ", timeout=25)
 
 
@@ -174,6 +184,7 @@ def exercise(w, old, firmware="bios"):
     disk = w / "disk.img"
     shutil.copyfile(old, disk)
     manager = [sys.executable, ROOT / "tools/system_update.py", disk]
+    ext4 = account_and_profiles(old)[0][:8] == b"VROOTEXT"
     root = sign("keygen", w / "root")
     expiry = int(time.time()) + 365 * 86400
     for role, epoch in [("system", 1), ("packages", 1), ("rotated", 2)]:
@@ -194,7 +205,7 @@ def exercise(w, old, firmware="bios"):
         "image-limine",
         f"BUILD_DIR={w}/obj",
         f"LIMINE_IMAGE={w}/system.bin",
-        "CARGO_BUILD_FLAGS=--locked --features installed-system",
+        "CARGO_BUILD_FLAGS=--locked --features installed-system" + (",ext4-qualification" if ext4 else ""),
         env=dict(os.environ, VORYAEL_UPDATE_ROOT=root),
     )
     notices = w / "accounts.zip"
@@ -321,10 +332,15 @@ def exercise(w, old, firmware="bios"):
     with installed(disk, w, two) as vm:
         vm.enter("cat /packages/manual/notes")
         wait(w, "first verified file")
+        start = time.monotonic()
         vm.enter("pkg usb")
         wait(w, "staged readback verified", timeout=40)
+        staged = time.monotonic()
         vm.enter("pkg commit")
         wait(w, "Committed package set 2")
+        print("Package set 2 (bytes, stage seconds, commit seconds, including keyboard):",
+              (w / "set2.vup").stat().st_size, round(staged-start, 3),
+              round(time.monotonic()-staged, 3), flush=True)
         vm.enter("pkg list")
         wait(w, "manual v2")
         assert "guide v1" not in (w / "serial").read_text()
@@ -334,6 +350,9 @@ def exercise(w, old, firmware="bios"):
         wait(w, "Stale sequence or signing epoch")
         vm.enter("pkg read manual/notes")
         wait(w, "second verified file", timeout=10)
+        if ext4:
+            vm.enter("logout")
+            wait(w, "Voryael Login", 2)
     with installed(disk, w, one, False) as vm:
         vm.enter("pkg usb")
         wait(w, "First installed account required")
@@ -341,6 +360,22 @@ def exercise(w, old, firmware="bios"):
         wait(w, "cat: File not found")
         vm.enter("browser")
         expect_page(vm, (25, 32, 51))
+        if ext4:
+            vm.keys("meta_l-ret")
+            vm.enter("logout")
+            wait(w, "Voryael Login", 2)
+    if ext4:
+        root_image = w / "packages.ext4"
+        with disk.open("rb") as f:
+            f.seek(2048 * 512)
+            system_update.read_root(f, f.read(512), root_image)
+            f.seek(2050 * 512)
+            assert f.read(1920 * 512) == bytes(1920 * 512)
+        for seq, bank in [(1, "b"), (2, "a")]:
+            payload = subprocess.check_output(
+                ["debugfs", "-R", f"cat /var/packages/{bank}.vup", root_image])
+            assert payload == (w / f"set{seq}.vup").read_bytes()
+        print("PASS: both signed sets on ext4, raw payload banks unused", flush=True)
     print(
         "PASS: two-account isolation, Browser, offline install/update/removal, key rotation, interrupted bank writes",
         flush=True,
@@ -402,7 +437,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("old_fixture", type=Path)
     parser.add_argument("--firmware", choices=("bios", "uefi"), default="bios")
+    parser.add_argument("--oobe-fixture", action="store_true",
+                        help="use the new installer test accounts instead of the legacy migration fixture")
     a = parser.parse_args()
+    if a.oobe_fixture:
+        FIXTURE_PASSWORDS = (FIRST_PASSWORD, SECOND_PASSWORD)
     if not a.old_fixture.is_file():
         parser.error("regular file required")
     with tempfile.TemporaryDirectory() as tmp:

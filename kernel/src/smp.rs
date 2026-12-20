@@ -1,4 +1,4 @@
-//! Limine starts APs; private kernel workers never enter the BSP-only app ABI.
+//! Limine AP startup, preemptible workers and scoped address-space handoff.
 use crate::{acpi::madt, diagnostics as log, interrupt, limine, paging::Frame, timer};
 use core::{
     arch::asm,
@@ -7,14 +7,20 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*},
 };
 mod window;
+mod work;
+#[cfg(feature = "native-run")]
+pub(crate) use work::{scoped, quantum};
+pub(crate) use work::peak;
 
-const LIMIT: usize = 8;
+const LIMIT: usize = crate::cpu::LIMIT;
 const ITERATIONS: usize = 256;
 const WAKE: u32 = 240;
 const FLUSH: u32 = 241;
 const TIMER: u32 = 242;
 
+#[repr(align(64))]
 struct Cpu {
+    queue: crate::sync::SpinLock<crate::scheduler::Queue<2>>,
     id: AtomicU32,
     online: AtomicBool,
     current: AtomicUsize,
@@ -28,6 +34,7 @@ struct Cpu {
 
 static CPUS: [Cpu; LIMIT] = [const {
     Cpu {
+        queue: crate::sync::SpinLock::new(crate::scheduler::Queue::new()),
         id: AtomicU32::new(u32::MAX),
         online: AtomicBool::new(false),
         current: AtomicUsize::new(0),
@@ -41,8 +48,14 @@ static CPUS: [Cpu; LIMIT] = [const {
 }; LIMIT];
 static X2: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
+// Logical slots are assigned densely at boot, with no CPU hotplug. Publish
+// the complete set once instead of reading every AP's busy cache line on
+// each broker handoff. The fallback always has CPU zero.
+static ONLINE: AtomicU32 = AtomicU32::new(1);
 static ROUND: AtomicUsize = AtomicUsize::new(0);
 static INVALIDATION: AtomicUsize = AtomicUsize::new(0);
+static FIRST: AtomicUsize = AtomicUsize::new(0);
+static PAGES: AtomicUsize = AtomicUsize::new(0);
 static CLEAR_BASE: AtomicUsize = AtomicUsize::new(0);
 static CLEAR_END: AtomicUsize = AtomicUsize::new(0);
 static NEXT_PAGE: AtomicUsize = AtomicUsize::new(0);
@@ -102,7 +115,7 @@ fn local_id() -> u32 {
         id >> 24
     }
 }
-fn slot() -> usize {
+fn startup_slot() -> usize {
     let id = local_id();
     CPUS.iter()
         .position(|c| c.id.load(Acquire) == id)
@@ -170,6 +183,7 @@ pub fn init(mode: limine::BootMode) {
     {
         return;
     }
+    log::serial_puts(if mp.flags & 1 != 0 { "[cpu] x2APIC\n" } else { "[cpu] xAPIC\n" });
     CPUS[0].id.store(mp.bsp, Release);
     CPUS[0].online.store(true, Release);
     let mut next = 1;
@@ -204,7 +218,9 @@ pub fn init(mode: limine::BootMode) {
         }
         next += 1;
     }
+    ONLINE.store(((1u64 << next) - 1) as u32, Release);
     READY.store(true, Release);
+    interrupt::ioapic::init(&topology);
     log::serial_puts("[smp] online=");
     log::serial_put_dec(next as u64);
     log::serial_puts("\n");
@@ -212,20 +228,23 @@ pub fn init(mode: limine::BootMode) {
 
 #[no_mangle]
 extern "C" fn worker_start() -> ! {
+    let slot = startup_slot();
     unsafe {
-        interrupt::load_idt();
+        crate::cpu::install(slot);
+        interrupt::load_idt(slot);
     }
     write(0xf0, 0x100 | 255);
     write(0x80, 0);
     write(0x350, 1 << 16); // PIC ExtINT stays on the boot processor.
     write(0x320, 1 << 16 | TIMER);
     write(0x3e0, 3); // divide local APIC timer by 16
-    CPUS[slot()].online.store(true, Release);
+    CPUS[slot].online.store(true, Release);
+    log::trace::record(log::trace::Event::Online, slot as u16);
     worker_loop()
 }
 
 extern "C" fn worker_loop() -> ! {
-    let cpu = &CPUS[slot()];
+    let cpu = &CPUS[crate::cpu::slot()];
     let lane = cpu.current.load(Relaxed);
     loop {
         interrupt::disable_interrupts();
@@ -233,6 +252,7 @@ extern "C" fn worker_loop() -> ! {
         if cpu.done[lane].load(Relaxed) == round {
             if cpu.done[1 - lane].load(Relaxed) == round {
                 write(0x320, 1 << 16 | TIMER);
+                if work::take() { continue; }
             }
             unsafe {
                 asm!("sti", "hlt", options(nostack));
@@ -261,16 +281,21 @@ extern "C" fn worker_loop() -> ! {
 }
 
 pub fn irq(vector: u64) {
-    let cpu = &CPUS[slot()];
+    let cpu = &CPUS[crate::cpu::slot()];
     if vector == u64::from(FLUSH) {
         let ticket = INVALIDATION.load(Acquire);
-        window::flush();
+        invalidate_local(FIRST.load(Relaxed), PAGES.load(Relaxed));
         cpu.flushed.store(ticket, Release);
     }
     write(0xb0, 0); // EOI before switching away from this interrupt stack.
-    if vector == u64::from(TIMER) {
+    if vector == u64::from(TIMER) && !crate::cpu::pinned() {
         let lane = cpu.current.load(Relaxed);
-        if cpu.done[1 - lane].load(Relaxed) != ROUND.load(Acquire) {
+        let round = ROUND.load(Acquire);
+        let mask = u32::from(cpu.done[0].load(Relaxed) != round)
+            | (u32::from(cpu.done[1].load(Relaxed) != round) << 1);
+        let next = cpu.queue.lock().pick(lane, mask);
+        if next == Some(1 - lane) {
+            log::trace::count(log::trace::Counter::Switch);
             cpu.current.store(1 - lane, Relaxed);
             cpu.switches.fetch_add(1, Relaxed);
             unsafe {
@@ -301,15 +326,27 @@ fn aps() -> impl Iterator<Item = &'static Cpu> {
     CPUS[1..].iter().filter(|c| c.online.load(Acquire))
 }
 
+/// Logical indices, not APIC IDs. CPU zero exists even on the PIC fallback.
+pub(crate) fn online_mask() -> u32 {
+    ONLINE.load(Acquire)
+}
+
+pub(crate) fn affinity(requested: u64) -> Result<u32, i64> {
+    let allowed = u32::try_from(requested).map_err(|_| -22i64)? & online_mask();
+    if allowed == 0 { Err(-22) } else { Ok(allowed) }
+}
+
 fn clear_pages() {
     let end = CLEAR_END.load(Relaxed);
     loop {
-        let address = NEXT_PAGE.fetch_add(4096, Relaxed);
+        // Claim a cache-friendly group of pages per atomic operation.
+        const CHUNK: usize = 8 * 4096;
+        let address = NEXT_PAGE.fetch_add(CHUNK, Relaxed);
         if address >= end {
             return;
         }
         unsafe {
-            (address as *mut u8).write_bytes(0, 4096);
+            (address as *mut u8).write_bytes(0, CHUNK.min(end - address));
         }
     }
 }
@@ -327,7 +364,7 @@ fn join(round: usize) {
     }
 }
 
-/// Clear exclusively owned, page-aligned backing through its HHDM alias.
+/// Clear exclusively owned, page-aligned backing through a shared kernel alias.
 /// The BSP is the only submitter. No AP retains the address after join.
 pub(crate) unsafe fn zero_pages(base: usize, len: usize) {
     if !READY.load(Acquire) || !interrupt::interrupts_enabled() || aps().next().is_none() {
@@ -335,6 +372,7 @@ pub(crate) unsafe fn zero_pages(base: usize, len: usize) {
         return;
     }
     debug_assert!(base.is_multiple_of(4096) && len.is_multiple_of(4096));
+    let _submitter = crate::cpu::Pin::new();
     CLEAR_BASE.store(base, Relaxed);
     CLEAR_END.store(base + len, Relaxed);
     NEXT_PAGE.store(base, Relaxed);
@@ -347,6 +385,26 @@ pub(crate) unsafe fn zero_pages(base: usize, len: usize) {
 
 fn remap(frame: Option<&Frame>) {
     window::scratch(frame.map(Frame::physical));
+    invalidate_shared(window::SCRATCH, 1);
+}
+
+fn invalidate_local(first: usize, pages: usize) {
+    for i in 0..pages {
+        unsafe { asm!("invlpg [{}]", in(reg) first + i * 4096, options(nostack)) }
+    }
+}
+
+/// The BSP owns shared kernel page-table edits. Publish the entire range
+/// before issuing IPIs. No caller may release old frames until we return.
+pub(crate) fn invalidate_shared(first: usize, pages: usize) {
+    log::trace::record(log::trace::Event::Shootdown, pages.min(65535) as u16);
+    assert!(first.is_multiple_of(4096) && pages != 0 && pages <= 512);
+    assert!(first.checked_add(pages * 4096 - 1).is_some());
+    assert!(crate::cpu::slot() == 0 && interrupt::interrupts_enabled());
+    let _submitter = crate::cpu::Pin::new();
+    invalidate_local(first, pages);
+    FIRST.store(first, Relaxed);
+    PAGES.store(pages, Relaxed);
     let ticket = INVALIDATION.fetch_add(1, AcqRel) + 1;
     for cpu in aps() {
         send(cpu.id.load(Relaxed), FLUSH);
@@ -359,6 +417,7 @@ fn remap(frame: Option<&Frame>) {
 /// Run only on the BSP, with IRQs enabled, from boot or the terminal. The
 /// old frame stays owned until every online AP has acknowledged INVLPG.
 pub fn exercise() {
+    let _submitter = crate::cpu::Pin::new();
     if !READY.load(Acquire) {
         log::serial_puts("[smp] worker window unavailable\n");
         return;

@@ -4,6 +4,8 @@ Desktop
   Super (Windows key): toggle Start. Super+Space: Voryael Search.
   F1: Start, or shortcut help in Explorer and Monitor.
   Shift+F1: Start from any app. F3: Control Center.
+  F6: dock. Arrows: move, Ctrl+arrows: reorder pins.
+  Dock: Enter activates, Space opens actions, Esc cancels.
   F10: save screenshot. F12: rotate display.
   Alt+Tab / Alt+Shift+Tab: next / previous window.
   Ctrl+Alt+Left / Right: snap window. Ctrl+Alt+Down: restore.
@@ -13,10 +15,16 @@ Desktop
 Menus, Search and dialogs
   Type to search; Backspace erases. Arrows select; Enter opens.
   Start: Tab / Shift+Tab cycle focus, including session actions.
+  Start: Page Up / Down changes categories.
+  Start: Insert toggles a pin on the selected app.
+  Control Center: C opens calendar; Left / Right month; Home today.
+  Notification history: Tab to a row; Enter opens, Delete dismisses.
   Esc dismisses menus and Search. F1 / Esc closes shortcut help.
   Session and clear-history confirmations: Y confirms; N / Esc cancels.
 
 Terminal
+  Ctrl+Shift+T / W: new / close shell tab (up to four).
+  Ctrl+Tab / Ctrl+Shift+Tab: next / previous shell tab.
   Enter: run command. Backspace: erase. Up / Down: command history.
   Ctrl+C: cancel input. Ctrl+L: clear screen.
   Ctrl+Shift+C: copy input. Ctrl+V: paste first clipboard line.
@@ -31,6 +39,7 @@ Explorer
   Ctrl+Tab / Ctrl+Shift+Tab: next / previous tab.
   Space: toggle mark. Ctrl+A: mark files. Ctrl+Shift+A: unmark all.
   Ctrl+C / Ctrl+X / Ctrl+V: copy / cut / paste entries.
+  Esc during transfer: stop before the next entry. Ctrl+V retries.
   N / D: new file / folder. C: copy under a new name.
   E: edit. V: preview. P: properties. Enter / Esc: leave properties.
   Delete: ask to delete. Enter: confirm. Esc: cancel.
@@ -62,11 +71,23 @@ Settings
   Display size field: type WIDTHxHEIGHT; Backspace erases,
   Enter applies, Esc cancels.
 
-Installer
-  Up / Down: select. Enter: continue or confirm. Backspace: go back.
-  Esc / Q: exit installer.
+Installer and first run
+  Tab / arrows: move focus. Enter: select. Esc: go back.
+  1-6: choose a row outside text fields. Backspace: delete a character.
+  Type ERASE at final disk review, then Enter. Start accounts on first boot.
 
-Dynamic tiling (session only)
+Scrollable layout and workspaces
   Ctrl+Alt+T: toggle per-output tiling and restore original window bounds.
   Ctrl+Alt+F: float or re-tile the focused window; Alt+Tab: cycle focus.
   Terminal: tile gap N (0..48 logical pixels).
+  Super+Left/Right: focus column. Add Shift to swap.
+  Super+Up/Down: focus stack member. Shift+Super+Down: join previous column.
+  Shift+Super+Up: detach to end. Super+-/=: width. Super+W: full width.
+  Super+V: float in strip. Super+F: fullscreen. Super+Enter: shell terminal.
+  Super+Page Up/Down: switch workspace. Add Shift to send focused window.
+  Super+Tab (or configured Super+O/G): overview. Arrows, Enter, Delete, Esc.
+  Super+P: appearance and panel preview. Esc cancels. Tab selects, Enter cycles.
+  PgUp/PgDn: editor pages. Themes: Ctrl+E exports current icons.
+  Super+T: toggle pin. Super+C: center a floating window.
+  Search: Ctrl+H toggles session history; PgUp recalls. Settings: Ctrl+F searches.
+  Installed only: Super+L locks. F2 toggles password visibility.

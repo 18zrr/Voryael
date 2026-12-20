@@ -37,6 +37,7 @@ SECTIONS
     } :text
 
     .data : ALIGN(4096) {
+        __data_start = .;
         *(.data .data.*)
     } :text
 

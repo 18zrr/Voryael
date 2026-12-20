@@ -11,6 +11,9 @@ use voryael_ui::geometry::Rect;
 
 const OK: u32 = 0x1100;
 const RESOURCE: u32 = 1;
+// Separate from the transient diagnostic context/resource (1/2).
+const DESKTOP: u32 = 3;
+const TEXTURE: u32 = 4;
 const DISCONNECTED: &str = "no enabled scanout";
 static GPU: SpinLock<Option<Gpu>> = SpinLock::new(None);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -31,6 +34,8 @@ struct Gpu {
     left: bool,
     edid: bool,
     submissions: u64,
+    blit: bool,
+    blits: u64,
     enabled_heads: u16,
 }
 impl Gpu {
@@ -92,7 +97,8 @@ impl Gpu {
                 && edid.iter().fold(0u8, |a, b| a.wrapping_add(*b)) == 0;
         }
         self.backing.clear();
-        let pixels = self.width * self.height;
+        let scale = if self.blit { self.scale } else { 1 };
+        let pixels = (self.width / scale) * (self.height / scale);
         self.backing
             .try_reserve_exact(pixels)
             .map_err(|_| "insufficient scanout memory")?;
@@ -100,12 +106,58 @@ impl Gpu {
         let w = self.width as u32;
         let h = self.height as u32;
         self.queue.cmd(0x101, 0, &[RESOURCE, 2, w, h], OK, 24)?;
+        let upload = if self.blit {
+            if self.queue.features & 1 == 0
+                || !w.is_multiple_of(scale as u32)
+                || !h.is_multiple_of(scale as u32)
+            {
+                return Err("unsupported VirGL layout");
+            }
+            let mut context = [0; 18];
+            context[0] = 4;
+            context[2] = u32::from_le_bytes(*b"desk");
+            self.queue.cmd(0x200, DESKTOP, &context, OK, 24)?;
+            // BGRX8 2D texture, sampler view + render target, Y zero at top.
+            self.queue.cmd(
+                0x204,
+                0,
+                &[
+                    TEXTURE,
+                    2,
+                    2,
+                    10,
+                    w / scale as u32,
+                    h / scale as u32,
+                    1,
+                    1,
+                    0,
+                    0,
+                    1,
+                    0,
+                ],
+                OK,
+                24,
+            )?;
+            for id in [RESOURCE, TEXTURE] {
+                self.queue.cmd(0x202, DESKTOP, &[id, 0], OK, 24)?;
+            }
+            TEXTURE
+        } else {
+            RESOURCE
+        };
         // The global allocator's arena is in the contiguous Limine kernel image.
         let phys = limine::physical(self.backing.as_ptr() as usize);
         self.queue.cmd(
             0x106,
             0,
-            &[RESOURCE, 1, phys as u32, (phys >> 32) as u32, w * h * 4, 0],
+            &[
+                upload,
+                1,
+                phys as u32,
+                (phys >> 32) as u32,
+                pixels as u32 * 4,
+                0,
+            ],
             OK,
             24,
         )?;
@@ -137,6 +189,78 @@ impl Gpu {
         let x = (r.x as usize - origin) * self.scale;
         let y = r.y as usize * self.scale;
         let width = r.w * self.scale;
+        if self.blit {
+            let pitch = bounds.w;
+            let sx = r.x as usize - origin;
+            let sy = r.y as usize;
+            for j in 0..r.h {
+                let src = (sy + j) * stride + r.x as usize;
+                let dst = (sy + j) * pitch + sx;
+                self.backing[dst..dst + r.w].copy_from_slice(&frame[src..src + r.w]);
+            }
+            let offset = ((sy * pitch + sx) * 4) as u32;
+            let (sx, sy, sw, sh) = (sx as u32, sy as u32, r.w as u32, r.h as u32);
+            self.queue.cmd(
+                0x205,
+                DESKTOP,
+                &[
+                    sx,
+                    sy,
+                    0,
+                    sw,
+                    sh,
+                    1,
+                    offset,
+                    0,
+                    TEXTURE,
+                    0,
+                    pitch as u32 * 4,
+                    0,
+                ],
+                OK,
+                24,
+            )?;
+            let (dx, dy, dw, dh) = (x as u32, y as u32, width as u32, (r.h * self.scale) as u32);
+            // VIRGL_CCMD_BLIT, nearest, RGBA mask. All three commands are
+            // fenced before recycling the upload rectangle or changing mode.
+            self.queue.cmd(
+                0x207,
+                DESKTOP,
+                &[
+                    22 * 4,
+                    0,
+                    (21 << 16) | 16,
+                    15,
+                    0,
+                    0,
+                    RESOURCE,
+                    0,
+                    2,
+                    dx,
+                    dy,
+                    0,
+                    dw,
+                    dh,
+                    1,
+                    TEXTURE,
+                    0,
+                    2,
+                    sx,
+                    sy,
+                    0,
+                    sw,
+                    sh,
+                    1,
+                ],
+                OK,
+                24,
+            )?;
+            self.queue
+                .cmd(0x104, 0, &[dx, dy, dw, dh, RESOURCE, 0], OK, 24)?;
+            self.blits += 1;
+            self.submissions += 1;
+            return Ok(());
+        }
         for row in 0..r.h {
             let src = (r.y as usize + row) * stride + r.x as usize;
             let src = &frame[src..src + r.w];
@@ -161,6 +285,47 @@ impl Gpu {
             .cmd(0x104, 0, &[x, y, w, h, RESOURCE, 0], OK, 24)?;
         self.submissions += 1;
         Ok(())
+    }
+    fn verify_blit(&mut self) -> Result<String> {
+        // EGL scanouts have no QMP CPU surface. Read small, tightly packed
+        // tiles back from the actual output texture, not the upload buffer.
+        let phys = self.probe.addr();
+        let q = &mut self.queue;
+        q.cmd(
+            0x106,
+            0,
+            &[RESOURCE, 1, phys as u32, (phys >> 32) as u32, 4096, 0],
+            OK,
+            24,
+        )?;
+        let mut errors = 0;
+        let mut varied = false;
+        let mut first = None;
+        for (u, v) in [(1, 1), (3, 2), (4, 4), (5, 6), (7, 7)] {
+            let x = self.width * u / 8;
+            let y = self.height * v / 8;
+            q.cmd(
+                0x206,
+                DESKTOP,
+                &[
+                    x as u32, y as u32, 0, 32, 32, 1, 0, 0, RESOURCE, 0, 128, 4096,
+                ],
+                OK,
+                24,
+            )?;
+            for i in 0..1024 {
+                let src = (y + i / 32) / self.scale * (self.width / self.scale)
+                    + (x + i % 32) / self.scale;
+                let rgb = self.probe.get(i) & 0xffffff;
+                varied |= *first.get_or_insert(rgb) != rgb;
+                errors += usize::from(rgb != self.backing[src] & 0xffffff);
+            }
+        }
+        q.cmd(0x107, 0, &[RESOURCE, 0], OK, 24)?;
+        if errors != 0 || !varied {
+            return Err("VirGL desktop readback mismatch");
+        }
+        Ok("VirGL desktop: 5120 scaled pixels verified".into())
     }
     fn clear_test(&mut self) -> Result<String> {
         if self.queue.features & 1 == 0 {
@@ -229,6 +394,10 @@ impl Gpu {
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Acquire)
 }
+/// True only for a configured, active VirGL presentation path.
+pub fn blitting() -> bool {
+    active() && GPU.lock().as_ref().is_some_and(|g| g.blit)
+}
 pub fn split() -> Option<usize> {
     if !active() {
         return None;
@@ -243,11 +412,15 @@ pub fn split() -> Option<usize> {
         }
     })
 }
-fn halt(g: &Gpu) {
+fn halt(g: &mut Gpu) {
     LISTENING.store(false, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
-    let _ = g.queue.reset();
-    // Queue, probe and scanout backing remain owned, even on reset timeout.
+    // Keep DMA storage pinned on timeout. A completed reset releases the
+    // large scanout allocation before the next credential KDF.
+    if g.queue.reset().is_ok() {
+        g.backing = Vec::new();
+    }
+    g.blit = false;
     RECOVER.store(true, Ordering::Release);
 }
 pub fn paint(frame: &[u32], stride: usize, r: Rect) {
@@ -292,9 +465,10 @@ pub fn command(args: &str) -> Result<String> {
         if !matches!(args, "on" | "extend") {
             return Err("gpu on|extend|off|left|right|1x|2x|status|clear");
         }
+        let queue = Queue::discover()?;
         *slot = Some(Gpu {
-            queue: Queue::discover()?,
-            probe: Dma::new(true)?,
+            probe: Dma::new(queue.function, true)?,
+            queue,
             backing: Vec::new(),
             width: 0,
             height: 0,
@@ -305,6 +479,8 @@ pub fn command(args: &str) -> Result<String> {
             left: false,
             edid: false,
             submissions: 0,
+            blit: false,
+            blits: 0,
             enabled_heads: 0,
         });
     }
@@ -312,7 +488,7 @@ pub fn command(args: &str) -> Result<String> {
     match args {
         "status" => {
             return Ok(format!(
-                "GPU head {} {}x{} at {}x, EDID {}, flushes {}, VirGL {}; enabled mask {:#06x}",
+                "GPU head {} {}x{} at {}x, EDID {}, flushes {}, VirGL {}; enabled mask {:#06x}; blit {} ({})",
                 g.head,
                 g.width,
                 g.height,
@@ -320,8 +496,13 @@ pub fn command(args: &str) -> Result<String> {
                 g.edid,
                 g.submissions,
                 g.queue.features & 1 != 0,
-                g.enabled_heads
+                g.enabled_heads, g.blit, g.blits
             ))
+        }
+        "verify" if active() && g.blit && g.width >= 256 && g.height >= 256 => {
+            let result = g.verify_blit();
+            if result.is_err() { halt(g); }
+            return result;
         }
         "clear" if active() => {
             if g.queue.features & 1 == 0 {
@@ -334,9 +515,13 @@ pub fn command(args: &str) -> Result<String> {
             return result;
         }
         "off" => {
+            g.blit = false;
             halt(g);
             return Ok("CPU firmware output".into());
         }
+        "blit" if active() && g.queue.features & 1 != 0 => g.blit = true,
+        "blit" => return Err("enable a VirGL display first"),
+        "2d" if active() => g.blit = false,
         "on" => g.extend = false,
         "extend" => g.extend = true,
         "left" => g.left = true,
@@ -352,7 +537,7 @@ pub fn command(args: &str) -> Result<String> {
             }
             g.head = id;
         }
-        _ => return Err("gpu on|extend|off|left|right|1x|2x|status|clear"),
+        _ => return Err("gpu on|extend|off|left|right|1x|2x|status|clear|blit|verify|2d"),
     }
     let size = configure(g)?;
     drop(slot);
@@ -383,7 +568,10 @@ pub fn poll() {
 /// Direct firmware UIs (including the session lock) must revoke both scanouts.
 pub(crate) fn firmware_console() {
     if LISTENING.load(Ordering::Acquire) {
-        if let Some(g) = GPU.lock().as_ref() {
+        if let Some(g) = GPU.lock().as_mut() {
+            // Revoke scanout explicitly before reset. A reset on its own
+            // can leave the last frame visible on a disconnected presenter.
+            let _ = g.queue.cmd(0x103, 0, &[0, 0, 0, 0, g.head, 0], OK, 24);
             halt(g);
         }
         poll();

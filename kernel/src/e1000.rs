@@ -1,280 +1,198 @@
-//! Intel PRO/1000 (e1000) driver: descriptor rings, EEPROM MAC and frame TX/RX.
+//! Per-function Voryael PRO/1000 rings with RustOS 8254x/82574L initialization.
+//! SPDX-License-Identifier: GPL-2.0-or-later
+use crate::{
+    net::NetDevice,
+    pci::{
+        device::{wait, Bar, Function, Result},
+        dma::DmaBuffer,
+    },
+};
+use core::sync::atomic::{fence, Ordering};
 
-use crate::diagnostics;
-use crate::pci;
-
-const CTRL: usize = 0x0000;
-const STATUS: usize = 0x0008;
-const EERD: usize = 0x0014;
-const RXCTRL: usize = 0x0100;
-const TXCTRL: usize = 0x0400;
-const RDBAL: usize = 0x2800;
-const RDBAH: usize = 0x2804;
-const RDLEN: usize = 0x2808;
-const RDH: usize = 0x2810;
+const CTRL: usize = 0;
+const STATUS: usize = 8;
+const EERD: usize = 0x14;
+const RCTL: usize = 0x100;
+const TCTL: usize = 0x400;
 const RDT: usize = 0x2818;
-const TDBAL: usize = 0x3800;
-const TDBAH: usize = 0x3804;
-const TDLEN: usize = 0x3808;
-const TDH: usize = 0x3810;
 const TDT: usize = 0x3818;
+const MTA: usize = 0x5200;
+const N: usize = 128;
+const BUF: usize = 2048;
 
-const RX_COUNT: usize = 32;
-const TX_COUNT: usize = 8;
-const FRAME_SIZE: usize = 2048;
-
-#[repr(C, align(16))]
-#[derive(Clone, Copy)]
-struct RxDescriptor {
-    address: u64,
-    length: u16,
-    checksum: u16,
-    status: u8,
-    errors: u8,
+struct Ring {
+    descriptors: DmaBuffer,
+    packets: DmaBuffer,
+    next: usize,
+}
+impl Ring {
+    fn new(dev: Function) -> Result<Self> {
+        let descriptors = DmaBuffer::for_device(dev, N * 16).ok_or("no descriptor memory")?;
+        let packets = DmaBuffer::for_device(dev, N * BUF).ok_or("no packet memory")?;
+        for i in 0..N {
+            descriptors.write(i * 16, packets.phys() + (i * BUF) as u64);
+        }
+        Ok(Self {
+            descriptors,
+            packets,
+            next: 0,
+        })
+    }
+    fn configure(&self, bar: Bar, base: usize, tail: usize, express: bool) {
+        bar.put64(base, self.descriptors.phys());
+        bar.put(base + 8, (N * 16) as u32);
+        bar.put(base + 16, 0);
+        bar.put(base + 24, tail as u32);
+        if express {
+            bar.put(base + 40, bar.get(base + 40) | (3 << 24));
+        }
+    }
 }
 
-#[repr(C, align(16))]
-#[derive(Clone, Copy)]
-struct TxDescriptor {
-    address: u64,
-    length: u16,
-    cso: u8,
-    command: u8,
-    status: u8,
-    css: u8,
-}
-
-#[repr(C, align(128))]
-struct RxRing([RxDescriptor; RX_COUNT]);
-#[repr(C, align(128))]
-struct TxRing([TxDescriptor; TX_COUNT]);
-#[repr(C, align(2048))]
-struct RxBuffers([[u8; FRAME_SIZE]; RX_COUNT]);
-#[repr(C, align(2048))]
-struct TxBuffers([[u8; FRAME_SIZE]; TX_COUNT]);
-
-static mut RX_RING: RxRing = RxRing(
-    [RxDescriptor { address: 0, length: 0, checksum: 0, status: 0, errors: 0 }; RX_COUNT]);
-static mut TX_RING: TxRing = TxRing(
-    [TxDescriptor { address: 0, length: 0, cso: 0, command: 0, status: 0, css: 0 }; TX_COUNT]);
-static mut RX_DATA: RxBuffers = RxBuffers([[0; FRAME_SIZE]; RX_COUNT]);
-static mut TX_DATA: TxBuffers = TxBuffers([[0; FRAME_SIZE]; TX_COUNT]);
-
-struct Controller {
-    mmio: usize,
-    #[allow(dead_code)]
+pub(crate) struct Controller {
+    func: Function,
+    bar: Bar,
     mac: [u8; 6],
+    express: bool,
+    rx: Ring,
+    tx: Ring,
+    clean: usize,
 }
 
 impl Controller {
-    unsafe fn read(&self, offset: usize) -> u32 {
-        core::ptr::read_volatile((self.mmio + offset) as *const u32)
-    }
-
-    unsafe fn write(&self, offset: usize, value: u32) {
-        core::ptr::write_volatile((self.mmio + offset) as *mut u32, value);
-    }
-
-    unsafe fn eeprom_read(&self, address: u8) -> u16 {
-        self.write(EERD, ((address as u32) << 8) | 1);
-        for _ in 0..100_000 {
-            if self.read(EERD) & (1 << 4) != 0 {
-                break;
+    pub(crate) fn probe(func: Function, express: bool) -> Result<Self> {
+        func.power_up()?;
+        let bar = func.ethernet_bar()?;
+        if !bar.contains(0, 0x5408) {
+            return Err("short e1000 BAR");
+        }
+        func.enable();
+        bar.put(0xd8, u32::MAX);
+        bar.put(RCTL, 0);
+        bar.put(TCTL, 1 << 3);
+        bar.put(CTRL, bar.get(CTRL) | (1 << 26));
+        wait(10, || bar.get(CTRL) & (1 << 26) == 0)?;
+        bar.put(0xd8, u32::MAX);
+        let _ = bar.get(0xc0);
+        if express {
+            bar.put(0x18, bar.get(0x18) | (1 << 28));
+        }
+        let low = bar.get(0x5400);
+        let high = bar.get(0x5404);
+        let mut mac = [0; 6];
+        if high & (1 << 31) != 0 {
+            mac[..4].copy_from_slice(&low.to_le_bytes());
+            mac[4..].copy_from_slice(&high.to_le_bytes()[..2]);
+        }
+        if !crate::net::valid_mac(mac) {
+            let (shift, done) = if express { (2, 2) } else { (8, 16) };
+            for i in 0..3 {
+                bar.put(EERD, 1 | ((i as u32) << shift));
+                wait(3, || bar.get(EERD) & done != 0)?;
+                mac[i * 2..i * 2 + 2].copy_from_slice(&bar.get(EERD).to_le_bytes()[2..]);
             }
-            core::hint::spin_loop();
         }
-        (self.read(EERD) >> 16) as u16
+        if !crate::net::valid_mac(mac) {
+            return Err("invalid NVM address");
+        }
+        bar.put(0x5400, u32::from_le_bytes(mac[..4].try_into().unwrap()));
+        bar.put(
+            0x5404,
+            (1 << 31) | u16::from_le_bytes([mac[4], mac[5]]) as u32,
+        );
+        // RCTL.MO=0 hashes bits 47:36. Accept IPv6 all-nodes (33:33:00:00:00:01)
+        // and the EUI-64 link-local address's solicited-node group
+        // (33:33:ff:xx:xx:xx) without enabling multicast promiscuity.
+        let mut multicast = [0u32; 128];
+        for suffix in [[0, 1], [mac[4], mac[5]]] {
+            let hash = usize::from(u16::from_le_bytes(suffix) >> 4);
+            multicast[hash / 32] |= 1 << (hash % 32);
+        }
+        for (i, bits) in multicast.into_iter().enumerate() {
+            bar.put(MTA + i * 4, bits);
+        }
+        bar.put(CTRL, (bar.get(CTRL) | 0x60) & !0x88);
+        let rx = Ring::new(func)?;
+        let tx = Ring::new(func)?;
+        rx.configure(bar, 0x2800, N - 1, express);
+        tx.configure(bar, 0x3800, 0, express);
+        bar.put(0x410, 10 | (8 << 10) | (6 << 20));
+        bar.put(TCTL, (1 << 1) | (1 << 3) | (15 << 4) | (63 << 12));
+        bar.put(RCTL, (1 << 1) | (1 << 15) | (1 << 26));
+        Ok(Self {
+            func,
+            bar,
+            mac,
+            express,
+            rx,
+            tx,
+            clean: 0,
+        })
     }
+}
 
-    fn physical(address: usize) -> u64 {
-        crate::limine::physical(address)
-    }
-
-    /// Reset the controller and program both descriptor rings.
-    #[allow(static_mut_refs)]
-    unsafe fn setup(&self) {
-        // Software reset (CTRL.RST) then wait for self-clear.
-        self.write(CTRL, self.read(CTRL) | (1 << 26));
-        for _ in 0..100_000 {
-            if self.read(CTRL) & (1 << 26) == 0 {
-                break;
-            }
-            core::hint::spin_loop();
-        }
-
-        // Receive ring.
-        for index in 0..RX_COUNT {
-            let descriptor = core::ptr::addr_of_mut!(RX_RING.0[index]);
-            let data = core::ptr::addr_of_mut!(RX_DATA.0[index]);
-            (*descriptor).address = Self::physical(data as usize);
-            (*descriptor).length = FRAME_SIZE as u16;
-            (*descriptor).status = 0;
-        }
-        let rx_phys = Self::physical(RX_RING.0.as_ptr() as usize);
-        self.write(RDBAL, rx_phys as u32);
-        self.write(RDBAH, (rx_phys >> 32) as u32);
-        self.write(RDLEN, (RX_COUNT * 16) as u32);
-        self.write(RDH, 0);
-        self.write(RDT, (RX_COUNT - 1) as u32);
-        self.write(CTRL, self.read(CTRL) | (1 << 6)); // Set link up
-        self.write(0x5400, u32::from_le_bytes(self.mac[..4].try_into().unwrap()));
-        self.write(0x5404, (1 << 31) | u16::from_le_bytes([self.mac[4], self.mac[5]]) as u32);
-        self.write(RXCTRL, (1 << 1) | (1 << 15) | (1 << 26)); // EN, broadcast, strip CRC
-
-        // Transmit ring.
-        for index in 0..TX_COUNT {
-            let descriptor = core::ptr::addr_of_mut!(TX_RING.0[index]);
-            (*descriptor).status = 0;
-            (*descriptor).command = 0;
-        }
-        let tx_phys = Self::physical(TX_RING.0.as_ptr() as usize);
-        self.write(TDBAL, tx_phys as u32);
-        self.write(TDBAH, (tx_phys >> 32) as u32);
-        self.write(TDLEN, (TX_COUNT * 16) as u32);
-        self.write(TDH, 0);
-        self.write(TDT, 0);
-        self.write(0x410, 10 | (8 << 10) | (6 << 20)); // TIPG
-        self.write(TXCTRL, (1 << 1) | (1 << 3) | (15 << 4) | (64 << 12));
-    }
-
-    /// Transmit one Ethernet frame. Returns the ring index used.
-    unsafe fn transmit(&self, frame: &[u8], mac: [u8; 6]) -> usize {
-        let descriptor_index = (self.read(TDT) as usize) % TX_COUNT;
-
-        // Build a minimal Ethernet header if the caller did not provide one.
-        let mut frame_buffer = [0u8; FRAME_SIZE];
-        if frame.len() >= 14 {
-            frame_buffer[..frame.len()].copy_from_slice(frame);
+impl NetDevice for Controller {
+    fn driver(&self) -> &'static str {
+        if self.express {
+            "e1000e"
         } else {
-            let payload = frame;
-            frame_buffer[0..6].copy_from_slice(&[0xFF; 6]);
-            frame_buffer[6..12].copy_from_slice(&mac);
-            frame_buffer[12..14].copy_from_slice(&[0x08, 0x06]);
-            frame_buffer[14..14 + payload.len()].copy_from_slice(payload);
+            "e1000"
         }
-
-        let length = if frame.len() >= 14 { frame.len() } else { frame.len() + 14 };
-        let data_ptr = TX_DATA.0[descriptor_index].as_mut_ptr();
-        core::ptr::copy_nonoverlapping(frame_buffer.as_ptr(), data_ptr, length);
-
-        let descriptor = core::ptr::addr_of_mut!(TX_RING.0[descriptor_index]);
-        (*descriptor).address = Self::physical(TX_DATA.0[descriptor_index].as_ptr() as usize);
-        (*descriptor).length = length as u16;
-        (*descriptor).cso = 0;
-        (*descriptor).css = 0;
-        (*descriptor).command = (1 << 0) | (1 << 3); // EOP | report status
-        (*descriptor).status = 0;
-
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        self.write(TDT, ((descriptor_index + 1) % TX_COUNT) as u32);
-        descriptor_index
     }
-
-    // RX head belongs to hardware. Software consumes the descriptor after
-    // its last returned tail, copying before handing ownership back to DMA.
-    unsafe fn receive(&self, out: &mut [u8]) -> Option<usize> {
-        let index = (self.read(RDT) as usize + 1) % RX_COUNT;
-        let p = core::ptr::addr_of_mut!(RX_RING.0[index]);
-        let status = core::ptr::read_volatile(core::ptr::addr_of!((*p).status));
-        if status & 1 == 0 { return None; }
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-        let desc = core::ptr::read_volatile(p);
-        let n = desc.length as usize;
-        let valid = status & 2 != 0 && desc.errors == 0 && n <= FRAME_SIZE && n <= out.len();
-        if valid { core::ptr::copy_nonoverlapping(RX_DATA.0[index].as_ptr(), out.as_mut_ptr(), n); }
-        core::ptr::write_volatile(core::ptr::addr_of_mut!((*p).status), 0);
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-        self.write(RDT, index as u32);
+    fn mac(&self) -> [u8; 6] {
+        self.mac
+    }
+    fn link_up(&self) -> bool {
+        self.bar.get(STATUS) & 2 != 0
+    }
+    fn tx_ready(&mut self) -> bool {
+        while self.clean != self.tx.next
+            && self.tx.descriptors.read::<u8>(16 * self.clean + 12) & 1 != 0
+        {
+            fence(Ordering::Acquire);
+            self.clean = (self.clean + 1) % N;
+        }
+        (self.tx.next + 1) % N != self.clean
+    }
+    fn transmit(&mut self, frame: &[u8]) -> bool {
+        if !(14..=1514).contains(&frame.len()) || !self.tx_ready() {
+            return false;
+        }
+        let i = self.tx.next;
+        self.tx.packets.store(i * BUF, frame);
+        // EOP, insert FCS, report status. Hardware returns ownership via DD.
+        self.tx
+            .descriptors
+            .write::<u64>(i * 16 + 8, frame.len() as u64 | (0x0b << 24));
+        fence(Ordering::Release);
+        self.tx.next = (i + 1) % N;
+        self.bar.put(TDT, self.tx.next as u32);
+        true
+    }
+    fn receive(&mut self, out: &mut [u8]) -> Option<usize> {
+        let i = self.rx.next;
+        let d = i * 16;
+        let status = self.rx.descriptors.read::<u8>(d + 12);
+        if status & 1 == 0 {
+            return None;
+        }
+        fence(Ordering::Acquire);
+        let n = self.rx.descriptors.read::<u16>(d + 8) as usize;
+        let valid = status & 2 != 0
+            && self.rx.descriptors.read::<u8>(d + 13) == 0
+            && (14..=out.len().min(BUF)).contains(&n);
+        if valid {
+            self.rx.packets.load(i * BUF, &mut out[..n])
+        }
+        self.rx.descriptors.write::<u64>(d + 8, 0);
+        fence(Ordering::Release);
+        self.rx.next = (i + 1) % N;
+        self.bar.put(RDT, i as u32);
         valid.then_some(n)
     }
-}
-
-static mut CONTROLLER: Option<Controller> = None;
-
-#[allow(static_mut_refs)]
-pub fn receive(buf: &mut [u8]) -> Option<usize> {
-    unsafe { CONTROLLER.as_ref()?.receive(buf) }
-}
-
-#[allow(static_mut_refs)]
-pub fn tx_ready() -> bool {
-    unsafe { CONTROLLER.as_ref().is_some_and(|c| (c.read(TDT) as usize + 1) % TX_COUNT != c.read(TDH) as usize) }
-}
-
-/// Return this controller's MAC address.
-#[allow(static_mut_refs)]
-pub fn mac() -> [u8; 6] {
-    unsafe { CONTROLLER.as_ref().map(|controller| controller.mac).unwrap_or([0; 6]) }
-}
-
-/// Return the current link status (STATUS.LU, bit 1).
-#[allow(static_mut_refs)]
-pub fn link_up() -> bool {
-    unsafe { CONTROLLER.as_ref().map(|controller| controller.read(STATUS) & 0x2 != 0).unwrap_or(false) }
-}
-
-/// Send a raw Ethernet frame.
-#[allow(static_mut_refs)]
-pub fn send_frame(frame: &[u8]) -> Result<usize, &'static str> {
-    let controller = unsafe { CONTROLLER.as_ref() }.ok_or("no e1000 controller")?;
-    if frame.len() > 2048 {
-        return Err("frame too large");
+    fn shutdown(&mut self) {
+        self.bar.put(RCTL, 0);
+        self.bar.put(TCTL, 0);
+        self.func.stop_dma();
     }
-    Ok(unsafe { controller.transmit(frame, controller.mac) })
-}
-
-/// Find, initialise and test the first e1000 controller.
-pub fn init() {
-    for slot in 0..32u8 {
-        let ids = pci::read(0, slot, 0, 0);
-        if ids & 0xFFFF != 0x8086 || (ids >> 16) != 0x100E {
-            continue;
-        }
-
-        let command = pci::read(0, slot, 0, 4);
-        pci::write(0, slot, 0, 4, command | 0x06); // memory + bus master
-        let bar0 = pci::read(0, slot, 0, 0x10) & 0xFFFF_FFF0;
-        if bar0 == 0 || bar0 >= 0xFFF0_0000 {
-            diagnostics::debug("[e1000] unsupported BAR0; skipping");
-            return;
-        }
-
-        let mut controller = Controller {
-            mmio: bar0 as usize,
-            mac: [0; 6],
-        };
-        unsafe {
-            let low = controller.eeprom_read(0);
-            let mid = controller.eeprom_read(1);
-            let high = controller.eeprom_read(2);
-            let mut mac = [0u8; 6];
-            mac[0] = low as u8;
-            mac[1] = (low >> 8) as u8;
-            mac[2] = mid as u8;
-            mac[3] = (mid >> 8) as u8;
-            mac[4] = high as u8;
-            mac[5] = (high >> 8) as u8;
-            let status = controller.read(STATUS);
-            controller.mac = mac;
-            controller.setup();
-
-            diagnostics::puts("[e1000] mmio=");
-            diagnostics::put_hex(bar0 as u64);
-            diagnostics::puts(" mac=");
-            for byte in mac {
-                diagnostics::put_hex(byte as u64);
-                diagnostics::putc(b' ');
-            }
-            diagnostics::puts(" link=");
-            diagnostics::puts(if status & 0x2 != 0 { "up" } else { "down" });
-            diagnostics::puts(" tdt=");
-            diagnostics::put_hex(controller.read(TDT) as u64);
-            diagnostics::puts("\n");
-
-            CONTROLLER = Some(Controller { mmio: bar0 as usize, mac });
-        }
-        return;
-    }
-
-    diagnostics::debug("[e1000] no controller found");
 }

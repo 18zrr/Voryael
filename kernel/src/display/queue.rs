@@ -1,12 +1,12 @@
-//! Modern PCI transport, split virtqueue, one synchronous fenced command.
+//! Shared modern PCI transport: fenced GPU commands or input event buffers.
 use crate::pci::{
     self,
     device::{wait, Bar, Dma, Function, Result},
 };
 use core::sync::atomic::{fence, Ordering};
 
-pub(super) struct Queue {
-    function: Function,
+pub(crate) struct Queue {
+    pub(super) function: Function,
     common: Bar,
     notify: Bar,
     multiplier: usize,
@@ -31,6 +31,24 @@ impl Queue {
         let &[function] = functions.as_slice() else {
             return Err("Need one secondary virtio-gpu-pci (1af4:1050)");
         };
+        Self::open(function)
+    }
+
+    pub fn open(function: Function) -> Result<Self> {
+        let (common,notify,device,multiplier) = Self::regions(function,16)?;
+        Ok(Self {
+            function,common,notify,device,multiplier,
+            door: 0,
+            ring: Dma::new(function, true)?,
+            packet: Dma::new(function, true)?,
+            index: 0,
+            serial: 0,
+            features: 0,
+        })
+    }
+
+    /// Validated modern PCI capability regions shared by GPU, input and net.
+    pub(crate) fn regions(function: Function, device_len: usize) -> Result<(Bar,Bar,Bar,usize)> {
         let Function(b, s, f) = function;
         let cfg = |off| pci::read(b, s, f, off);
         let mut regs = [None; 6];
@@ -62,7 +80,7 @@ impl Queue {
                 let required = match kind {
                     1 => 56,
                     2 => 2,
-                    _ => 16,
+                    _ => device_len,
                 };
                 if !region.contains(0, required) {
                     return Err("short virtio register region");
@@ -74,19 +92,8 @@ impl Queue {
             }
             p = (h >> 8) as u8 & !3;
         }
-        Ok(Self {
-            function,
-            common: caps[1].ok_or("no common cfg")?,
-            notify: caps[2].ok_or("no notify cfg")?,
-            device: caps[4].ok_or("no device cfg")?,
-            multiplier,
-            door: 0,
-            ring: Dma::new(true)?,
-            packet: Dma::new(true)?,
-            index: 0,
-            serial: 0,
-            features: 0,
-        })
+        Ok((caps[1].ok_or("no common cfg")?, caps[2].ok_or("no notify cfg")?,
+            caps[4].ok_or("no device cfg")?, multiplier))
     }
     pub fn reset(&self) -> Result<()> {
         self.common.set_byte(20, 0);
@@ -95,6 +102,9 @@ impl Queue {
         result
     }
     pub fn start(&mut self) -> Result<()> {
+        self.configure(8, 3)
+    }
+    fn configure(&mut self, count: u16, features: u32) -> Result<()> {
         self.reset()?;
         self.function.enable();
         let c = self.common;
@@ -104,7 +114,7 @@ impl Queue {
             return Err("VirtIO 1 required");
         }
         c.put(0, 0);
-        self.features = c.get(4) & 3; // VIRGL and EDID
+        self.features = c.get(4) & features;
         c.put(8, 0);
         c.put(12, self.features);
         c.put(8, 1);
@@ -114,7 +124,7 @@ impl Queue {
             return Err("features rejected");
         }
         c.set_word(22, 0);
-        if c.word(24) < 8 {
+        if c.word(24) < count {
             return Err("control queue too small");
         }
         self.door = (c.word(30) as usize)
@@ -128,12 +138,69 @@ impl Queue {
         }
         self.index = 0;
         let base = self.ring.addr();
-        c.set_word(24, 8);
+        c.set_word(24, count);
         c.put64(32, base);
-        c.put64(40, base + 128);
-        c.put64(48, base + 256);
+        c.put64(40, base + 16 * u64::from(count));
+        c.put64(48, base + 32 * u64::from(count));
         c.set_word(28, 1);
         c.set_byte(20, 15);
+        Ok(())
+    }
+    // Queue 0 of virtio-input. 32 descriptors fit a complete four-finger
+    // report, including both axes, tracking IDs, slot changes and SYN.
+    pub fn start_input(&mut self) -> Result<()> {
+        self.configure(32, 0)?;
+        for i in 0..32 {
+            self.ring.put64(4 * i, self.packet.addr() + 8 * i as u64);
+            self.ring.put(4 * i + 2, 8);
+            self.ring.put(4 * i + 3, 2);
+            if i % 2 == 0 {
+                self.ring
+                    .put(129 + i / 2, i as u32 | ((i as u32 + 1) << 16));
+            }
+        }
+        self.publish_input();
+        Ok(())
+    }
+    fn publish_input(&self) {
+        fence(Ordering::SeqCst);
+        self.ring
+            .put(128, 1 | (u32::from(self.index.wrapping_add(32)) << 16));
+        fence(Ordering::SeqCst);
+        self.notify.set_word(self.door, 0);
+    }
+    pub fn input(&mut self, mut event: impl FnMut(u16, u16, i32)) -> Result<()> {
+        let end = (self.ring.get(256) >> 16) as u16;
+        if end == self.index {
+            return Ok(());
+        }
+        if end.wrapping_sub(self.index) > 32 {
+            return Err("input overrun");
+        }
+        fence(Ordering::SeqCst);
+        let mut seen = 0u32;
+        while self.index != end {
+            let i = usize::from(self.index % 32);
+            let id = self.ring.get(257 + i * 2);
+            if id >= 32 || seen & (1 << id) != 0 || self.ring.get(258 + i * 2) != 8 {
+                return Err("invalid input completion");
+            }
+            seen |= 1 << id;
+            let header = self.packet.get(id as usize * 2);
+            event(
+                header as u16,
+                (header >> 16) as u16,
+                self.packet.get(id as usize * 2 + 1) as i32,
+            );
+            let pos = 129 + i / 2;
+            let shift = (i % 2) * 16;
+            self.ring.put(
+                pos,
+                (self.ring.get(pos) & !(0xffff << shift)) | (id << shift),
+            );
+            self.index = self.index.wrapping_add(1);
+        }
+        self.publish_input();
         Ok(())
     }
     pub fn cmd(

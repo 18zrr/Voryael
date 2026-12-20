@@ -47,7 +47,7 @@ pub fn check_boot_images() {
     log::serial_puts("[elfcheck] complete (images not executed)\n");
 }
 
-/// Process state enumeration  
+/// Application state at the last broker handoff.
 #[derive(Debug, Clone, Copy)]
 pub enum ProcessState {
     Running,
@@ -55,12 +55,15 @@ pub enum ProcessState {
     Terminated,
 }
 
-/// Basic process structure 
+/// Snapshot only. Execution registers and address spaces live with their
+/// owners, never behind the registry lock.
 #[derive(Debug, Clone, Copy)]
 pub struct Process {
     pub id: u32,
     pub name: &'static str,
     pub state: ProcessState,
+    pub parent: u32,
+    pub uid: u16,
     pub stack_pointer: usize,
     pub program_counter: usize,
 }
@@ -72,13 +75,16 @@ impl Process {
             id,
             name,
             state: ProcessState::Running,
+            parent: 0,
+            uid: 0,
             stack_pointer: 0,
             program_counter: 0,
         }
     }
 }
 
-/// Simple process manager 
+/// Bounded process inventory. PID zero is reserved; a stale identifier must
+/// not become valid again after the slot is recycled.
 pub struct ProcessManager {
     processes: [Option<Process>; 32], // Max 32 processes
     next_id: u32,
@@ -86,7 +92,7 @@ pub struct ProcessManager {
 
 impl ProcessManager {
     /// Create a new process manager  
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         ProcessManager {
             processes: [None; 32],
             next_id: 1,
@@ -95,19 +101,17 @@ impl ProcessManager {
 
     /// Create a new process
     pub fn create_process(&mut self, name: &'static str) -> u32 {
+        self.register(name, 0, 0).unwrap_or(0)
+    }
+
+    fn register(&mut self, name: &'static str, parent: u32, uid: u16) -> Option<u32> {
+        if parent != 0 && self.get_process(parent)?.uid != uid { return None; }
+        let slot = self.processes.iter_mut().find(|p| p.is_none())?;
         let id = self.next_id;
+        if id > i32::MAX as u32 { return None; }
         self.next_id += 1;
-        
-        // Find an empty slot 
-        for i in 0..32 {
-            if self.processes[i].is_none() {
-                self.processes[i] = Some(Process::new(id, name));
-                return id;
-            }
-        }
-        
-        // No free slots
-        0
+        *slot = Some(Process { parent, uid, ..Process::new(id, name) });
+        Some(id)
     }
 
     /// Get a process by ID  
@@ -136,22 +140,50 @@ impl ProcessManager {
     }
 }
 
-/// Global process manager instance
-static mut PROCESS_MANAGER: ProcessManager = ProcessManager { processes: [None; 32], next_id: 1 };
+static PROCESS_MANAGER: crate::sync::SpinLock<ProcessManager> =
+    crate::sync::SpinLock::new(ProcessManager::new());
 
 /// Initialize the process management system 
 pub fn init_process_manager() {
-    unsafe {
-        PROCESS_MANAGER = ProcessManager::new();
-    }
-    
     crate::diagnostics::println("Process manager initialized");
 }
 
 /// Create a new process
-#[allow(static_mut_refs)]
 pub fn create_new_process(name: &'static str) -> u32 {
-    unsafe {
-        PROCESS_MANAGER.create_process(name)
+    PROCESS_MANAGER.lock().create_process(name)
+}
+
+/// One lease per independent native address space. The launcher owns the
+/// lease through waits, cancellation, partial pipeline construction and exit.
+#[cfg(feature = "native-run")]
+pub(crate) struct Lease(u32);
+
+#[cfg(feature = "native-run")]
+impl Lease {
+    pub(crate) fn new(name: &'static str, parent: u32, uid: i64) -> Result<Self, &'static str> {
+        let owner = u16::try_from(uid).ok().filter(|v| *v != 0).ok_or("no user session")?;
+        PROCESS_MANAGER.lock().register(name, parent, owner).map(Self).ok_or("cannot register process")
+    }
+    pub(crate) fn id(&self) -> u32 { self.0 }
+    pub(crate) fn state(&self, state: ProcessState) {
+        let mut table = PROCESS_MANAGER.lock();
+        let p = table.processes.iter_mut().flatten().find(|p| p.id == self.0).unwrap();
+        p.state = state;
+    }
+}
+
+#[cfg(feature = "native-run")]
+impl Drop for Lease {
+    fn drop(&mut self) {
+        assert!(PROCESS_MANAGER.lock().terminate_process(self.0));
+    }
+}
+
+pub(crate) fn report() {
+    let rows = PROCESS_MANAGER.lock().processes;
+    crate::diagnostics::println(&alloc::format!("[process] active={}", rows.iter().flatten().count()));
+    for p in rows.iter().flatten() {
+        crate::diagnostics::println(&alloc::format!(
+            "[process] pid={} parent={} uid={} {:?} {}", p.id, p.parent, p.uid, p.state, p.name));
     }
 }

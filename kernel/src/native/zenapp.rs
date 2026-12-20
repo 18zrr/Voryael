@@ -22,6 +22,7 @@ pub(super) fn stream_call(space: &mut Space, f: &InterruptFrame, granted: bool) 
             let mut buf = [0; 4096];
             let n = (f.rsi as usize).min(buf.len());
             if !space.valid(f.rdi, n, true) { return -14; }
+            if space.prime_output(f.rdi, n).is_err() { return -12; }
             let count = crate::net::recv(&mut buf[..n]);
             if count > 0 && space.write(f.rdi, &buf[..count as usize]).is_err() { return -14; }
             count
@@ -82,6 +83,8 @@ pub(super) fn tcp_call(streams: &mut crate::net::streams::Streams, space: &mut S
             let mut buf = [0; 4096];
             let len = f.rdx as usize;
             if !space.valid(f.rsi, len, true) { return -14; }
+            // Do not dequeue bytes if a valid lazy destination cannot commit.
+            if space.prime_output(f.rsi, len).is_err() { return -12; }
             let count = streams.recv(f.rdi, &mut buf[..len], f.rax == 58);
             if count > 0 && space.write(f.rsi, &buf[..count as usize]).is_err() { return -14; }
             count
@@ -108,10 +111,9 @@ impl Space {
         let start = self.heap_end;
         let Some(end) = start.checked_add(len) else { return -12 };
         if end > self.heap_limit.min(super::zen_threads::stack_floor()) { return -12; }
-        for addr in (start..end).step_by(PAGE) {
-            self.map(addr, true, false).expect("reserved native heap page");
-            unsafe { core::arch::asm!("invlpg [{}]", in(reg) addr, options(nostack)) };
-        }
+        let first = Space::index(start).unwrap();
+        let last = Space::index(end - 1).unwrap();
+        if self.fresh_writable(first..last+1).is_err() { return -12; }
         self.heap_end = end;
         start as i64
     }
@@ -176,6 +178,9 @@ pub(super) fn dispatch(space: &mut Space, frame: &InterruptFrame) -> i64 {
         9 => space.grow_heap(frame.rdi),
         15 => crate::rtc::unix_seconds().map_or(-1, |s| s as i64),
         17 => super::PROCESS_ID.load(core::sync::atomic::Ordering::Relaxed) as i64,
+        93 | 94 => super::identity(),
+        95 | 96 => timer::time(frame.rdi, frame.rax == 96)
+            .map_or_else(|e| e, |ns| ns.min(i64::MAX as u64) as i64),
         40..=43 => space.anonymous_call(frame),
         62 => document_resource(space, frame),
         63 => {

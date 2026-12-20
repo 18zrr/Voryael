@@ -58,7 +58,8 @@ def verify(iso, work):
                      "API 89 + PNVM present" if data == payload else "Truncated PNVM data")
             assert "[wifi] AX211 files: " + ax211 in serial, serial[-2000:]
             assert "No USB HCI controller" in serial, serial[-2000:]
-            assert "Wi-Fi (PCI; no active driver): No recognized PCI adapter" in serial
+            assert "Wi-Fi (PCI): No recognized PCI adapter" in serial
+            assert "No supported radio" in serial
             assert "[pci] 0x1:0x3.0x1 vendor=0x1b36" in serial, serial
         print("PASS:", expected)
 

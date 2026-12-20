@@ -20,19 +20,24 @@ def check_windows_keys(d, accent):
 
     header = (386, 350, 515, 380)
     closed = d.shot().crop(header).tobytes()
+    def expect_closed():
+        deadline = time.monotonic() + 2
+        while d.shot().crop(header).tobytes() != closed:
+            assert time.monotonic() < deadline, "Launchpad did not return to the closed frame"
+
     key_edge("meta_l", True)
     time.sleep(.5)  # Beyond autorepeat: holding the modifier alone does nothing yet.
     assert d.shot().crop(header).tobytes() == closed
     key_edge("meta_l", False)
     menu_visible()
     d.keys("meta_r")
-    assert d.shot().crop(header).tobytes() == closed
+    expect_closed()
 
     # Reverse an opening menu before Balanced reaches its endpoint.
     d.hmp("sendkey meta_r 20")
     time.sleep(.065)
     d.hmp("sendkey meta_l 20")
-    assert d.shot().crop(header).tobytes() == closed
+    expect_closed()
     for chord in ("shift-meta_l", "meta_r-ctrl", "meta_l-meta_r"):
         d.keys(chord)
         assert d.shot().crop(header).tobytes() == closed, chord
@@ -41,7 +46,7 @@ def check_windows_keys(d, accent):
     d.keys("meta_l")  # Replace Search with Launchpad, including in Explorer.
     menu_visible()
     d.keys("esc")
-    assert d.shot().crop(header).tobytes() == closed
+    expect_closed()
 
 
 def run(iso, previous):
@@ -77,7 +82,7 @@ def run(iso, previous):
                 assert time.monotonic() < deadline, "interrupted snap did not restore original bounds"
             d.keys("meta_l-spc", *"mrdn")
             d.label("Voryael Search", 396, 238, accent)
-            d.label("meridian.txt", 488, 324, (18, 25, 42))
+            d.label("meridian.txt", 488, 324, (22, 20, 31))
             d.keys("ret", "p")  # Reveal the file, then open its Explorer properties.
             d.label("meridian.txt", 394, 200, LILAC)
             d.keys("esc", "meta_l-spc", *"zzzzz")

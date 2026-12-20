@@ -2,30 +2,45 @@
 
 ## IDT
 
-`kernel/src/interrupt.rs` installs 48 interrupt gates:
+`kernel/src/interrupt.rs` installs a private IDT on each CPU. The TSS
+selects a private privilege stack and an independent IST1 stack for a
+double fault. The active gates include:
 
 - vectors 0–31: CPU exceptions
-- vectors 32–47: IRQs from the remapped 8259A PIC
+- vectors 32–47: legacy IRQ vectors (IOAPIC routes or remapped 8259A PIC)
+- vectors 80–82: PCI device messages, with 82 reserved for Intel Gen3
+  MSI. The handler increments the counter and issues an APIC EOI. Firmware
+  processing runs on the boot processor outside the ISR.
+- vectors 240–242: wake, TLB flush and local quantum; 255: spurious (no EOI)
 
-## PIC and PIT
+## Routing and time
 
-The master PIC is remapped to vectors 0x20–0x2F and the slave to 0x28–0x2F.
-IRQ0 (timer), IRQ1 (keyboard) and IRQ12 (PS/2 mouse) are unmasked. The PIT
-channel 0 is programmed for periodic mode 3 at 100 Hz with explicit EOI.
+The PIC starts at 0x20 (master) and 0x28 (slave). When supported, MADT
+overrides route PIT, keyboard and PS/2 mouse through the IOAPIC to the
+BSP. The PIC remains a fallback (`noioapic` on development boots). The
+active controller receives EOI. PIT channel 0 uses mode 2, divisor 11932,
+for ABI v1's approximately 100 Hz tick. The APIC quantum does not advance
+that counter. Monotonic time prefers an invariant TSC with a CPUID.15H
+frequency in the range 1 MHz–20 GHz, then 64-bit HPET, then the PIT.
+The invariant bit alone is insufficient. RTC supplies the wall-clock
+anchor. See [clock selection tests](../overhaul-progress.md#clock-selection)
+for the stock QEMU results and the separate synthetic CPU model.
 
 ## Exception reporting
 
-All 32 CPU exceptions have descriptive names. Unexpected exceptions print the
-vector, error code, RIP, RFLAGS, and general-purpose registers before halting.
+Unexpected kernel traps produce a bounded serial record with build ID,
+vector, masked error and flags, CS and kernel code addresses when available.
+Raw registers, addresses of user data and panic arguments are excluded.
+See [diagnosing a panic](Troubleshooting.md#kernel-panic-or-stalled-desktop)
+and the [record layout](../../INTERFACES.md#crash-journal) for the optional
+operator-provisioned QEMU journal.
 
 ## Page faults
 
-The page-fault handler:
-
-1. reads CR2,
-2. tries demand-page recovery for the test region,
-3. otherwise decodes `P`, `W/R`, `U/S`, `RSVD`, and `I/D` bits,
-4. prints RIP and halts.
+CPL3 faults capture CR2 on the executing CPU. The BSP handles valid
+anonymous and private copy-on-write faults after the user slice stops.
+Invalid access terminates the offending process. The PVH test page is
+separate from [native memory management](Memory-Management.md).
 
 ## Keyboard, mouse and timer interaction
 

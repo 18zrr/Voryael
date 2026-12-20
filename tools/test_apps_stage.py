@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import sys
@@ -56,6 +57,44 @@ def command(vm, line, expect=None):
             return text
         time.sleep(0.1)
     raise AssertionError((line, path.read_text(errors="replace")[-2000:]))
+
+
+def pipeline_gate(disk, work, cpus):
+    """Run shipped binaries in a private snapshot of test_installer's ext4 disk."""
+    from test_desktop_polish import boot
+    from test_installer import FIRST_PASSWORD
+    work.mkdir(parents=True, exist_ok=False)
+    with disk.open("rb") as f:
+        f.seek(2048 * 512)
+        assert f.read(8) == b"VROOTEXT"
+    args = ["-m", "2048", "-smp", str(cpus), "-accel", "kvm", "-cpu", "host", "-snapshot"]
+    with boot(None, work, disk, args, boot_media=["-boot", "c"], prompt=b"Voryael Login") as vm:
+        vm.enter("alice")
+        vm.enter(FIRST_PASSWORD)
+        wait(work, "voryael> ")
+        assert f"[smp] online={cpus}\n" in (work / "serial").read_text()
+
+        def stats():
+            text = command(vm, "kstats", "[process] active=0")
+            return int(re.search(r"free_frames=(\d+) stalls=0", text)[1]), text
+
+        before, _ = stats()
+        command(vm, "run sample", "SDK v1: private process; grants denied")
+        command(vm, "run echo two processes | upper > testjob")
+        command(vm, "cat testjob", "TWO PROCESSES")
+        # An error in the last stage must release all earlier leases/pages.
+        command(vm, "run echo one | upper | upper | upper | upper", "maximum four processes")
+        for i in range(8):
+            command(vm, f"run echo chain{i} | upper | upper | upper", f"CHAIN{i}")
+        after, text = stats()
+        assert before == after, (before, after)
+        assert f"peak_batch={min(4, cpus)}\n" in text, text
+        ap_work = re.findall(r"cpu=[1-9]\d* irq=\d+ syscalls=\d+ faults=0 switches=\d+ remote=([1-9]\d*)", text)
+        assert len(ap_work) == cpus - 1, text
+        pids = re.findall(r"\[app\] launch pid=(\d+)", (work / "serial").read_text())
+        assert len(set(pids)) == len(pids) == 39, pids
+        print(f"PASS: {cpus} CPUs, {len(pids)} distinct launches, AP slices {ap_work}, "
+              f"{before} frames before/after, no leaked leases")
 
 
 def fixture(work, port):
@@ -459,7 +498,14 @@ if __name__ == "__main__":
         type=Path,
         help="new private directory for disposable fixture and evidence",
     )
+    parser.add_argument("--smp", type=int, choices=[1, 2, 4, 8],
+                        help="pipeline gate on an ext4 OOBE QA snapshot; requires --keep")
     args = parser.parse_args()
+    if args.smp:
+        if not args.keep:
+            parser.error("--smp requires --keep NEW_DIRECTORY")
+        pipeline_gate(args.fixture.resolve(), args.keep.resolve(), args.smp)
+        sys.exit(0)
     with args.fixture.open("rb") as f:
         if (
             hashlib.file_digest(f, "sha256").hexdigest()

@@ -12,9 +12,16 @@ graph = json.loads(subprocess.check_output([
 packages = {p["id"]: p for p in graph["packages"]}
 nodes = {n["id"]: n for n in graph["resolve"]["nodes"]}
 stack = [i for i, p in packages.items() if p["name"] in ("argon2", "subtle", "zeroize", "ed25519-dalek", "sha2")]
+for pkg in graph["workspace_members"]:
+    if packages[pkg]["name"] == "wlan":
+        stack.extend(nodes[pkg]["dependencies"])
 seen = set()
-with zipfile.ZipFile(sys.argv[1], "x", zipfile.ZIP_DEFLATED) as out:
+# Several crates use the Unix epoch for reproducible notice timestamps.
+with zipfile.ZipFile(sys.argv[1], "x", zipfile.ZIP_DEFLATED, strict_timestamps=False) as out:
     out.write("LICENSES/Nyx-graphics.txt", "Nyx-graphics.txt")
+    out.write("LICENSES/ext4-core.txt", "ext4-core.txt")
+    for name in ("RustOS.md","RustOS-GPL-2.0.txt","GPL-3.0.txt"):
+        out.write("LICENSES/"+name,name)
     apps = Path("target/apps-stage/app-licenses.zip")
     if apps.is_file() or apps.with_name("apps.tar").is_file():
         out.write(apps, "app-licenses.zip")
@@ -26,7 +33,7 @@ with zipfile.ZipFile(sys.argv[1], "x", zipfile.ZIP_DEFLATED) as out:
         p = packages[i]
         source = Path(p["manifest_path"]).parent
         licenses = sorted(source.glob("LICENSE*")) + sorted(source.glob("NOTICE*"))
-        if not licenses or p["license"] not in ("MIT OR Apache-2.0", "Apache-2.0 OR MIT", "BSD-3-Clause", "MIT/Apache-2.0", "(MIT OR Apache-2.0) AND Unicode-3.0"):
+        if not licenses or p["license"] not in ("MIT", "MIT OR Apache-2.0", "Apache-2.0 OR MIT", "BSD-3-Clause", "MIT/Apache-2.0", "(MIT OR Apache-2.0) AND Unicode-3.0"):
             raise RuntimeError(f"License review required: {i}")
         for path in licenses:
             out.write(path, f"{p['name']}-{p['version']}/{path.name}")

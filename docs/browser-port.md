@@ -1,8 +1,34 @@
-# Browser on the Voryael Live ISO
+# Browser on Voryael
 
-Open **Start → Browser**, type `browser` in Terminal, or enter a web address
+Open **Start → Browser**, type `browser` in the shell (**Super+Enter**), or enter a web address
 in **Voryael Search** (Super+Space). Explorer opens `.html` and `.htm` files in
-Browser. The graphical BIOS Live ISO contains the executable, start page and
+Browser.
+
+## Voryael v0.7.0 — Pulsar
+
+The [development installer](filesystem-overhaul-progress.md#pulsar-kernel-media)
+includes Browser for the installed desktop. For QEMU use
+`-nic user,model=virtio-net-pci -rtc base=utc` with `-accel kvm -cpu host`
+or `-cpu max` under TCG. `e1000` and `e1000e` also passed external HTTP
+and HTTPS checks. The host can share a wireless uplink via NAT.
+
+Check **Settings → Network** for a lease and resolver. Try
+`nslookup example.com` and `https example.com` in the shell. New connections
+use the [network manager's routes](wifi.md#ethernet-and-virtual-machines).
+If a link drops, reload the page after the replacement route becomes
+available. Check `date` and the certificate if HTTPS fails. The controlled
+[TLS tests](overhaul-progress.md#verification) cover trust, hostname and
+expiry. The physical Intel wireless path is [UNTESTED].
+
+[DONE] The [installed Browser failover test](../tools/test_browser_failover.py)
+interrupted a request while the server was holding the response. Packet
+captures and rendered pages confirmed that new requests used E1000e
+during the outage and VirtIO after DHCP recovery. An established TCP
+connection stays bound to its original interface.
+
+## Voryael v0.6.0 — Eclipse (published Live ISO)
+
+The graphical BIOS Live ISO contains the executable, start page and
 license archive. Boot it with a CPU exposing RDRAND and an e1000 NIC:
 
 ```sh
@@ -14,6 +40,8 @@ and history. Without one, the browser can still browse and use a session
 profile. The text recovery entry and the separate disk-image builds do not
 load the Browser modules.
 
+## Controls
+
 | Action | Shortcut |
 |---|---|
 | Enter an address (bare hosts use HTTPS) | Ctrl+L, then Enter |
@@ -22,7 +50,7 @@ load the Browser modules.
 | Bookmark a page / open bookmarks / open history | Ctrl+D / Ctrl+B / Ctrl+H |
 | Download the current HTTP(S) URL / cancel an active download | Ctrl+S |
 
-### Engine and platform
+## Engine and platform
 
 `BROWSER.ELF` embeds the [`servo` 0.9.0 library](https://github.com/servo/servo/tree/394406230be6aacf7afc13a622a3ab27076c0c60).
 Servo parses HTML, builds its scriptable DOM, executes JavaScript in the

@@ -826,8 +826,10 @@ pub fn read_char() -> Option<u8> {
 pub fn flush() {
     crate::interrupt::without_interrupts(|| {
         let mut events = EVENTS.lock();
+        events.data.fill(EMPTY_EVENT);
         events.head = events.tail;
         let mut chars = CHARS.lock();
+        chars.data.fill(0);
         chars.head = chars.tail;
     });
 }

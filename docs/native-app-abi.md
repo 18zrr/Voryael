@@ -9,10 +9,11 @@ posts a notification and exits.
 
 ATA/NVMe selection and USB enumeration are kernel interfaces. ABI v1
 programs continue to use their existing input and profile/file grants;
-they receive no PCI registers, raw block handles, DMA pages or new syscalls.
-Wireless discovery also stays in the kernel. ABI v1 offers no raw 802.11,
+they receive no PCI registers, raw block handles or DMA pages.
+Wireless management also stays in the kernel. ABI v1 offers no raw 802.11,
 EAPOL, HCI commands, pairing keys or radio-control capability. Existing
-network grants use the e1000-backed sockets, including the Servo Browser.
+network grants use the [native multi-interface stack](wifi.md), including
+the Servo Browser. The selected interface is internal to each handle.
 
 Graphics output selection and tiling do not change ABI v1. The window broker
 still configures a software viewport and delivers viewport-relative input.
@@ -47,7 +48,7 @@ a temporary directory.
 
 ## Calls
 
-`syscall` on the boot CPU: RAX = operation; RDI, RSI, RDX and R10
+`syscall` on the executing CPU: RAX = operation; RDI, RSI, RDX and R10
 are arguments. RAX holds
 the signed result; RCX and R11 are clobbered. Errors: `-14` invalid buffer,
 `-22` invalid argument, `-28` insufficient capacity, `-38` unknown operation.
@@ -79,8 +80,8 @@ the signed result; RCX and R11 are clobbered. Errors: `-14` invalid buffer,
 | 27 | `wake_u32(address, count)` | Wake at most `count` threads waiting for this address in the calling process; returns number woken. |
 | 28 | `thread_join_value(id, out)` | As call 22, optionally copying the exited thread's return word to an eight-byte writable user buffer. `out = 0` discards it. |
 | 29 | `thread_stack_info(id, out)` | Write two 64-bit words: lowest usable stack address and usable size of a live thread in this process. Excludes guard, TLS and alignment padding above the initial stack. `-3` for an unknown or exited thread, `-14` for an invalid output buffer. |
-| 30 | `profile_open(name, len, flags)` | Open one file in `BrowserData` on the mounted Voryael FS. Flags: write = 1, create = 2 (requires write), exclusive create = 4 (requires create). A nonnegative handle, including zero, is valid. `-16` if already open. |
-| 31 | `profile_close(handle)` | Release exclusive access. All handles also expire when the process exits. |
+| 30 | `profile_open(name, len, flags)` | Open one file in `BrowserData` on the active account volume. Flags: write = 1, create = 2 (requires write), exclusive create = 4 (requires create). A nonnegative handle, including zero, is valid. `-16` if already open. |
+| 31 | `profile_close(handle)` | Release exclusive access. `-16` while there are pending reads. All handles also expire when the process exits. |
 | 32, 33 | `profile_read(handle, dst, len, offset)`, `profile_write(handle, src, len, offset)` | Positional I/O, up to 64 KiB per call. Reads may stop short at EOF; each successful write commits through the filesystem journal. |
 | 34, 35 | `profile_size(handle)`, `profile_truncate(handle, size)` | Get file length or set it on a writable handle. |
 | 36, 37 | `profile_exists(name, len)`, `profile_delete(name, len)` | Existence returns 1 or 0. Deleting an open file returns `-16`. |
@@ -106,6 +107,23 @@ the signed result; RCX and R11 are clobbered. Errors: `-14` invalid buffer,
 | 67 | `window_location(text, length, tabs)` | Report active URL and tab numbers; `tabs` packs the one-based active index in bits 0–15 and count in 16–31. |
 | 68 | `download_save(name_descriptor, bytes, size)` | Consume the grant from a trusted Download event. `[name_ptr, name_len]` identifies a single sanitized name of up to 40 bytes. A null descriptor relinquishes the grant. At most 512 KiB, under `Downloads`; existing files are preserved. |
 | 69 | `window_status(text, length)` | Set a UTF-8 status message of at most 128 bytes in the Browser toolbar. |
+| 84 | `weight(value)` | Set this thread's weight (64–4096, initially 1024). Returns previous weight or `-22`. |
+| 85 | `slices()` | Scheduling requests charged to this thread, including voluntary handoffs. This is not a time unit. |
+| 90 | `submit_read(handle, offset, length)` | Profile grant required. Up to 64 KiB; returns a positive ticket. Eight uncollected tickets maximum, then `-11`. |
+| 91 | `cancel_read(ticket)` | Pending → cancelled, returns 0. `-114` if already complete. Collect the cancellation to free the slot. |
+| 92 | `collect_read(ticket, dst, capacity)` | Progress one pending read, then return bytes, `-11` pending, `-125` cancelled, `-9` unknown ticket, or terminal I/O error. `-14` and `-28` keep completed bytes available for retry. |
+| 93, 94 | `vor_uid()`, `vor_gid()` | Authenticated account and private primary group; boot probes use 1000. |
+| 95, 96 | `vor_clock_ns(clock)`, `vor_resolution_ns(clock)` | Nanoseconds for realtime (0), monotonic (1), raw (4), coarse realtime/monotonic (5/6) or boot time (7). `-22` unsupported clock, `-5` missing realtime epoch. |
+| 97–99 | `vor_affinity()`, `vor_set_affinity(mask)`, `vor_cpu()` | Current thread's allowed logical CPUs, set that mask, or CPU on which this call trapped. Bit 0 is the BSP. Requests wider than 32 bits or with no online bit return `-22`. Spawn inherits the effective mask. |
+
+These are additive v1 operations. `zen_call`, `zen_call3` and `zen_call4`
+accept the numbers above; a launcher can restrict the set. Calls 0, 4 and
+17 have an integer-only return path in the v1 thread-group launcher. They
+preserve the same ABI and bypass neither service grants nor ELF dispatch.
+An async ticket stores no application pointer. Progress happens on the BSP
+at broker passes and collection, and may entail synchronous filesystem work.
+Cancellation never rolls back a completed operation. Pending work disappears
+on process teardown. There is no asynchronous write or durability shortcut.
 
 With **both** `zenapp-document` and `zenapp-resources`, module 2 is a
 read-only ustar resource bundle of at most 4 MiB. Call 62 accepts absolute
@@ -118,7 +136,11 @@ user in Explorer, under `/opened/`. Closing Browser revokes all selections.
 
 Calls 50–61 require `zenapp-network` (`-13` without it). TCP descriptors and
 DNS handles are separate process-owned namespaces and do not share the legacy
-document stream. There are no listening sockets, application UDP or IPv6.
+document stream. A pending connect can change route before sending SYN.
+Established connections do not migrate: link or IPv4 loss invalidates
+that NIC's streams and DNS generation. Retry with a new handle. Application
+DNS, deferred connect and unacknowledged TCP limits are 10, 15 and 30 seconds
+respectively. There are no listening sockets, application UDP or IPv6.
 Call 61 parks only the calling thread. An optional aligned 32-bit wake word
 is compared with `expected` before parking: mismatch or a wake by call 27
 returns `-11`. The caller increments the word before waking and recomputes
@@ -127,9 +149,14 @@ its interests after a change. A null pointer disables the comparison.
 Calls 40–43 round nonzero lengths up to 4096 bytes. Exact addresses must be
 page aligned. The boot app can use up to 128 MiB of anonymous mappings in a
 region separate from the ELF, heap, TLS and stacks. Invalid ranges fail before
-any page is changed. The loader reserves a contiguous region from the Limine
-usable-memory map at launch. Unmapping makes space available within the
-process; closing the process releases the entire reservation.
+any page is changed. The 512 MiB process window is virtually contiguous.
+Anonymous contents start logically zero. On demand the kernel maps immutable
+zeros or materializes private backing, clustering compatible neighbors up to
+64 KiB. Discard preserves the protection. Empty 64 KiB runs return to the
+physical allocator on discard, replacement, unmap, stack retirement or exit.
+Reservation does not guarantee future writable RAM: an unsatisfied write
+fault terminates this process with status 517. A user copy checks every page
+first; a failed speculative allocation cannot turn a zero read into an OOM.
 
 Calls 20–29 run under `zenapp`, outside the Linux compatibility dispatcher.
 Stream calls 12–14 and 16 return `-13` without a network grant. The
@@ -145,8 +172,18 @@ The loader supports one x86-64 variant-II `PT_TLS` template (up to 64 KiB,
 aligned start, power-of-two alignment up to one page). Each thread receives
 its own initialized data, zeroed TLS tail, `FS` self-pointer and a guarded
 RW/NX stack. Timer preemption and voluntary switches preserve general and
-floating-point registers and `FS` base. An expired process watchdog still
-terminates an app if all threads are waiting.
+floating-point registers (including YMM on supported CPUs) and `FS` base.
+The BSP accounts elapsed execution at scheduling boundaries, excluding
+native broker pauses. Waiters on the same word wake in FIFO order. Indirect
+join cycles return `-35`. An expired process watchdog still terminates a
+boot app if all threads are waiting.
+
+The BSP schedules one executing thread per shared address space. When the
+selected mask excludes CPU 0 it lends a stopped register context to an
+eligible AP. A syscall, fault or local timer expiry ends that slice before
+the BSP services it. The next return respects the current thread's mask.
+The ABI promises neither simultaneous execution within a group nor a
+specific AP when several are allowed.
 
 The loader validates segments and maps executable and writable pages
 separately. The dispatcher validates the full user range against page
@@ -177,12 +214,23 @@ exit (1), process ID (17) and the calls below. Ordinary `zenapp`,
 | 72 | handle, destination, capacity, block | Receive one entire message. `block=1` parks on an empty queue; `0` returns `-11`. Drained and peer closed returns zero. Capacity is at most 128. `-28` (too small) and `-14` (bad buffer) leave the message queued. |
 | 73 | handle | First service only: allocate and map one zeroed RW/NX page and authorize the second service to import it. Returns its address or a negative error. |
 | 74 | handle | Import the granted page RO/NX, returning its address. No grant: `-13`; already mapped: `-16`. |
+| 86 | — | Parent ID, zero for either original service. |
+| 87 | — | Fork one COW child per original service. Child returns zero, parent gets the ID; `-11` until the previous child is reaped. |
+| 88 | child, nonblocking | Wait (0) or poll (1). Returns and consumes exit status, `-11` still alive, `-10` not this parent's child. |
+| 89 | child, signal | Terminate own live child with 9 or 15; wait sees `128 + signal`. |
+| 97–99 | — / logical mask / — | Read affinity, set affinity (intersection with online CPUs must be nonempty), or read last logical CPU. Bit 0 is the BSP. Invalid mask: `-22`. |
+| 100 | handle, bits | OR a nonzero 32-bit mask into peer events. Repeated bits coalesce. |
+| 101 | handle, interest, deadline | Consume and return matching bits only. Zero deadline polls (`-11`); absolute PIT deadline expires with `-110`. Closed peer with no matching bits: `-32`. |
+| 102 | handle | First service only: revoke both mappings and free the grant; `-9` if absent. |
 
 Handles are local to the service; supplying the other endpoint's numeric
-handle fails with `-9`. Shared mappings last for the pair's lifetime. A
-fault or exit releases the service's private frames and inbox. Both services
-run at CPL3 on the boot CPU; PIT ticks preempt even a service that makes no
-syscalls. Two empty blocking receives with no runnable peer terminate the
+handle fails with `-9`. Shared mappings last until revocation or pair teardown.
+The broker joins all running slices before changing a PTE or copying data.
+Children inherit only private pages and placement, and support calls 0, 1,
+17, 86, 97 and 99. A fault or exit drops private frames and the inbox.
+Independent services can execute concurrently on distinct CPUs. The BSP
+uses the PIT and APs use a local one-shot quantum. Two empty blocking
+receives with no runnable peer terminate the
 pair, as does the 3,000-tick watchdog. No TLS, desktop, network, filesystem,
 dynamic peer creation, handle transfer or other v1 syscalls are provided
 through this entry. See `tools/fixtures/ipc_pair.c` for a freestanding example.
@@ -194,8 +242,9 @@ ABI v1 grants no raw disk or general mount capability. Existing selected
 documents, resources and desktop persistence use their original contracts;
 `/fat32`, `/ext4` and `/ntfs` are not new process-local file descriptors.
 
-On installed systems the kernel selects the authenticated UID's private v5
-mount before starting the desktop and Servo broker. Login, credential storage,
+On new Pulsar installations the kernel selects the authenticated UID's private
+ext4 mount before starting the desktop and Servo broker. Legacy v5 fixtures
+use a matching kernel or copy-based migration. Login, credential storage,
 mount selection and USB preference writes are not application syscalls.
 Lock pauses desktop dispatch; logout ends the session by rebooting.
 
@@ -234,17 +283,53 @@ any of the following flags:
 | 77, 78 | Read `(handle,dst,len,offset)`; save `(handle,src,len)`. A failed or stale save doesn't change the document. |
 | 80, 81, 82 | Terminal only: start `(line,len)`; pump/read `(dst,len)` yielding bytes, zero at completion or `-11` for input; supply a key `(key)`. One child job, no recursive launcher grant. |
 | 83 | Read a raw foreground terminal key; only granted to the first child of an interactive Terminal job with no redirected stdin. This is a byte-stream/key terminal, not POSIX `termios`. |
+| 86 | Parent PID for a Terminal child; zero for a top-level launch. |
+| 93–96 | Account identity, group and clocks as above. |
+| 97–99 | `vor_affinity()`, `vor_set_affinity(mask)`, `vor_cpu()` as for paired services. |
 
 Transfers default to ≤4096 bytes except full-frame presentation and document
 save. Stdout is capped at 256 KiB per process. Redirection publishes on whole
 job success, after checking the native mount and current UID. Exhausting 500
-user PIT slices or 200,000 broker turns terminates the child. Waiting at the
+user timer slices or 200,000 broker turns terminates the child. Waiting at the
 keyboard is not charged as CPU time. A four-stage job can hit the shared
 frame-pool limit earlier than its nominal per-image maximum. A child fault,
 pipe failure or exhaustion drops the job, sockets, endpoint queues and page
 mappings. Background jobs, signals, app thread creation and application
 server discovery aren't implemented by this profile.
 
+The kernel dispatches up to four runnable stages on distinct eligible CPUs,
+then executes broker callbacks in pipeline order. A conflict uses a later
+wave. The lease registry assigns positive non-recycled IDs and validates
+the parent's owner; every exit, cancellation or partial launch releases the
+lease when the job is dropped. Browser uses the thread-group contract;
+its surface, profile and network brokers stay on the BSP.
+
 Build the external kit with `python3 tools/package_sdk.py`. The versioned
 archive contains C headers, a no-std Rust crate, startup code, examples and
 standalone build instructions. [Application controls and runtime subsets](applications.md).
+
+## Separate ELF compatibility experiment
+
+`runelf` uses a different dispatch table and a 16-byte aligned process
+entry stack, with no C return address. It has no host kernel dependency.
+The x86-64 subset includes read-only ustar-backed files, private mappings,
+`mprotect`/`munmap`, output, identity, clock and sleep calls, shared-VM
+`clone` (16 slots), FS/TLS, clear-TID, yield, futex compare/wake/timeout,
+eight 4 KiB pipes and `poll` (up to 64 entries). Pipe writes through 4 KiB
+are atomic; a full nonblocking pipe returns `-11`. Poll retries recheck
+addresses and descriptors. Timers wake at interrupt granularity.
+Calls 203/204 select or read a thread's affinity (TID 0 means current).
+Only the low 32 bits select CPUs. A successful read writes and returns eight
+bytes; supply at least eight bytes and a multiple of eight. Call 309 writes
+the logical CPU and node zero to non-null output pointers. The single-group
+execution and migration rules above apply here too. This profile's private
+file and anonymous `mmap` allocate eagerly, unlike v1 call 40.
+
+Signal calls 13–15, 62, 127, 200 and 234 cover actions, masks, return,
+process/thread delivery and pending bits. Handler installation requires
+executable non-writable handler and restorer addresses, `SA_RESTORER`
+only and an eight-byte mask. One handler can be active per thread. The
+kernel restores its own saved registers, SIMD, FS and mask. Interrupted
+waits return `-4`; there is no automatic restart, alternate stack,
+`siginfo`, queued realtime delivery, process groups, job control, `exec`
+or general POSIX `fork`. The service fork above has a different contract.

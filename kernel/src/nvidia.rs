@@ -72,8 +72,9 @@ pub fn detect() {
                     continue;
                 }
 
-                let command = pci::read(bus, slot, function, 4);
-                pci::write(bus, slot, function, 4, command | 0x06);
+                // Register probing needs memory decoding, never DMA.
+                let command = pci::read16(bus, slot, function, 4);
+                pci::write16(bus, slot, function, 4, command | 2);
 
                 let device = (ids >> 16) as u16;
                 let subsystem = pci::read(bus, slot, function, 0x2C);

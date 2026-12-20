@@ -1,11 +1,10 @@
 //! VGA text-mode console (80x25) at physical address 0xB8000.
 //!
-//! The boot page tables identity-map this address, so it can be written
-//! directly without a framebuffer driver.
+//! Use a supervisor alias under Limine, including on user page tables.
 
 use crate::sync::SpinLock;
 
-const VGA_ADDR: usize = 0xB8000;
+fn address() -> usize { crate::limine::hhdm_offset() as usize + 0xb8000 }
 const WIDTH: usize = 80;
 const HEIGHT: usize = 25;
 const DEFAULT_ATTR: u8 = 0x07; // light grey on black
@@ -26,7 +25,7 @@ static CONSOLE: SpinLock<Console> = SpinLock::new(Console {
 fn write_cell(row: usize, col: usize, byte: u8, attr: u8) {
     let index = row * WIDTH + col;
     unsafe {
-        let cell = (VGA_ADDR + index * 2) as *mut u16;
+        let cell = (address() + index * 2) as *mut u16;
         core::ptr::write_volatile(cell, u16::from_le_bytes([byte, attr]));
     }
 }
@@ -48,11 +47,11 @@ fn scroll(console: &mut Console) {
     for row in 1..HEIGHT {
         for col in 0..WIDTH {
             let cell = unsafe {
-                core::ptr::read_volatile((VGA_ADDR + (row * WIDTH + col) * 2) as *const u16)
+                core::ptr::read_volatile((address() + (row * WIDTH + col) * 2) as *const u16)
             };
             unsafe {
                 core::ptr::write_volatile(
-                    (VGA_ADDR + ((row - 1) * WIDTH + col) * 2) as *mut u16,
+                    (address() + ((row - 1) * WIDTH + col) * 2) as *mut u16,
                     cell,
                 );
             }

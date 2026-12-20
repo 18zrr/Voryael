@@ -61,7 +61,7 @@ pub(crate) fn open_document(path: &str) -> Result<(), &'static str> {
         let id = vol.resolve(path)?;
         let (size, dir) = vol.stat(id)?;
         if dir || size > 1024 * 1024 { return Err(voryael_fs::FsError::InvalidPath); }
-        vol.read(id)
+        vol.contents(id)
     }).map_err(|_| "Cannot open document (1 MiB maximum)")?;
     let name = alloc::format!("/opened/{}.html", w.documents.len() + 1);
     if w.events.len() >= 128 { return Err("Browser is busy"); }
@@ -155,6 +155,9 @@ fn window_call(w: &mut Window, space: &mut Space, f: &InterruptFrame) -> i64 {
             let len = 16 + text.len();
             if len > f.rsi as usize { return -28; }
             if !space.valid(f.rdi, len, true) { return -14; }
+            // Commit the entire event before copying its first word. A
+            // failed allocation leaves both the output and the queue intact.
+            if space.prime_output(f.rdi, len).is_err() { return -12; }
             for (i, word) in header.iter().enumerate() {
                 space.write(f.rdi + (i * 4) as u64, &word.to_le_bytes()).unwrap();
             }
@@ -187,7 +190,7 @@ fn window_call(w: &mut Window, space: &mut Space, f: &InterruptFrame) -> i64 {
             let name = core::str::from_utf8(name).unwrap();
             crate::fs::volume(|vol| {
                 if matches!(vol.resolve("Downloads"), Err(voryael_fs::FsError::FileNotFound)) {
-                    vol.create("Downloads", true)?;
+                    vol.create_path("Downloads", true)?;
                 }
                 for suffix in 0..64 {
                     let path = if suffix == 0 { alloc::format!("Downloads/{name}") }
@@ -215,8 +218,14 @@ fn window_call(w: &mut Window, space: &mut Space, f: &InterruptFrame) -> i64 {
 /// Run at most one timer slice or 32 broker requests before handing control
 /// back to the compositor. All disk, NIC and surface I/O uses kernel mappings.
 pub(crate) fn tick() {
-    let mut slot = WINDOW.lock();
-    let Some(w) = slot.as_mut() else { return };
+    // The desktop task is the sole window owner. Take it out of the
+    // registry while executing CPL3, polling streams and doing storage I/O.
+    let Some(mut window) = WINDOW.lock().take() else { return };
+    run_window(&mut window);
+    *WINDOW.lock() = Some(window);
+}
+
+fn run_window(w: &mut Window) {
     if w.error.is_some() { return; }
     if w.process.is_none() && core::arch::x86_64::__cpuid(1).ecx & (1 << 30) == 0 {
         w.error = Some("Browser needs CPU entropy (in QEMU use -cpu max).");
@@ -231,6 +240,7 @@ pub(crate) fn tick() {
         },
     };
     let start = timer::ticks();
+    p.profile.progress();
     p.streams.poll();
     for _ in 0..32 {
         if let Some(ctx) = p.resume.as_mut() {
@@ -261,10 +271,18 @@ pub(crate) fn tick() {
                 50..=60 => zenapp::tcp_call(&mut p.streams, space, f),
                 _ => p.profile.call(space, f).unwrap_or_else(|e| e),
             } as u64;
+        } else {
+            p.profile.progress();
         }
         // The BSP entry stack is shared with foreground SDK processes.
         // Copy after broker calls have written their return value.
-        p.resume = Some(unsafe { (frame_start as *const super::ipc::Context).read() });
+        // The hardware frame ends at SS. The broker-only fault address and
+        // trailing alignment padding are not on the privilege stack.
+        p.resume = Some(unsafe { super::ipc::Context {
+            fx: (frame_start as *const crate::cpu::State).read(),
+            user: ((frame_start + size_of::<crate::cpu::State>()) as *const crate::interrupt::UserFrame).read(),
+            fault: 0,
+        } });
         if timer::ticks() != start { break; }
     }
     w.process = Some(p);

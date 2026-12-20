@@ -17,7 +17,7 @@ echo "Building Browser for Voryael..."
 python3 tools/test_stylo_port.py --iso-browser "$@"
 BROWSER_DIR="$(python3 tools/test_stylo_port.py --bundle-path)"
 STAGE="$(mktemp -d "$BROWSER_DIR/iso.XXXXXXXX")"
-trap 'rm -f "$STAGE/limine.conf" "$STAGE/kernel.bin" "$STAGE/$OUTPUT" "$STAGE/voryael.iso"; rmdir "$STAGE"' EXIT
+trap 'rm -rf -- "$STAGE"' EXIT
 # The disk-image builders share the base menu. Only the graphical entries
 # on media containing the native program should advertise its modules.
 awk '/^[[:space:]]*cmdline:/ && $0 !~ /[[:space:]]text([[:space:]]|$)/ {
@@ -31,10 +31,14 @@ awk '/^[[:space:]]*cmdline:/ && $0 !~ /[[:space:]]text([[:space:]]|$)/ {
     } { print }' boot/limine-native.conf > "$STAGE/limine.conf"
 
 echo "Building kernel image..."
-make -C kernel image-limine "LIMINE_IMAGE=$STAGE/kernel.bin" "CARGO_BUILD_FLAGS=--locked --features native-run"
+make -C kernel image-limine "BUILD_DIR=$STAGE/objects" "LIMINE_IMAGE=$STAGE/kernel.bin" \
+    "CARGO_BUILD_FLAGS=--locked --features native-run"
 
 echo "Building $OUTPUT..."
+python3 tools/installer_sources.py "$STAGE/kernel-source.zip"
 python3 tools/make_iso.py "$STAGE/$OUTPUT" \
+    "kernel-source.zip=$STAGE/kernel-source.zip" \
+    "rustos.txt=LICENSES/RustOS.md" "COPYING=LICENSES/GPL-3.0.txt" \
     "limine.conf=$STAGE/limine.conf" \
     "kernel.bin=$STAGE/kernel.bin" \
     "browser.elf=$BROWSER_DIR/browser.elf" \
@@ -45,6 +49,7 @@ python3 tools/make_iso.py "$STAGE/$OUTPUT" \
     "ax211.pnvm=boot/firmware/iwlwifi-so-a0-gf-a0.pnvm" \
     "iwl-license.txt=boot/firmware/LICENCE.iwlwifi_firmware" \
     "anyos-mit.txt=LICENSES/anyOS-MIT.txt" \
+    "noctalia.txt=LICENSES/Noctalia-MIT.txt" \
     "nyx-gfx.txt=LICENSES/Nyx-graphics.txt" \
     "wallpaper.png=boot/wallpaper.png" \
     "limine-bios.sys=$LIMINE_DIR/limine-bios.sys" \
@@ -53,12 +58,6 @@ python3 tools/make_iso.py "$STAGE/$OUTPUT" \
     "limine-copying.txt=$LIMINE_DOC_DIR/COPYING" \
     "limine-thirdparty.txt=$LIMINE_DOC_DIR/3RDPARTY.md"
 
-mv "$STAGE/$OUTPUT" "$OUTPUT"
-echo "Bootable ISO ready: $OUTPUT"
 ISO_ARCHIVE_DIR="${VORYAEL_ISO_ARCHIVE_DIR:-${ZENITH_ISO_ARCHIVE_DIR:-/mnt/data/Voryael-files/All-iso}}"
-mkdir -p "$ISO_ARCHIVE_DIR"
-if [[ "$(realpath "$ISO_ARCHIVE_DIR")" != "$(pwd -P)" ]]; then
-    cp "$OUTPUT" "$ISO_ARCHIVE_DIR/$OUTPUT"
-fi
-echo "ISO copies available in: $ISO_ARCHIVE_DIR"
+python3 tools/archive_iso.py "$STAGE/$OUTPUT" "$ISO_ARCHIVE_DIR"
 echo "Test with: qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -cdrom $OUTPUT -boot d"

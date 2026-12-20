@@ -1,57 +1,184 @@
-import { Theme } from "styling.slint";
-import { WelcomeView } from "views/welcome-view.slint";
-import { WizardView } from "views/wizard-view.slint";
-import { InstallView } from "views/install-view.slint";
-import { TextInputPopup } from "popups/text-input-popup.slint";
-import { InstallState } from "state/install-state.slint";
-import { StorageState, DiskOverviewRow } from "state/storage-state.slint";
-import { DiskSegment } from "state/alongside-state.slint";
+// Native adaptation of Chromium's OobeAdaptiveDialog / OobeLoadingDialog,
+// WelcomeDialog, OobeTextButton, OobeNextButton and ThemeSelection.
+// Copyright 2020-2025 The Chromium Authors. See LICENSES/chromium-oobe.txt.
+import { Adaptive } from "adaptive.slint";
 import "../assets/fonts/LiberationSans-Regular.ttf";
 import "../assets/fonts/LiberationSans-Bold.ttf";
-export { InstallState, StorageState, DiskOverviewRow, DiskSegment }
+import "../assets/fonts/LiberationMono-Regular.ttf";
 
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary;
+    in property <bool> focused;
+    in property <bool> contrast;
+    in property <length> size;
+    callback clicked();
+    border-radius: self.height / 2;
+    background: primary ? (area.pressed ? #a090ee : area.has-hover ? #dbd3ff : #c1b2ff)
+                        : (area.has-hover ? #393653 : contrast ? #080811 : #26253e);
+    border-width: focused ? 3px : 1px;
+    border-color: focused ? #ffffff : contrast ? #d6ccff : primary ? #cec4ff : #454363;
+    Text {
+        text: root.label;
+        color: root.primary ? #17102e : #f6f4ff;
+        font-size: root.size;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    area := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+export struct Partition { start: float, length: float, tint: color }
 export component Installer inherits Window {
-    default-font-family: "Liberation Sans";
-    default-font-size: 14px;
-    background: Theme.c.base;
-    in property <string> version;
-    in property <string> codename;
-    in property <[string]> checks;
-    in property <[string]> results;
-    in property <int> step;
+    in property <string> release;
+    in property <string> section;
     in property <string> heading;
     in property <string> detail;
-    in property <bool> editing;
-    in property <bool> secret;
-    in property <string> confirm-label: "Continue";
-    in property <bool> diagnostics;
+    in property <string> message;
+    in property <string> field;
+    in property <string> help;
     in property <[string]> actions;
+    in property <int> focused;
+    in property <bool> editing;
+    in property <bool> contrast;
+    in property <bool> large;
+    in property <bool> reduced;
+    in property <bool> welcome;
+    in property <bool> loading;
+    in property <bool> logs;
+    in property <bool> shown;
+    in property <float> progress: -1;
+    in property <[Partition]> partitions;
+    in property <image> artwork;
+    in property <bool> preview;
+    // Include non-ASCII glyphs used by the runtime language catalog.
+    in property <string> locale-glyphs: "ÁÉÍÓÚÜÑáéíóúüñ¿¡·–";
+    in property <color> accent;
     callback action(int);
-    callback answer(string);
-    callback cancel();
-    if InstallState.state == 0 && root.step == 0: WelcomeView {
-        release: "Voryael v" + root.version + " — " + root.codename;
-        labels: root.checks; values: root.results;
-        diagnostics: root.diagnostics;
-        start => { root.action(0); }
-        settings => { root.action(1); }
-        quit-requested => { root.action(2); }
+    background: contrast ? #030309 : #0c0e1e;
+    default-font-family: "Liberation Sans";
+    private property <bool> compact: self.height < 670px || self.width < 960px;
+    private property <bool> portrait: self.width < self.height;
+    private property <length> fs: large ? 20px : compact ? 16px : 18px;
+    private property <color> muted: contrast ? #ffffff : #bdbed9;
+    private property <length> pad: compact ? 24px : 48px;
+    private property <length> span: min(1120px, self.width - 2 * pad);
+    private property <length> edge: (self.width - span) / 2;
+    private property <length> head: portrait ? min(span, Adaptive.portrait(span))
+        : min(span * 0.41, Adaptive.landscape(span - pad * 2));
+    private property <length> row-height: compact ? 42px : 52px;
+    private property <bool> pulse: false;
+    Timer { interval: 3800ms; running: root.welcome && !root.reduced && !root.contrast;
+        triggered => { root.pulse = !root.pulse; } }
+    if !root.contrast: Rectangle {
+        background: @linear-gradient(124deg, #191732, #0d1022 58%, #141229);
     }
-    if InstallState.state == 0 && root.step != 0: WizardView {
-        step: root.step; detail: root.detail; actions: root.actions;
-        action(i) => { root.action(i); }
+    // Header and navigation stay still when lazy dialog content changes.
+    Image { x: root.edge; y: root.compact ? 14px : 28px; width: 36px; height: 36px;
+        source: @image-url("../assets/mark.png"); }
+    Text { x: root.edge + 44px; y: root.compact ? 14px : 28px; height: 36px;
+        text: "Voryael"; font-size: 22px; font-weight: 700; color: #faf8ff; vertical-alignment: center; }
+    Text { x: root.edge; width: root.span; y: root.compact ? 14px : 28px; height: 36px;
+        horizontal-alignment: right; vertical-alignment: center;
+        text: root.release; color: root.muted; font-size: 15px; }
+    dialog := Rectangle {
+        x: root.edge;
+        width: root.span;
+        height: min(root.portrait ? 860px : 610px, root.height - (root.compact ? 110px : 162px));
+        y: (root.height - self.height) / 2 + (root.shown || root.reduced ? 0px : 8px);
+        animate y { duration: root.reduced ? 0ms : Adaptive.transition; easing: ease-in-out; }
+        background: root.contrast ? #000000 : #191b32ec;
+        border-radius: root.compact ? 24px : 36px;
+        border-width: 1px;
+        border-color: root.contrast ? #ffffff : #3c3b5a;
+        header := Rectangle {
+            x: root.portrait ? (parent.width - self.width) / 2 : root.pad;
+            y: root.portrait ? 20px : 0px;
+            width: root.head;
+            height: root.portrait ? 192px : parent.height;
+            if root.welcome: Rectangle {
+                height: min(parent.width, parent.height);
+                width: self.height;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: self.width / 2;
+                border-width: 1px;
+                border-color: #9684ff38;
+                background: #8072ee0d;
+                Rectangle {
+                    width: parent.width * 0.82; height: self.width;
+                    x: (parent.width - self.width) / 2; y: self.x;
+                    border-radius: self.width / 2; background: #7564fe13;
+                    border-width: 1px; border-color: #9684ff40;
+                }
+                Image {
+                    source: @image-url("../assets/mark.png");
+                    width: parent.width * 0.87; height: self.width;
+                    x: (parent.width - self.width) / 2;
+                    y: self.x + (root.pulse ? -6px : 0px);
+                    animate y { duration: root.reduced ? 0ms : 2800ms; easing: ease-in-out; }
+                }
+            }
+            if !root.welcome: VerticalLayout {
+                alignment: center; spacing: 16px;
+                Text { text: root.section; color: #c0aeff; font-weight: 700; font-size: 16px; }
+                Text { text: root.heading; color: #fcfaff; font-weight: 700;
+                    font-size: root.compact ? 34px : 44px; wrap: word-wrap; }
+                if root.preview: Rectangle {
+                    height: root.compact ? 86px : 136px;
+                    border-radius: 16px;
+                    clip: true;
+                    Image { source: root.artwork; image-fit: cover; }
+                    Rectangle { x: parent.width * 0.25; y: parent.height * 0.75; width: 50%; height: 16%; border-radius: 8px;
+                        background: #18152c;
+                        Rectangle { x: 8px; y: 4px; width: 20%; height: parent.height - 8px; border-radius: 4px; background: root.accent; }
+                    }
+                }
+            }
+        }
+        content := VerticalLayout {
+            x: root.portrait ? root.pad : root.head + 2 * root.pad;
+            width: parent.width - self.x - root.pad;
+            y: root.portrait ? 222px : 12px;
+            height: parent.height - self.y - 12px;
+            alignment: center; spacing: root.compact ? 9px : 14px;
+            if root.welcome: Text { text: root.section; font-size: 15px; color: #cabaff; font-weight: 700; }
+            if root.welcome: Text { text: root.heading; color: #fcfaff; font-weight: 700;
+                font-size: root.compact ? 32px : 46px; wrap: word-wrap; }
+            if root.detail != "": Text {
+                text: root.detail; wrap: word-wrap; color: root.muted;
+                font-family: root.logs ? "Liberation Mono" : "Liberation Sans";
+                font-size: root.logs ? 14px : root.fs;
+            }
+            if root.message != "": Text { text: root.message; color: #ffbaba; font-size: root.fs; wrap: word-wrap; }
+            if root.partitions.length > 0: Rectangle {
+                height: 22px; background: #35364c; border-radius: 5px; clip: true;
+                for part in root.partitions: Rectangle {
+                    x: parent.width * part.start;
+                    width: max(1px, parent.width * part.length - 1px);
+                    height: parent.height;
+                    background: part.tint;
+                }
+            }
+            if root.editing: Rectangle {
+                height: root.row-height + 6px; border-width: 2px; border-radius: 14px;
+                border-color: #c6b5ff; background: #0c0d1d;
+                Text { x: 16px; width: parent.width - 32px; text: root.field + "|";
+                    color: white; font-size: root.fs; vertical-alignment: center; }
+            }
+            if root.loading && root.progress >= 0: Rectangle {
+                height: 10px; border-radius: 5px; background: #42405e;
+                Rectangle { x: 0px; width: parent.width * clamp(root.progress, 0, 1); background: #b59bff; border-radius: 5px; }
+            }
+            for label[i] in root.actions: ActionButton {
+                height: root.row-height; size: root.fs; label: label; primary: i == 0;
+                contrast: root.contrast; focused: i == root.focused;
+                clicked => { root.action(i); }
+            }
+        }
     }
-    if root.editing: TextInputPopup {
-        popup-visible: true; title: root.heading; hint: root.detail; is-password: root.secret;
-        confirm-label: root.confirm-label;
-        confirmed(text) => { root.answer(text); }
-        closed => { root.cancel(); }
-    }
-    if InstallState.state != 0: InstallView {
-        width: min(root.width, 1280px); height: root.height;
-        x: (root.width - self.width) / 2;
-        quit-requested => { root.action(0); }
-        reboot-requested => { root.action(2); }
-        cancel-requested => { root.cancel(); }
-    }
+    Text { x: root.edge; width: root.span; y: dialog.y + dialog.height + 12px;
+        height: 30px; horizontal-alignment: center; text: root.help;
+        font-size: 14px; color: root.muted; }
 }

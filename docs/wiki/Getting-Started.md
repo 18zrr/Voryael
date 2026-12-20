@@ -1,5 +1,14 @@
 # Getting Started
 
+The local Pulsar ext4 installer accepts a **blank 192 MiB–50 GiB disk**.
+Use **Install Voryael**, choose regional settings, review the automatic
+Ethernet connection or continue offline, then select the target and choose one or two profile volumes. Type
+`ERASE` at final review. Remove the ISO. First boot creates local accounts,
+names the machine and saves personalization before opening the desktop.
+See [current instructions](../../README.md#install-voryael) and the [installer, recovery
+and migration guide](../filesystem-overhaul-progress.md#installer-and-recovery-guide).
+The published downloads below predate that storage work.
+
 ## Boot the published version
 
 Download the **installer ISO** from [Voryael v0.6.0 — Eclipse](https://github.com/18zrr/Voryael/releases/tag/v0.6.0).
@@ -22,7 +31,7 @@ For a source build, check out `v0.6.0` and install the
 
 - Rust toolchain with `cargo` and `rustc` (edition 2021).
 - QEMU with x86_64 emulation (`qemu-system-x86_64`).
-- NASM and GNU `ld` for the assembly boot entry points.
+- GNU `as` and `ld` for the assembly boot entry points.
 - Limine installed (`limine --print-datadir` must work) for boot images.
 - `mkfs.ext4` and `debugfs` for the ext4 test partition (used by the image scripts).
 - `mkntfs` and `ntfscp` for the NTFS fixture in the BIOS and UEFI disk images.
@@ -56,14 +65,19 @@ The locked workspace suite passed **61 tests** for v0.6.0.
 | Bootable ISO | `./build_iso.sh` then `qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -cdrom voryael.iso -boot d -serial stdio` |
 
 The branch's default ISO opens the installer. To boot its installed desktop,
-follow the [blank target example](../../README.md#building-and-booting) and
+follow the [blank target example](../../README.md#install-voryael) and
 remove the ISO after installation. The developer BIOS/UEFI images and
 separately built `--live` ISO bring up the graphical desktop.
 
-On the installer screen, `E` changes prompt language, `K` changes keyboard
-layout, `I` inspects disks and `N` requests optional Ethernet DHCP. Enter
-starts setup. The first username is required; leave the second empty to
-create a single account. Passwords require 12–64 printable characters.
+Use Tab or arrows to move focus, Enter to activate and Esc to go back.
+**Language & keyboard** includes a typing test. **Power & tools** includes
+read-only disk inspection. Use `-nic user,model=virtio-net-pci` for automatic
+Ethernet. **Disconnect and continue offline** disables both transports.
+See [experimental Wi-Fi and optional profile transfer](../wifi.md).
+Click **Select disk** or press Enter. Disk errors appear on the same screen;
+choose **Rescan** to retry. Choose the account count when planning the disk.
+First-run passwords require 4–16 printable ASCII characters.
+If the length or confirmation is wrong, enter the password again.
 After readback verification succeeds, remove the ISO and press Enter to
 restart. In the installed desktop use `lock` to suspend the session or
 `logout` to return to login with a clean session.
@@ -71,7 +85,7 @@ restart. In the installed desktop use `lock` to suspend the session or
 For installer-only USB preferences, create a **new file** with
 `python3 tools/make_installer_prefs.py prefs.img`. Attach it to the installer
 VM with `-device qemu-xhci,id=x -drive if=none,id=p,file=prefs.img,format=raw
--device usb-storage,bus=x.0,drive=p`. `S` saves and `L` loads after you type
+-device usb-storage,bus=x.0,drive=p`. Use **Power & tools** to save or load using
 the printed ID. No password, username or desktop files are saved to it.
 
 The Live ISO supports both SeaBIOS and OVMF. QEMU's direct PVH/multiboot
@@ -96,7 +110,7 @@ qemu-system-x86_64 -m 512M \
 
 The verbose boot log goes to COM1 serial only. On screen, Voryael shows a
 brief splash and then a Windows 11-inspired desktop: a blue gradient wallpaper,
-a centred taskbar with a Start button and pinned apps, and the Terminal window
+a centred [dock](../desktop_manual.md#dock) with Launchpad and pinned apps, and the Terminal window
 active. The serial log confirms the compositor with a line like:
 
 ```
@@ -133,12 +147,16 @@ The terminal only receives typing while its window is focused.
 | Move a window | Drag its title bar |
 | Resize a window | Drag the bottom-right grip |
 | Minimise / maximise / restore / close | Window title-bar buttons |
-| Restore a minimised app | Click its taskbar icon |
-| Open the Start menu | Click Start or press **F1** |
-| Search the Start menu | Type while it is open |
+| Restore a minimised app | Click its dock icon or select a grouped window |
+| Configure the dock | Settings → Dock or Super+Space, type `dock`, Enter |
+| Navigate dock apps | F6, arrows, Enter; Space opens actions |
+| Open Launchpad | Click the Voryael mark, tap **Super**, or press **Shift+F1** |
+| Search Launchpad | Type while it is open |
+| Pin or unpin an app | Right-click a Launchpad tile or select it and press **Insert** |
+| Reorder pins | Drag an icon in the dock or use **Ctrl+arrows** after **F6** |
 | Choose a menu entry | Arrow keys, or click a tile |
 | Launch | **Enter**, or click the tile |
-| Close the Start menu | **Esc**, or click outside the panel |
+| Close Launchpad | **Esc**, or click outside the panel |
 | Change accent colour | Settings window → accent swatch |
 | Cycle display orientation | **F12** |
 

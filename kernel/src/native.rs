@@ -10,7 +10,10 @@ mod threads;
 mod pipes;
 mod zenapp;
 mod anonymous;
+mod window;
 mod zen_threads;
+#[cfg(feature = "native-run")]
+mod placement;
 #[cfg(feature = "native-run")]
 pub(crate) mod ipc;
 #[cfg(feature = "native-run")]
@@ -20,14 +23,19 @@ pub(crate) mod desktop;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 static ZENAPP: AtomicBool = AtomicBool::new(false);
+#[export_name = "voryael_native_pid"]
 static PROCESS_ID: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "native-run")]
+static OWNER: crate::sync::SpinLock<Option<crate::process::Lease>> = crate::sync::SpinLock::new(None);
 static USER_FS: AtomicU64 = AtomicU64::new(0);
 static BOOT_NETWORK: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "native-run")]
+static BOOT_PROFILE: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "native-run")]
 static BROKER_FRAME: AtomicUsize = AtomicUsize::new(0);
 static RESUME: AtomicUsize = AtomicUsize::new(0);
 
-fn pause(fx: &mut [u8; 512]) -> ! {
+fn pause(fx: &mut crate::cpu::State) -> ! {
     // Both syscall and IRQ frames live on the private RSP0 stack until
     // the next native_enter; native_finish restores the caller's page table.
     RESUME.store(fx.as_ptr() as usize, Ordering::Relaxed);
@@ -37,9 +45,8 @@ fn pause(fx: &mut [u8; 512]) -> ! {
 global_asm!(include_str!("arch/x86_64/user.s"), options(att_syntax));
 
 extern "C" {
-    fn native_gdt();
-    fn native_enter(entry: u64, sp: u64, root: u64, resume: usize) -> u64;
-    fn native_syscall();
+    fn native_enter(entry: u64, sp: u64, root: u64, resume: usize,
+                    remote: Option<unsafe extern "C" fn(usize)>) -> u64;
     fn native_finish(code: u64) -> !;
 }
 
@@ -52,17 +59,18 @@ fn stack_address() -> u64 { end_address() - 0x100000 }
 
 #[cfg(feature = "native-run")]
 fn release() {
-    // Called only on kernel CR3 after the sole native process stops. The
-    // next launch zeroes every page before granting access to the new owner.
+    // Called only on kernel CR3 after the sole native process stops and
+    // after joining any remote user slice, including partial load failure.
     let space = unsafe { &mut *addr_of_mut!(SPACE) };
-    if space.backing != 0 {
-        crate::paging::release_native_pages(space.backing - limine::hhdm_offset() as usize,
-            (end_address() - BASE) as usize);
-        space.backing = 0;
+    if end_address() != BASE {
+        space.ptes.fill(0);
+        space.window.retire(0..space.ptes.len());
         END.store(BASE, Ordering::Relaxed);
     }
     RESUME.store(0, Ordering::Relaxed);
     BROKER_FRAME.store(0, Ordering::Relaxed);
+    PROCESS_ID.store(0, Ordering::Relaxed);
+    drop(OWNER.lock().take());
 }
 const NX: u64 = 1 << 63;
 
@@ -72,45 +80,79 @@ struct Space {
     pdpt: [u64; 512],
     pd: [u64; 512],
     ptes: [u64; REGIONS * 512],
-    backing: usize,
+    window: window::Window,
     heap_end: u64,
     heap_limit: u64,
     tls: Option<voryael_elf::TlsTemplate<'static>>,
 }
 static mut SPACE: Space = Space {
     root: [0; 512], pdpt: [0; 512], pd: [0; 512], ptes: [0; REGIONS * 512],
-    backing: 0,
+    window: window::Window::new(),
     heap_end: 0, heap_limit: 0,
     tls: None,
 };
 static mut DEADLINE: u64 = 0;
-const EFER: u32 = 0xc0000080;
 
-unsafe fn rdmsr(msr: u32) -> u64 {
+/// One saved user context per stopped thread, shared by the two thread
+/// schedulers. Only a stopped thread has a frame. Keep the 832-byte vector
+/// area in place so a switch never assembles another context on RSP0.
+#[derive(Clone, Copy)]
+struct ThreadContext {
+    frame: Option<interrupt::UserFrame>,
+    fx: crate::cpu::State,
+    fs: u64,
+}
+
+impl ThreadContext {
+    const EMPTY: Self = Self { frame: None, fx: [0; 832], fs: 0 };
+
+    fn save(&mut self, frame: &interrupt::UserFrame, fx: &crate::cpu::State, fs: u64) {
+        debug_assert!(self.frame.is_none());
+        self.fx.copy_from_slice(fx);
+        self.fs = fs;
+        self.frame = Some(*frame);
+    }
+
+    fn restore(&mut self, frame: &mut interrupt::UserFrame, fx: &mut crate::cpu::State) -> u64 {
+        *frame = self.frame.take().expect("thread not stopped");
+        fx.copy_from_slice(&self.fx);
+        self.fs
+    }
+
+    fn stopped(&mut self) -> &mut interrupt::UserFrame {
+        self.frame.as_mut().expect("thread not stopped")
+    }
+}
+
+/// Installed applications inherit the authenticated account and its private
+/// primary group. The launch-only environment uses an unprivileged test ID.
+fn identity() -> i64 {
+    #[cfg(feature = "installed-system")]
+    { match crate::setup::session_uid() { 0 => -13, uid => uid.into() } }
+    #[cfg(not(feature = "installed-system"))]
+    { 1000 }
+}
+
+pub(crate) unsafe fn rdmsr(msr: u32) -> u64 {
     let (lo, hi): (u32, u32);
     asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi);
     u64::from(lo) | (u64::from(hi) << 32)
 }
-unsafe fn wrmsr(msr: u32, val: u64) {
+pub(crate) unsafe fn wrmsr(msr: u32, val: u64) {
     asm!("wrmsr", in("ecx") msr, in("eax") val as u32, in("edx") (val >> 32) as u32);
 }
 
-pub fn init_segments() {
-    unsafe { native_gdt() };
-}
-
 impl Space {
+    #[cfg(feature = "native-run")]
     fn setup(&mut self) -> Result<(), &'static str> {
         let (cr3, cr4): (u64, u64);
         unsafe { asm!("mov {}, cr3", "mov {}, cr4", out(reg) cr3, out(reg) cr4) };
         if cr4 & (1 << 12) != 0 { return Err("only four-level paging supported"); }
-        if self.backing == 0 {
-            let (base, len) = crate::paging::reserve_native_pages(self.ptes.len())
-                .ok_or("Insufficient usable RAM for a native process")?;
-            self.backing = limine::hhdm_offset() as usize + base;
-            END.store(BASE + len as u64, Ordering::Relaxed);
-        }
-        let parent = ((cr3 & 0x000f_ffff_ffff_f000) + limine::hhdm_offset()) as *const u64;
+        assert_eq!(end_address(), BASE);
+        let parent = ((cr3 & 0x000f_ffff_ffff_f000) + limine::hhdm_offset()) as *mut u64;
+        // Sole writer on kernel CR3. Only this process uses the new slot.
+        unsafe { window::install(parent)?; }
+        END.store(BASE + (self.ptes.len() * PAGE) as u64, Ordering::Relaxed);
         for i in 256..512 {
             self.root[i] = unsafe { *parent.add(i) } & !4;
         }
@@ -131,11 +173,25 @@ impl Space {
         if addr % PAGE as u64 != 0 || self.ptes[i] != 0 || writable && exec {
             return Err("invalid load mapping");
         }
-        let pointer = (self.backing + i * PAGE) as *mut [u8; PAGE];
-        self.ptes[i] = limine::physical(pointer as usize)
+        self.window.reserve(i..i+1)?;
+        self.window.bind(i..i+1);
+        let pointer = (window::BASE + i * PAGE) as *mut [u8; PAGE];
+        unsafe { pointer.write_bytes(0, 1); }
+        self.ptes[i] = self.window.physical(i)
             | 5 | if writable {2} else {0} | if exec {0} else {NX};
-        // index() confines the offset to this Space's exclusive frame span.
-        unsafe { pointer.write_bytes(0, 1); Ok(&mut *pointer) }
+        unsafe { Ok(&mut *pointer) }
+    }
+
+    /// All-or-nothing grow into a previously unmapped, guard-checked range.
+    /// Previous occupants (including broker aliases) were flushed on retire.
+    fn fresh_writable(&mut self, pages: core::ops::Range<usize>) -> Result<(), &'static str> {
+        if self.ptes[pages.clone()].iter().any(|&pte| pte != 0) {
+            return Err("overlapping anonymous pages");
+        }
+        self.window.reserve(pages.clone())?;
+        self.window.bind_zeroed(pages.clone());
+        for i in pages { self.ptes[i] = self.window.physical(i) | NX | 7; }
+        Ok(())
     }
 
     fn image(&mut self, img: &Image, bias: u64) -> Result<(), &'static str> {
@@ -153,13 +209,13 @@ impl Space {
         if n == 0 { return true; }
         let Some(first) = Self::index(ptr) else { return false };
         let Some(last) = ptr.checked_add(n as u64 - 1).and_then(Self::index) else { return false };
-        let mask = if write {7} else {5};
-        self.ptes[first..=last].iter().all(|v| v & mask == mask)
+        self.ptes[first..=last].iter().all(|&pte| anonymous::permits(pte, write))
     }
 
     fn data(&self, ptr: u64, n: usize) -> Option<&[u8]> {
         self.valid(ptr,n,false).then(|| if n == 0 { &[] } else {
-            unsafe { core::slice::from_raw_parts((self.backing + (ptr-BASE) as usize) as *const u8, n) }
+            self.prime_input(ptr, n);
+            unsafe { core::slice::from_raw_parts((window::BASE + (ptr-BASE) as usize) as *const u8, n) }
         })
     }
 
@@ -171,8 +227,9 @@ impl Space {
     fn write(&mut self, ptr: u64, bytes: &[u8]) -> Result<(), &'static str> {
         if !self.valid(ptr,bytes.len(),true) { return Err("unmapped output buffer"); }
         if !bytes.is_empty() {
+            self.prime_output(ptr, bytes.len())?;
             unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(),
-                (self.backing + (ptr-BASE) as usize) as *mut u8, bytes.len()) };
+                (window::BASE + (ptr-BASE) as usize) as *mut u8, bytes.len()) };
         }
         Ok(())
     }
@@ -200,6 +257,7 @@ pub(crate) fn fill_random(out: &mut [u8]) -> Result<(), &'static str> {
 
 // End the mutable borrow of Space before entering user mode. The syscall
 // dispatcher then has exclusive access until native_enter returns.
+#[cfg(feature = "native-run")]
 fn prepare(zenapp: bool) -> Result<(u64,u64,u64), &'static str> {
     let img = Image::parse(limine::module_bytes(0).ok_or("missing program module")?)?;
     if zenapp && (img.interpreter.is_some() || img.position_independent || img.entry == 0) {
@@ -207,7 +265,6 @@ fn prepare(zenapp: bool) -> Result<(u64,u64,u64), &'static str> {
     }
     let bias = if img.position_independent { BASE } else {0};
     let space = unsafe { &mut *addr_of_mut!(SPACE) };
-    space.ptes.fill(0);
     space.setup()?;
     space.image(&img,bias)?;
     let (entry, ld_base) = if img.interpreter.is_some() {
@@ -224,10 +281,9 @@ fn prepare(zenapp: bool) -> Result<(u64,u64,u64), &'static str> {
     if space.ptes[first-1..first+count].iter().any(|pte| *pte != 0) {
         return Err("load overlaps main stack or guard");
     }
-    let backing = space.backing + first * PAGE;
-    unsafe { crate::smp::zero_pages(backing, count * PAGE); }
+    space.window.clear_stack(first..first+count)?;
     for (i, pte) in space.ptes[first..first+count].iter_mut().enumerate() {
-        *pte = limine::physical(backing + i * PAGE) | NX | 7;
+        *pte = space.window.physical(first + i) | NX | 7;
     }
     if zenapp {
         space.tls = Some(img.static_tls()?);
@@ -241,10 +297,12 @@ fn prepare(zenapp: bool) -> Result<(u64,u64,u64), &'static str> {
         let (sp, fs) = space.init_thread_tls(end_address())?;
         USER_FS.store(fs, Ordering::Relaxed);
         zen_threads::init(sp);
-        // Only one native process can be prepared at once. IDs stay stable
-        // across worker switches and returns to a suspended process.
-        let last = PROCESS_ID.load(Ordering::Relaxed);
-        PROCESS_ID.store(if last == i32::MAX as u32 { 1 } else { last + 1 }, Ordering::Relaxed);
+        let name = if limine::cmdline().split_ascii_whitespace().any(|a| a == "browser-app") {
+            "Browser"
+        } else { "native" };
+        let lease = crate::process::Lease::new(name, 0, identity())?;
+        PROCESS_ID.store(lease.id(), Ordering::Relaxed);
+        *OWNER.lock() = Some(lease);
         // A SysV-aligned stack for a freestanding C entry function. There
         // is no caller: applications terminate through the exit syscall.
         return Ok((entry, sp, limine::physical(space.root.as_ptr() as usize)));
@@ -276,6 +334,8 @@ fn prepare(zenapp: bool) -> Result<(u64,u64,u64), &'static str> {
 
 #[cfg(feature = "native-run")]
 pub fn boot(zenapp: bool) {
+    let check_frames = limine::cmdline().split_ascii_whitespace().any(|arg| arg == "coretest");
+    let before = crate::paging::available();
     let (entry,sp,root) = match prepare(zenapp) {
         Ok(state) => state,
         Err(e) => { release(); log::serial_puts("[runelf] "); log::serial_puts(e); log::serial_puts("\n"); return; }
@@ -285,6 +345,7 @@ pub fn boot(zenapp: bool) {
     let mut streams = network.then(crate::net::streams::Streams::default);
     let mut profile = (zenapp && limine::cmdline().split_ascii_whitespace().any(|s| s == "zenapp-profile"))
         .then(profile::Profile::new);
+    BOOT_PROFILE.store(profile.is_some(), Ordering::Relaxed);
     let deadline = timer::ticks() + 9000;
     let mut resume = 0;
     let status = 'process: loop {
@@ -296,19 +357,22 @@ pub fn boot(zenapp: bool) {
             // other native dispatch can run until the next enter() below.
             let f = unsafe { &mut *frame };
             let space = unsafe { &mut *addr_of_mut!(SPACE) };
-            f.rax = if f.rax >= 50 {
+            f.rax = if matches!(f.rax, 50..=60) {
                 streams.as_mut().map_or(-13, |streams| zenapp::tcp_call(streams, space, f))
             } else {
                 profile.as_mut().ok_or(-13i64).and_then(|p| p.call(space, f)).unwrap_or_else(|e| e)
             } as u64;
         }
+        if frame.is_null() {
+            if let Some(profile) = profile.as_mut() { profile.progress(); }
+        }
         resume = RESUME.swap(0, Ordering::Relaxed);
         if let Some(streams) = streams.as_mut() {
             streams.poll();
-            // isr_common saves exactly 512 FX bytes immediately below the
+            // isr_common saves the extended state immediately below the
             // privilege-transition frame. Neither area is in user pages.
-            let fx = unsafe { &mut *(resume as *mut [u8; 512]) };
-            let user = unsafe { &mut *((resume + 512) as *mut interrupt::UserFrame) };
+            let fx = unsafe { &mut *(resume as *mut crate::cpu::State) };
+            let user = unsafe { &mut *((resume + size_of::<crate::cpu::State>()) as *mut interrupt::UserFrame) };
             while !zen_threads::resume_network(user, fx, streams) {
                 if timer::ticks() >= deadline { break 'process 512; }
                 unsafe { asm!("hlt", options(nomem, nostack)); }
@@ -318,12 +382,21 @@ pub fn boot(zenapp: bool) {
             crate::net::poll();
         }
     };
+    BOOT_PROFILE.store(false, Ordering::Relaxed);
     if network {
         BOOT_NETWORK.store(false, Ordering::Relaxed);
         crate::net::disconnect();
         crate::net::poll();
     }
     release();
+    if check_frames {
+        let after = crate::paging::available();
+        log::serial_puts("[memory] native frames before=");
+        log::serial_put_dec(before as u64);
+        log::serial_puts(" after=");
+        log::serial_put_dec(after as u64);
+        log::serial_puts("\n");
+    }
     log::serial_puts("[runelf] status=");
     log::serial_put_dec(status);
     log::serial_puts("\n");
@@ -331,61 +404,96 @@ pub fn boot(zenapp: bool) {
 
 fn enter((entry,sp,root): (u64,u64,u64), zenapp: bool, resume: usize, deadline: u64) -> u64 {
     interrupt::without_interrupts(|| unsafe {
-        let features = core::arch::x86_64::__cpuid(0x80000001).edx;
-        if features & ((1<<20)|(1<<11)) != ((1<<20)|(1<<11)) { return 256; }
+        let _entry = crate::cpu::Pin::new();
+        assert_eq!(crate::cpu::slot(), 0);
         let fs = rdmsr(0xc0000100);
-        let gs = rdmsr(0xc0000101);
-        let saved_msrs = [EFER, 0xc0000081, 0xc0000082, 0xc0000084].map(|id| (id, rdmsr(id)));
         wrmsr(0xc0000100, if zenapp { USER_FS.load(Ordering::Relaxed) } else { 0 });
-        wrmsr(0xc0000101,0);
-        wrmsr(EFER,rdmsr(EFER) | (1<<11) | 1);
-        wrmsr(0xc0000081, (8u64<<32) | (16u64<<48));
-        wrmsr(0xc0000082, native_syscall as *const () as u64);
-        wrmsr(0xc0000084, 0x47700);
+        wrmsr(0xc0000102, 0); // SWAPGS supplies a clean user base.
         DEADLINE = deadline;
         if !zenapp { threads::init(); }
         ZENAPP.store(zenapp, Ordering::Relaxed);
-        let cr4:u64;
-        asm!("mov {}, cr4",out(reg) cr4);
-        // No global TLB aliases, user FSGSBASE or extended AVX state in this runner.
-        asm!("mov cr4, {}",in(reg) cr4 & !((1<<7)|(1<<16)|(1<<18)));
-        let result = native_enter(entry,sp,root,resume);
+        crate::cpu::scalar_gate(zenapp);
+        #[cfg(feature = "native-run")]
+        let remote = (resume != 0 && placement::mask() & 1 == 0)
+            .then_some(placement::resume as unsafe extern "C" fn(usize));
+        #[cfg(not(feature = "native-run"))]
+        let remote = None;
+        if zenapp { zen_threads::account(true); }
+        let result = native_enter(entry,sp,root,resume,remote);
+        if zenapp { zen_threads::account(false); }
+        crate::cpu::scalar_gate(false);
         if zenapp { USER_FS.store(rdmsr(0xc0000100), Ordering::Relaxed); }
         ZENAPP.store(false, Ordering::Relaxed);
-        asm!("mov cr4, {}",in(reg) cr4);
         wrmsr(0xc0000100,fs);
-        wrmsr(0xc0000101,gs);
-        for (id, value) in saved_msrs { wrmsr(id, value); }
         result
     })
 }
 
-pub fn trap(user: &mut interrupt::UserFrame, fx: &mut [u8;512]) -> bool {
-    let f = &mut user.regs;
+pub fn trap(user: &mut interrupt::UserFrame, fx: &mut crate::cpu::State) -> bool {
+    // IRET must never fault on a non-canonical user stack inside the ring-0
+    // return path. A user may set RSP without touching the stack at all.
+    if user.sp >> 47 != 0 || user.regs.rip >> 47 != 0 {
+        if (32..=255).contains(&user.regs.vector) {
+            // A malformed stack must not strand an interrupt in service.
+            interrupt::rust_interrupt_handler(&mut user.regs);
+        }
+        unsafe { native_finish(269) }
+    }
     #[cfg(feature = "native-run")]
-    if ipc::capturing() && (f.vector < 32 || matches!(f.vector, 32 | 256)) {
-        ipc::capture(user, fx);
+    if ipc::capturing() {
+        if user.regs.vector < 32 || matches!(user.regs.vector, 32 | 242 | 256) {
+            ipc::capture(user, fx);
+        }
+        // Other IRQs belong to the device or IPI handler, even while the
+        // BSP happens to be running another thread group.
+        return false;
+    }
+    let handled = dispatch_trap(user, fx, 0, 0);
+    if handled && !ZENAPP.load(Ordering::Relaxed) {
+        threads::deliver(unsafe { &mut *addr_of_mut!(SPACE) }, user, fx);
+    }
+    #[cfg(feature = "native-run")]
+    if handled && placement::mask() & 1 == 0 {
+        placement::run(user, fx);
+    }
+    handled
+}
+
+fn dispatch_trap(user: &mut interrupt::UserFrame, fx: &mut crate::cpu::State,
+                 origin: usize, remote_fault: usize) -> bool {
+    let f = &mut user.regs;
+    if f.vector == 14 && ZENAPP.load(Ordering::Relaxed) {
+        let address = if origin == 0 { crate::page_table::fault_address() } else { remote_fault };
+        let space = unsafe { &mut *addr_of_mut!(SPACE) };
+        match space.resolve_zero(address as u64, f.error_code) {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(_) => unsafe { native_finish(517) },
+        }
     }
     if f.vector < 32 {
         crate::crash::application(f);
         unsafe { native_finish(256 + f.vector) };
     }
-    if f.vector == 32 && timer::ticks() >= unsafe { DEADLINE } {
-        unsafe { crate::io::outb(0x20,0x20); native_finish(512) }
-    }
-    if f.vector == 32 {
-        timer::tick();
-        unsafe {crate::io::outb(0x20,0x20);}
+    if f.vector == 32 || (origin != 0 && f.vector == 242) {
+        // The AP acknowledged its own quantum. Only PIT advances ABI time.
+        if origin == 0 {
+            timer::tick();
+            interrupt::eoi(32);
+        }
+        if timer::ticks() >= unsafe { DEADLINE } { unsafe { native_finish(512) } }
         if BOOT_NETWORK.load(Ordering::Relaxed) { pause(fx); }
         if ZENAPP.load(Ordering::Relaxed) { zen_threads::schedule(user, fx); }
         else { threads::schedule(user,fx); }
+        #[cfg(feature = "native-run")]
+        if BOOT_PROFILE.load(Ordering::Relaxed) { pause(fx); }
         return true;
     }
     if f.vector != 256 { return false; }
     let s = unsafe { &mut *addr_of_mut!(SPACE) };
     if ZENAPP.load(Ordering::Relaxed) {
         #[cfg(feature = "native-run")]
-        if matches!(f.rax, 30..=37 | 50..=60) || (desktop::RUNNING.load(Ordering::Relaxed) && matches!(f.rax, 62 | 64..=69)) {
+        if matches!(f.rax, 30..=37 | 50..=60 | 90..=92) || (desktop::RUNNING.load(Ordering::Relaxed) && matches!(f.rax, 62 | 64..=69)) {
             BROKER_FRAME.store(f as *mut _ as usize, Ordering::Relaxed);
             pause(fx);
         }
@@ -401,14 +509,20 @@ pub fn trap(user: &mut interrupt::UserFrame, fx: &mut [u8;512]) -> bool {
             pause(fx);
         } else if matches!(f.rax, 12..=14 | 16) {
             f.rax = zenapp::stream_call(s, f, network) as u64;
-        } else if (20..=29).contains(&f.rax) {
+        } else if f.rax == 99 {
+            f.rax = origin as u64;
+        } else if matches!(f.rax, 20..=29 | 84 | 85 | 97 | 98) {
             zen_threads::dispatch(s, user, fx);
         } else {
             f.rax = zenapp::dispatch(s, f) as u64;
         }
         return true;
     }
-    if matches!(f.rax,56|60|186|202|218|231) {
+    if f.rax == 309 {
+        f.rax = threads::getcpu(s, f.rdi, f.rsi, origin as u32) as u64;
+        return true;
+    }
+    if matches!(f.rax,13..=15|24|35|56|60|62|127|186|200|202..=204|218|230|231|234) {
         threads::call(s,user,fx);
         return true;
     }

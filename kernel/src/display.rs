@@ -15,7 +15,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 pub(crate) mod gpu;
 pub(crate) mod intel;
-mod queue;
+pub(crate) mod queue;
 
 use crate::io::{inw, outw};
 use crate::pci;

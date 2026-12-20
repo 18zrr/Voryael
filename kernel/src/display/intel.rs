@@ -46,8 +46,8 @@ impl Driver {
         }
         let page = |off| unsafe { pci::device::map(base + off, 4096) };
         Ok(Self {
-            commands: Dma::new(false)?,
-            target: Dma::new(false)?,
+            commands: Dma::new(pci::device::Function(0, 2, 0), false)?,
+            target: Dma::new(pci::device::Function(0, 2, 0), false)?,
             poisoned: false,
             display: [page(0x70000)?, page(0x71000)?, page(0x72000)?],
             ring: page(0x22000)?,

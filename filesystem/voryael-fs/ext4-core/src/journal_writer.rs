@@ -1,0 +1,482 @@
+// Adapted from rust-fs-ext4 caf015b339a697936289c0b35eff540ea0c76a9b (MIT, see LICENSES/ext4-core.txt).
+//! JBD2 live-write side: serialize a transaction, write it to the journal
+//! inode, then apply the writes to their final fs locations and mark the
+//! journal clean.
+//!
+//! The replay-side dual is [`crate::journal_apply`] (which the mount path
+//! calls when the journal is dirty). The serialization dual is
+//! [`crate::transaction::Transaction`] (which builds the journal-format
+//! bytes). This module is the glue: it owns the journal inode's logical→
+//! physical map, the JBD2 superblock cursor (`start` + `sequence`), and
+//! the five barriers separating the transaction phases.
+//!
+//! ## Crash-safety contract — "journal then immediate checkpoint"
+//!
+//! Each [`JournalWriter::commit`] call performs five fenced steps:
+//!
+//! ```text
+//!   1. Write descriptor/data/revokes into the ring → flush. Write commit
+//!      → flush. The owner set `needs_recovery` before admitting writes.
+//!   2. Set jsb.start to this transaction, keep jsb.sequence as-is →
+//!      flush.
+//!   3. Write each fs block in the transaction to its final on-disk
+//!      location → flush.
+//!   4. Set jsb.start = 0 (clean), bump jsb.sequence → flush.
+//!      A managed mount keeps `needs_recovery` until finish().
+//! ```
+//!
+//! `needs_recovery` (`INCOMPAT_RECOVER`) is what Linux replays on: a
+//! filesystem without it has its journal wiped at mount, whatever `s_start`
+//! says (#228). So it reaches the disk before the journal is marked dirty,
+//! and a transaction that journals the superblock block carries it set,
+//! or step 3 would clear it while the journal is still live. Only a
+//! successful finish clears the marker on an active mount.
+//!
+//! Crash analysis:
+//!
+//! - Crash before step 2: jsb.start unchanged → walker yields empty plan
+//!   → the partially-written journal is ignored.
+//! - Crash between 2 and 3: jsb.start != 0 → walker reads one transaction,
+//!   replay applies the writes (idempotent with what step 3 would have
+//!   written).
+//! - Crash between 3 and 4: same — replay re-applies; final-location
+//!   bytes are already what they would be after replay, so it's a no-op.
+//! - Crash after 4: clean state, walker yields empty plan.
+//!
+//! ## Limitations (deferred to later Phase 5 sub-items)
+//!
+//! - Transactions are bounded by `max_len - 2` blocks (one for sb, one for
+//!   commit). Large file writes that exceed the journal capacity must be
+//!   split by the caller; this module errors on overflow.
+//! - No batching across calls. Every commit checkpoints immediately, so
+//!   the journal only ever holds one transaction at rest. This is
+//!   correctness-first; ring-style batching is a Phase 8 perf concern.
+//! - The JBD2 superblock checksum (`s_checksum` at 0xFC) is recomputed by
+//!   `write_jsb` whenever the journal is checksummed (CSUM_V2/V3), because we
+//!   mutate `s_start` + `s_sequence` on every commit. A real Linux kernel AND
+//!   `e2fsck` REFUSE a checksummed journal whose superblock checksum is stale
+//!   ("Journal superblock is corrupt"), so leaving it unrecomputed bricks the
+//!   fs on the next mount. v1 journals have no such field and are untouched.
+
+use crate::block_io::BlockDevice;
+use crate::error::{Error, Result};
+use crate::fs::Filesystem;
+use crate::jbd2::{self, JournalSuperblock, JBD2_MAGIC_NUMBER};
+use crate::prelude::Vec;
+use crate::transaction::Transaction;
+
+/// Owns the live-write side of the JBD2 journal. Built once at mount time
+/// (when the FS has a journal); reused across every mutating capi call.
+///
+/// Cheap to construct (one inode read + extent walk). Not thread-safe; the
+/// outer Filesystem lock must serialize mutating ops anyway.
+pub struct JournalWriter {
+    healthy: bool,
+    /// `physical_map[logical]` is the fs physical block backing journal
+    /// logical block `logical`. Length = `jsb.max_len`. Block 0 is the
+    /// JBD2 superblock; blocks 1.. carry transactions.
+    physical_map: Vec<u64>,
+    cursor: usize,
+    /// Block size of the underlying device (matches `jsb.block_size`).
+    block_size: u32,
+    /// Cached JBD2 superblock — mutated in memory + flushed to disk on
+    /// every commit. The on-disk truth always matches this between calls.
+    jsb: JournalSuperblock,
+    /// How many blocks the filesystem has, so a write can be checked
+    /// against it after the mount has gone out of scope.
+    blocks_count: u64,
+}
+
+/// Whether a journal of `max_len` blocks fits both its inode and the device.
+fn journal_len_fits(
+    max_len: u32,
+    inode_size: u64,
+    block_size: u32,
+    device_bytes: u64,
+) -> Result<()> {
+    let block_size = u64::from(block_size.max(1));
+    if u64::from(max_len) > inode_size / block_size {
+        return Err(Error::Corrupt(
+            "journal declares more blocks than its inode holds",
+        ));
+    }
+    if u64::from(max_len) > device_bytes / block_size {
+        return Err(Error::Corrupt(
+            "journal declares more blocks than the device holds",
+        ));
+    }
+    Ok(())
+}
+
+impl JournalWriter {
+    /// Open the writer for a mounted filesystem.
+    ///
+    /// Returns `Ok(None)` when the FS has no journal (`s_journal_inum == 0`)
+    /// — such a filesystem cannot be mounted writable.
+    /// Returns `Err` when the journal is misconfigured (e.g. the journal
+    /// inode is missing or unparsable).
+    ///
+    /// Flavor-aware: walks the journal inode's block tree via
+    /// [`crate::indirect::map_logical_any`], so ext3 journals (legacy
+    /// indirect block pointers) work the same as ext4 ones (extent tree).
+    pub fn open(fs: &Filesystem) -> Result<Option<Self>> {
+        let Some(jsb) = jbd2::read_superblock(fs)? else {
+            return Ok(None);
+        };
+        jsb.validate_recovery(fs.sb.block_size(), fs.sb.blocks_count)?;
+        let (jinode, raw) = fs.read_inode_verified(fs.sb.journal_inode)?;
+        if !jinode.has_extents()
+            || jinode.size != u64::from(jsb.max_len) * u64::from(jsb.block_size)
+            || fs.sb.raw[0xfd] != 1
+            || fs.sb.raw[0x10c..0x148] != raw[40..100]
+            || fs.sb.raw[0x148..0x14c] != raw[108..112]
+            || fs.sb.raw[0x14c..0x150] != raw[4..8]
+        {
+            return Err(Error::Corrupt(
+                "journal inode disagrees with superblock backup",
+            ));
+        }
+
+        // Build the full physical map up-front. For typical 32 MiB journals
+        // at 4 KiB blocks that's 8192 entries — tiny. Allocates once at
+        // mount; every commit then does a constant-time index.
+        let bs = fs.sb.block_size();
+        // A JOURNAL IS INSIDE THE FILESYSTEM IT JOURNALS.
+        //
+        // `s_maxlen` is a raw `u32` and nothing bounds it: 0xFFFFFFFF
+        // reserved 34 GB here before a block was mapped, which
+        // `handle_alloc_error` answers by aborting -- past
+        // `ffi_guard`'s `catch_unwind`, killing the host extension.
+        // The journal's blocks are filesystem blocks, so there cannot
+        // be more of them than the filesystem has.
+        if u64::from(jsb.max_len) > fs.sb.blocks_count {
+            return Err(Error::Corrupt(
+                "journal declares more blocks than the filesystem holds",
+            ));
+        }
+        // `s_blocks_count` is a raw field too, so the bound above is only as
+        // good as the image (#182). Two that are not the superblock's to
+        // choose: the journal inode's own length, which is the check the
+        // kernel makes ("journal file too short"), and the device, which a
+        // journal on it cannot outgrow. `i_size` is raw as well; the device
+        // bound is the one that caps the reservation below.
+        journal_len_fits(jsb.max_len, jinode.size, bs, fs.dev.size_bytes())?;
+
+        // NOR OVER THE BLOCKS EVERY MOUNT READS FIRST (#183). A commit
+        // writes wherever this map says, and `journal_apply::byte_offset_in`
+        // refuses only a block past the filesystem or the device -- block 0
+        // passes, and a journal inode mapping a logical block there put the
+        // first commit's descriptor over the primary superblock. So a
+        // mapping onto block 0, the superblock, group 0's descriptor table
+        // or its reserved growth, or past the end, is refused here, once,
+        // rather than trusted at every write.
+        let descriptor_bytes = fs.sb.block_group_count() * u64::from(fs.sb.desc_size);
+        let group0_metadata_end = u64::from(fs.sb.first_data_block)
+            + 1
+            + descriptor_bytes.div_ceil(u64::from(bs))
+            + u64::from(fs.sb.reserved_gdt_blocks);
+        // The native formatter assigns one contiguous journal in group zero
+        // after the inode table, root and lost+found. Do not let a remapped
+        // journal alias either bitmap or an inode table.
+        let group = fs
+            .groups
+            .first()
+            .ok_or(Error::Corrupt("missing group zero"))?;
+        let table_len = (u64::from(fs.sb.inodes_per_group) * u64::from(fs.sb.inode_size))
+            .div_ceil(u64::from(bs));
+        let first =
+            group.inode_table + table_len + 1 + u64::from(crate::mkfs::lost_found_blocks(bs));
+        if group.block_bitmap != group0_metadata_end
+            || group.inode_bitmap != group.block_bitmap + 1
+            || group.inode_table != group.inode_bitmap + 1
+            || first + u64::from(jsb.max_len) > u64::from(fs.sb.blocks_per_group)
+        {
+            return Err(Error::Unsupported("non-native journal group layout"));
+        }
+        let mut physical_map = Vec::with_capacity(jsb.max_len as usize);
+        for logical in 0..jsb.max_len as u64 {
+            let phys = crate::indirect::map_logical_any(
+                &jinode.block,
+                jinode.flags,
+                fs.dev.as_ref(),
+                bs,
+                logical,
+            )?
+            .ok_or(Error::Corrupt(
+                "journal_writer: journal inode has unmapped logical block",
+            ))?;
+            if phys != first + logical || phys >= fs.sb.blocks_count {
+                return Err(Error::Corrupt(
+                    "journal_writer: journal outside its reserved extent",
+                ));
+            }
+            physical_map.push(phys);
+        }
+
+        Ok(Some(Self {
+            cursor: 1 + (jsb.sequence.wrapping_sub(1) as usize % (jsb.max_len as usize - 1)),
+            healthy: true,
+            blocks_count: fs.sb.blocks_count,
+            physical_map,
+            block_size: bs,
+            jsb,
+        }))
+    }
+
+    /// Begin a new transaction with the next sequence number. Caller adds
+    /// writes, then calls [`Self::commit`] to publish.
+    pub fn begin(&self) -> Transaction {
+        Transaction::begin(
+            self.jsb.sequence,
+            self.block_size,
+            self.jsb.uses_64bit(),
+            // CSUM_V3 ALONE. `Transaction::begin`'s last parameter is
+            // "does this journal use v3 tags", and it was handed "does
+            // this journal use checksums at all" -- so on a CSUM_V2
+            // journal the encoder laid 16-byte v3 tags while both this
+            // crate's reader (`journal.rs`, keyed on CSUM_V3) and the
+            // kernel parse classical ones. Tag 0 aliases
+            // correctly, which hid it on single-block transactions;
+            // from tag 1 on, the reader takes the writer's zeroed
+            // checksum slot as `t_blocknr` -- fs block 0 -- so a
+            // recovery replays a data block onto the ext4 superblock.
+            // Every mkdir, create and unlink is multi-block.
+            self.jsb.uses_csum_v3(),
+        )
+    }
+
+    /// The capacity (in fs blocks) the caller can fit into one transaction.
+    /// One block is reserved for the JBD2 superblock; the remaining
+    /// `max_len - 1` carry [descriptor, data..., (revoke), commit].
+    pub fn max_blocks_per_transaction(&self) -> usize {
+        // -1 for sb. Caller's writes also need a descriptor + commit slot,
+        // so payload-only capacity is roughly `max_len - 3` data blocks
+        // when the descriptor's tag table fits in one block. We expose the
+        // raw upper bound here; the commit path enforces the real limit.
+        (self.jsb.max_len as usize).saturating_sub(1)
+    }
+
+    /// Publish a transaction crash-safely (see module docs for the five-
+    /// fence ordering). On success, the in-memory JSB is up-to-date and
+    /// the on-disk JSB has been written back twice (dirty marker + clean
+    /// marker).
+    pub fn commit(&mut self, dev: &dyn BlockDevice, tx: &Transaction) -> Result<()> {
+        if !self.healthy {
+            return Err(Error::Corrupt("journal writer failed; reopen for recovery"));
+        }
+        self.commit_inner(dev, tx)
+    }
+
+    pub(crate) fn retire(&mut self) {
+        self.healthy = false;
+    }
+
+    /// False once a commit failed after its first device write: the log and
+    /// the final locations are then in a state only a fresh replay can judge,
+    /// so this writer refuses every later commit. A refusal before any write
+    /// (read-only device, stale sequence, oversized transaction) leaves the
+    /// device untouched and the writer usable.
+    pub fn is_healthy(&self) -> bool {
+        self.healthy
+    }
+
+    fn commit_inner(&mut self, dev: &dyn BlockDevice, tx: &Transaction) -> Result<()> {
+        if !dev.is_writable() {
+            return Err(Error::ReadOnly);
+        }
+
+        // Sanity: the transaction's seq must match what we handed out from
+        // begin(). A mismatch means the caller built it with a stale
+        // writer or skipped begin() — either is a programming error that
+        // could corrupt the journal.
+        if tx.sequence != self.jsb.sequence {
+            return Err(Error::Corrupt(
+                "journal_writer: transaction sequence does not match writer state",
+            ));
+        }
+
+        // EVERY WRITE IS ONE BLOCK OF THIS VOLUME (#327). `writes` and
+        // `block_size` are public, so `add_write`'s length check can be
+        // bypassed: a 2x-block entry overwrote the block after its target,
+        // and a short superblock entry panicked below. Checked before any
+        // I/O, so a refusal leaves the device untouched.
+        if tx.block_size != self.block_size {
+            return Err(Error::InvalidArgument(
+                "journal_writer: transaction block size does not match the volume",
+            ));
+        }
+        if tx
+            .writes
+            .iter()
+            .any(|w| w.bytes.len() != self.block_size as usize)
+        {
+            return Err(Error::InvalidArgument(
+                "journal_writer: a journaled write is not exactly one block",
+            ));
+        }
+
+        // The superblock block, if journaled, keeps `needs_recovery` set
+        // until step 4 clears it (#228) -- in every write to it, since a
+        // transaction may carry more than one and step 3 applies them all
+        // in order.
+        let sb_block = self.sb_block();
+        let patched;
+        let tx = if tx.writes.iter().any(|w| w.fs_block == sb_block) {
+            let mut copy = tx.clone();
+            let off = self.sb_offset_in_block();
+            for w in copy.writes.iter_mut().filter(|w| w.fs_block == sb_block) {
+                crate::journal_apply::set_needs_recovery_in(&mut w.bytes[off..off + 1024], true);
+            }
+            patched = copy;
+            &patched
+        } else {
+            tx
+        };
+
+        // With every checksum the journal declares: a zero there is a
+        // transaction Linux's recovery stops at (#80).
+        let blocks = tx.commit_for(&self.jsb)?;
+        if blocks.is_empty() {
+            return Ok(()); // empty transaction is a no-op
+        }
+        if blocks.len() > self.max_blocks_per_transaction() {
+            return Err(Error::Corrupt(
+                "journal_writer: transaction too large for journal",
+            ));
+        }
+
+        for w in &tx.writes {
+            crate::journal_apply::byte_offset_in(
+                w.fs_block,
+                self.blocks_count,
+                self.block_size,
+                dev.size_bytes(),
+            )?;
+            if self.physical_map.contains(&w.fs_block) {
+                return Err(Error::Corrupt("journal write targets journal"));
+            }
+        }
+        // From the first write on, a failure leaves the device in a state
+        // only a fresh replay can judge; cleared again once step 4 is done.
+        self.healthy = false;
+
+        // Slot zero is the JSB. Never publish a commit before stable payload.
+        let txn_first_jblock = self.cursor;
+        let capacity = self.max_blocks_per_transaction();
+        for (i, block) in blocks.iter().enumerate() {
+            if i + 1 == blocks.len() {
+                dev.flush()?;
+            }
+            let jblock_idx = 1 + (txn_first_jblock - 1 + i) % capacity;
+            let phys = self.physical_map[jblock_idx];
+            // The journal inode's extent tree says where its blocks
+            // are, and it is metadata off the disk like any other. The
+            // replay side checks this (`journal_apply::byte_offset_of`);
+            // the writer did not, so a journal inode mapping logical
+            // block 1 to fs block 0 put the first journalled operation's
+            // descriptor over the ext4 superblock.
+            let at = crate::journal_apply::byte_offset_in(
+                phys,
+                self.blocks_count,
+                self.block_size,
+                dev.size_bytes(),
+            )?;
+            dev.write_at(at, block)?;
+        }
+        dev.flush()?;
+
+        // -- Step 2: mark journal dirty. start = first txn block; sequence
+        //    unchanged so the walker matches our header_sequence.
+        self.jsb.start = txn_first_jblock as u32;
+        self.write_jsb(dev)?;
+        dev.flush()?;
+
+        // -- Step 3: apply writes to final-location fs blocks.
+        for w in &tx.writes {
+            let at = crate::journal_apply::byte_offset_in(
+                w.fs_block,
+                self.blocks_count,
+                self.block_size,
+                dev.size_bytes(),
+            )?;
+            dev.write_at(at, &w.bytes)?;
+        }
+        dev.flush()?;
+
+        // -- Step 4: mark journal clean + advance sequence.
+        self.jsb.start = 0;
+        self.jsb.sequence = self.jsb.sequence.wrapping_add(1);
+        self.write_jsb(dev)?;
+        dev.flush()?;
+
+        self.cursor = 1 + (txn_first_jblock - 1 + blocks.len()) % capacity;
+        self.healthy = true;
+        Ok(())
+    }
+
+    /// The blocks the journal's inode maps, in order.
+    pub(crate) fn blocks(&self) -> &[u64] {
+        &self.physical_map
+    }
+
+    /// The fs block holding the primary superblock: 0, or 1 at 1 KiB.
+    fn sb_block(&self) -> u64 {
+        crate::superblock::SUPERBLOCK_OFFSET / u64::from(self.block_size)
+    }
+
+    fn sb_offset_in_block(&self) -> usize {
+        (crate::superblock::SUPERBLOCK_OFFSET % u64::from(self.block_size)) as usize
+    }
+
+    /// Re-emit the JBD2 superblock at journal logical block 0 from the
+    /// in-memory `self.jsb`. Patches only the fields we mutate
+    /// (`s_start`, `s_sequence`, `s_header.h_sequence`); leaves all other
+    /// bytes (including the v2 checksum trailer) intact by reading the
+    /// existing block first.
+    ///
+    /// Big-endian on disk per JBD2 convention.
+    fn write_jsb(&self, dev: &dyn BlockDevice) -> Result<()> {
+        let bs_u64 = self.block_size as u64;
+        let phys = self.physical_map[0];
+        let mut buf = vec![0u8; self.block_size as usize];
+        dev.read_at(phys * bs_u64, &mut buf)?;
+
+        // Verify what we read still looks like our journal sb. A bit-flip
+        // here would silently brick the journal; better to refuse.
+        let magic = u32::from_be_bytes(buf[0x00..0x04].try_into().unwrap());
+        if magic != JBD2_MAGIC_NUMBER {
+            return Err(Error::Corrupt(
+                "journal_writer: jsb block lost its magic between mount and commit",
+            ));
+        }
+        let block_type = u32::from_be_bytes(buf[0x04..0x08].try_into().unwrap());
+        if block_type != self.jsb.block_type {
+            return Err(Error::Corrupt(
+                "journal_writer: jsb block_type changed since mount",
+            ));
+        }
+
+        // h_sequence (header) at 0x08, s_sequence at 0x18, s_start at 0x1C.
+        // Kernel keeps h_sequence == s_sequence on the sb; we mirror that.
+        buf[0x08..0x0C].copy_from_slice(&self.jsb.sequence.to_be_bytes());
+        buf[0x18..0x1C].copy_from_slice(&self.jsb.sequence.to_be_bytes());
+        buf[0x1C..0x20].copy_from_slice(&self.jsb.start.to_be_bytes());
+
+        // Recompute the JBD2 superblock checksum (s_checksum at 0xFC) when the
+        // journal is checksummed (CSUM_V2/V3). It covers the whole 1024-byte
+        // journal_superblock_t with s_checksum zeroed, seeded ~0 — the journal
+        // is self-contained, so this is NOT the fs metadata_csum seed. Leaving
+        // it stale after mutating s_start/s_sequence makes a real kernel and
+        // e2fsck refuse the journal ("Journal superblock is corrupt"). v1
+        // journals carry no such field; their bytes are left intact.
+        if self.jsb.uses_csum_v2_or_v3() {
+            const JSB_LEN: usize = 1024; // sizeof(journal_superblock_t)
+            buf[0xFC..0x100].copy_from_slice(&0u32.to_be_bytes());
+            let csum = crate::checksum::linux_crc32c(!0, &buf[..JSB_LEN]);
+            buf[0xFC..0x100].copy_from_slice(&csum.to_be_bytes());
+        }
+
+        dev.write_at(phys * bs_u64, &buf)?;
+        Ok(())
+    }
+}

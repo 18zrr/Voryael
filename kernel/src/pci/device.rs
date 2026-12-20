@@ -8,6 +8,20 @@ pub(crate) type Result<T> = core::result::Result<T, &'static str>;
 pub(crate) struct Function(pub u8, pub u8, pub u8);
 
 impl Function {
+    /// Restore PCI D0 before using device registers.
+    pub fn power_up(self) -> Result<()> {
+        if let Some(p) = self.cap(1).filter(|p| *p <= 0xf8) {
+            let pm = self.word(p + 4);
+            if pm & 3 != 0 {
+                self.set_word(p + 4, pm & !0x8003);
+                let start = crate::timer::ticks();
+                wait(5, || {
+                    crate::timer::ticks().wrapping_sub(start) >= 2 && self.word(p + 4) & 3 == 0
+                })?;
+            }
+        }
+        Ok(())
+    }
     fn read(self, off: u8) -> u32 {
         super::read(self.0, self.1, self.2, off)
     }
@@ -41,7 +55,13 @@ impl Function {
 
     /// Mask firmware interrupt routes before taking ownership of the device.
     pub fn enable(self) {
+        self.mask_interrupts();
         self.set_word(4, self.word(4) | 0x406);
+        super::registry::master(self, true);
+    }
+
+    fn mask_interrupts(self) {
+        self.set_word(4, self.word(4) | 0x400);
         for (id, enable) in [(5, 1), (17, 0x8000)] {
             if let Some(p) = self.cap(id) {
                 self.set_word(p + 2, self.word(p + 2) & !enable);
@@ -50,7 +70,9 @@ impl Function {
     }
 
     pub fn stop_dma(self) {
+        self.mask_interrupts();
         self.set_word(4, self.word(4) & !4);
+        super::registry::master(self, false);
     }
 
     /// Configure one fixed BSP message. Never reuse firmware vector addresses.
@@ -60,18 +82,28 @@ impl Function {
         if let Some(p) = self.cap(17).filter(|p| *p <= 0xf4) {
             let table = self.read(p + 4);
             let off = (table & !7) as usize;
-            if table & 7 == 0 && bar.contains(off, 16) {
-                let ctl = self.word(p + 2);
+            let ctl = self.word(p + 2);
+            let entries = (ctl as usize & 0x7ff) + 1;
+            if table & 7 == 0 && bar.contains(off, 16 * entries) {
                 self.set_word(p + 2, ctl | 0xc000);
-                bar.put(off + 12, 1);
+                for i in 0..entries {
+                    bar.put(off + 16 * i + 12, 1);
+                }
                 bar.put(off, addr);
                 bar.put(off + 4, 0);
                 bar.put(off + 8, vector.into());
                 bar.put(off + 12, 0);
                 self.set_word(p + 2, (ctl | 0x8000) & !0x4000);
+                super::registry::route(self, vector);
                 return Some("MSI-X");
             }
         }
+        self.msi(vector)
+    }
+
+    /// Gen3's single-message CSR mode does not use MSI-X IVAR routing.
+    pub fn msi(self, vector: u8) -> Option<&'static str> {
+        let addr = 0xfee00000 | u32::from(crate::smp::message_destination()?) << 12;
         if let Some(p) = self.cap(5).filter(|p| *p <= 0xe8) {
             let ctl = self.word(p + 2) & !(7 << 4);
             self.write(p + 4, addr);
@@ -86,6 +118,7 @@ impl Function {
                 self.write(data + 4, self.read(data + 4) & !1);
             }
             self.set_word(p + 2, ctl | 1);
+            super::registry::route(self, vector);
             return Some("MSI");
         }
         None
@@ -95,7 +128,28 @@ impl Function {
         self.memory_bar(0)
     }
 
+    /// PVH uses the startup identity map instead of the Limine MMIO window.
+    pub fn ethernet_bar(self) -> Result<Bar> {
+        if limine::is_active() {
+            return self.bar0();
+        }
+        let v = self.read(0x10);
+        if v & 7 != 0 || !(0x80000000..0xfff00000).contains(&v) {
+            return Err("unsupported legacy NIC BAR");
+        }
+        Ok(Bar {
+            base: (v & !15) as usize,
+            len: 0x20000,
+        })
+    }
+
     pub fn memory_bar(self, index: u8) -> Result<Bar> {
+        self.memory_prefix(index, 1 << 20)
+    }
+
+    /// Map only the part used by this driver. In particular, a persistent
+    /// crash buffer takes one page irrespective of the backing file size.
+    pub(crate) fn memory_prefix(self, index: u8, limit: u64) -> Result<Bar> {
         if index >= 6 {
             return Err("invalid BAR index");
         }
@@ -135,7 +189,7 @@ impl Function {
         {
             return Err("unassigned or invalid BAR");
         }
-        let bar = unsafe { map(base, size.min(1 << 20) as usize) }?;
+        let bar = unsafe { map(base, size.min(limit) as usize) }?;
         self.set_word(4, cmd | 2);
         Ok(bar)
     }
@@ -147,6 +201,10 @@ pub(crate) struct Bar {
     len: usize,
 }
 impl Bar {
+    /// Raw address only for drivers that have checked their entire register aperture.
+    pub(crate) fn base(self) -> usize {
+        self.base
+    }
     pub fn region(self, off: usize, len: usize) -> Result<Self> {
         if off % 4 != 0 || !self.contains(off, len) {
             return Err("invalid capability extent");
@@ -194,9 +252,15 @@ impl Bar {
 #[repr(align(4096))]
 struct Table([u64; 512]);
 static mut TABLES: [Table; 3] = [const { Table([0; 512]) }; 3];
-static mut USED: usize = 0;
+static USED: crate::sync::SpinLock<usize> = crate::sync::SpinLock::new(0);
 /// Caller must own the physical MMIO aperture and supply page-aligned extents.
 pub(crate) unsafe fn map(phys: u64, len: usize) -> Result<Bar> {
+    if phys == 0 || !phys.is_multiple_of(4096) || len == 0 || !len.is_multiple_of(4096)
+        || phys.checked_add(len as u64).is_none_or(|end| end > 1 << 52)
+    {
+        return Err("invalid MMIO extent");
+    }
+    let mut used = USED.lock();
     let (cr3, cr4): (usize, usize);
     asm!("mov {}, cr3","mov {}, cr4",out(reg) cr3,out(reg) cr4);
     if cr4 & (1 << 12) != 0 {
@@ -205,7 +269,7 @@ pub(crate) unsafe fn map(phys: u64, len: usize) -> Result<Bar> {
     let t = ptr::addr_of_mut!(TABLES).cast::<Table>();
     let root = ((cr3 & 0x000f_ffff_ffff_f000) + limine::hhdm_offset() as usize) as *mut u64;
     const SLOT: usize = 508;
-    if USED == 0 {
+    if *used == 0 {
         if root.add(SLOT).read_volatile() != 0 {
             return Err("MMIO window occupied");
         }
@@ -215,33 +279,36 @@ pub(crate) unsafe fn map(phys: u64, len: usize) -> Result<Bar> {
             .write_volatile(limine::physical(t as usize) | 3);
     }
     let pages = len / 4096;
-    if USED + pages > 512 {
+    if *used + pages > 512 {
         return Err("MMIO window exhausted");
     }
-    let base = (0xffff_0000_0000_0000 | SLOT << 39) + USED * 4096;
+    let base = (0xffff_0000_0000_0000 | SLOT << 39) + *used * 4096;
     for i in 0..pages {
-        (*t.add(2)).0[USED + i] = (phys + i as u64 * 4096) | 0x1b;
+        (*t.add(2)).0[*used + i] = (phys + i as u64 * 4096) | 0x1b | (1 << 63);
         asm!("invlpg [{}]",in(reg) (base+i*4096),options(nostack));
     }
-    USED += pages;
+    *used += pages;
     Ok(Bar { base, len })
 }
 
 /// One zeroed, physically contiguous 4 KiB DMA page (x86 cache-coherent DMA).
-pub(crate) struct Dma(Frame);
+pub(crate) struct Dma {
+    // Rust drops fields in declaration order. Revoke before Frame::drop.
+    _mapping: Option<super::iommu::Mapping>,
+    frame: Frame,
+}
 impl Dma {
-    pub fn new(wide: bool) -> Result<Self> {
-        let f = Frame::allocate().ok_or("no DMA frames")?;
-        if !wide && f.physical() as u64 + 4095 > u32::MAX as u64 {
-            return Err("DMA address above 4 GiB");
-        }
-        Ok(Self(f))
+    pub fn new(device: Function, wide: bool) -> Result<Self> {
+        let f = Frame::below(if wide { usize::MAX } else { u32::MAX as usize })
+            .ok_or("no addressable DMA frames")?;
+        let mapping = super::iommu::Mapping::grant(device, f.physical(), 4096)?;
+        Ok(Self { _mapping: mapping, frame: f })
     }
     pub fn addr(&self) -> u64 {
-        self.0.physical() as u64
+        self.frame.physical() as u64
     }
     pub fn ptr(&self) -> *mut u8 {
-        self.0.pointer()
+        self.frame.pointer()
     }
     pub fn get(&self, word: usize) -> u32 {
         assert!(word < 1024);

@@ -1,6 +1,7 @@
 """Boot real QEMU PCI/USB controller models using only private raw image files."""
 import argparse
 import hashlib
+import os
 import re
 import subprocess
 import tempfile
@@ -14,7 +15,8 @@ from test_desktop_polish import boot, fixture_file
 
 
 def image(work, kernel, cmdline):
-    loader = Path(subprocess.check_output(["limine", "--print-datadir"], text=True).strip())
+    loader = Path(os.environ.get("LIMINE_DIR") or
+                  subprocess.check_output(["limine", "--print-datadir"], text=True).strip())
     config = work / "limine.conf"
     config.write_text("timeout: 0\n/Hardware test\n    protocol: limine\n"
                       "    kernel_path: boot():/kernel.bin\n    resolution: 1024x768x32\n"
@@ -103,8 +105,18 @@ def verify(work, kernel, live_iso):
         await_log(work, "boot keyboard ready", 3)
         vm.enter("touch storage.txt")
         vm.enter("put storage.txt durable")
+        vm.enter("clear")
         vm.enter("cat storage.txt")
         await_log(work, "\ndurable\n")
+        # Compare the file's rendered output against an independent shell
+        # echo. Serial-only output leaves a blank row in Terminal.
+        vm.enter("echo durable")
+        await_log(work, "\ndurable\n", 2)
+        screen = vm.shot()
+        assert screen.size == (1024, 768)
+        preview = screen.crop((118, 136, 188, 156))
+        echo = screen.crop((118, 176, 188, 196))
+        assert len(echo.getcolors()) > 1 and preview.tobytes() == echo.tobytes()
         vm.enter("restart")
         await_log(work, "[nvme] flushed and shut down")
         await_log(work, "boot count = 0x2")
@@ -116,7 +128,7 @@ def verify(work, kernel, live_iso):
         await_log(work, "ISO9660 KERNEL.BIN ELF read")
     assert digest(other) == before and digest(sibling) == sibling_before
     assert fixture_file(disk, "storage.txt") == manifest
-    print("PASS: USB CD boot and ISO read; HID reports/detach/reattach, hub keyboard; NVMe IRQ, file write, clean and cold reboot")
+    print("PASS: USB CD boot and ISO read; HID reports/detach/reattach, hub keyboard; NVMe IRQ, file write, rendered cat, clean and cold reboot")
 
     before_disk = digest(disk)
     with boot(iso, work, other, nvme(disk, ",logical_block_size=4096,physical_block_size=4096")):
@@ -161,15 +173,29 @@ def verify(work, kernel, live_iso):
     print("PASS: MSI-only xHCI input; absent selected NVMe did not redirect to ATA")
     live_target = work / "live-target.img"
     create_data_image(live_target, 32)
-    with boot(live_iso, work, live_target, [*controller, "-device", "usb-kbd,bus=x.0,port=2"],
+    wide = "[ata] PIIX3 primary: 32-bit PIO writes"
+    with boot(live_iso, work, live_target, ["-cpu", "max", *controller, "-device", "usb-kbd,bus=x.0,port=2"],
               boot_media=usb_source(live_iso)) as vm:
         await_log(work, "ISO9660 KERNEL.BIN ELF read")
+        await_log(work, wide)
+        vm.enter("pci")
+        assert await_log(work, "[pci] devices found:", 2).count(wide) == 1
         vm.enter("touch storage.txt")
         vm.enter("put storage.txt durable")
         vm.enter("cat storage.txt")
         await_log(work, "\ndurable\n")
     assert b"durable" == fixture_file(live_target, "storage.txt")
-    print("PASS: packaged Live ISO booted as USB optical media and saved the file on default ATA")
+    # Keep the drive and chipset identical, but require the conservative
+    # word path. Read the dword writer's file after a cold start, then
+    # verify the word writer's replacement independently on the host.
+    with boot(live_iso, work, live_target, ["-cpu", "max,hypervisor=off"]) as vm:
+        vm.enter("cat storage.txt")
+        assert wide not in await_log(work, "\ndurable\n")
+        vm.enter("put storage.txt portable")
+        vm.enter("cat storage.txt")
+        await_log(work, "\nportable\n")
+    assert b"portable" == fixture_file(live_target, "storage.txt")
+    print("PASS: packaged Live USB optical, PIIX3 32-bit PIO writes, cold read and 16-bit fallback")
 
 
 if __name__ == "__main__":

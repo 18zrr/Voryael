@@ -1,6 +1,19 @@
 # Release notes
 
-**Voryael v0.6.0 — Eclipse** is published. See the [current release
+**[Voryael v0.7.0 — Pulsar](https://github.com/18zrr/Voryael/releases/tag/v0.7.0)**.
+See the [system requirements](../../README.md#pulsar-system-requirements),
+[changelog](../../RELEASE_NOTES.md), [ext4 installer record](../filesystem-overhaul-progress.md#pulsar-kernel-media)
+and [desktop verification](../visual-overhaul-progress.md#pulsar-native-dock).
+The installer includes the new [native dock](../desktop_manual.md#dock),
+shared Launchpad pins, grouped Explorer windows and dock-specific motion
+and material settings. [Native networking](../wifi.md) adds VirtIO-Net,
+E1000e, interface selection, network diagnostics and experimental Intel
+Gen3 Wi-Fi with offline firmware and per-account encrypted profiles.
+The [Pulsar kernel](../overhaul-progress.md#pulsar-kernel-checkpoints)
+adds 32-CPU QEMU coverage, weighted preemption, migration, reclaimable
+anonymous memory, bounded Intel DMA remapping and runtime statistics.
+
+**Voryael v0.6.0 — Eclipse** is published. See the [release
 notes](../../RELEASE_NOTES.md) and [installer evidence](../eclipse-installer.md).
 
 ## ZenithOS v0.5.0 — Nebula

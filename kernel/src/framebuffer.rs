@@ -97,7 +97,7 @@ pub fn clear_screen() {
         return;
     }
     reset_cursor();
-    *SHADOW.lock() = [[0; SHADOW_COLS]; SHADOW_ROWS];
+    console().shadow.lock().fill([0; SHADOW_COLS]);
     reset_history();
     crate::wm::render_now();
 }
@@ -105,7 +105,7 @@ pub fn clear_screen() {
 /// Show the finished desktop and enable on-screen console output.
 pub fn boot_complete() {
     reset_cursor();
-    *SHADOW.lock() = [[0; SHADOW_COLS]; SHADOW_ROWS];
+    console().shadow.lock().fill([0; SHADOW_COLS]);
     reset_history();
     crate::wm::render_now();
     CONSOLE_READY.store(true, Ordering::Release);
@@ -120,7 +120,10 @@ pub fn set_orientation(flip_x: bool, flip_y: bool) {
 
 /// Current orientation as `(flip_x, flip_y)`.
 pub fn orientation() -> (bool, bool) {
-    (FLIP_X.load(Ordering::Relaxed), FLIP_Y.load(Ordering::Relaxed))
+    (
+        FLIP_X.load(Ordering::Relaxed),
+        FLIP_Y.load(Ordering::Relaxed),
+    )
 }
 
 /// Cycle orientation: normal -> X -> XY -> Y -> normal, then redraw.
@@ -151,8 +154,16 @@ pub fn cycle_orientation() {
 #[inline]
 fn mapped(fb: &Framebuffer, x: usize, y: usize) -> (usize, usize) {
     (
-        if FLIP_X.load(Ordering::Relaxed) { fb.width - 1 - x } else { x },
-        if FLIP_Y.load(Ordering::Relaxed) { fb.height - 1 - y } else { y },
+        if FLIP_X.load(Ordering::Relaxed) {
+            fb.width - 1 - x
+        } else {
+            x
+        },
+        if FLIP_Y.load(Ordering::Relaxed) {
+            fb.height - 1 - y
+        } else {
+            y
+        },
     )
 }
 
@@ -274,10 +285,48 @@ struct TextCursor {
     row: usize,
 }
 
-static TEXT: SpinLock<TextCursor> = SpinLock::new(TextCursor {
-    column: 0,
-    row: 0,
-});
+/// Only the shell switches consoles, between commands. Inactive tabs do not
+/// paint or receive diagnostic output. Keep scrollback off the task stack.
+pub(crate) const TAB_LIMIT: usize = 4;
+struct Console {
+    cursor: SpinLock<TextCursor>,
+    shadow: SpinLock<[[u8; SHADOW_COLS]; SHADOW_ROWS]>,
+    history: SpinLock<Scrollback>,
+}
+static CONSOLES: [Console; TAB_LIMIT] = [const {
+    Console {
+        cursor: SpinLock::new(TextCursor { column: 0, row: 0 }),
+        shadow: SpinLock::new([[0; SHADOW_COLS]; SHADOW_ROWS]),
+        history: SpinLock::new(Scrollback::new()),
+    }
+}; TAB_LIMIT];
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static OPEN: AtomicUsize = AtomicUsize::new(1);
+
+fn console() -> &'static Console {
+    &CONSOLES[ACTIVE.load(Ordering::Acquire)]
+}
+
+pub(crate) fn tabs() -> (usize, usize) {
+    (ACTIVE.load(Ordering::Acquire), OPEN.load(Ordering::Acquire))
+}
+
+pub(crate) fn select_tab(index: usize, open: usize) {
+    for (i, c) in CONSOLES.iter().enumerate() {
+        if OPEN.load(Ordering::Relaxed) & !open & (1 << i) != 0 {
+            *c.cursor.lock() = TextCursor { column: 0, row: 0 };
+            c.shadow.lock().fill([0; SHADOW_COLS]);
+            let mut history = c.history.lock();
+            history.rows.fill([0; SHADOW_COLS]);
+            history.start = 0;
+            history.len = 0;
+            history.offset = 0;
+        }
+    }
+    OPEN.store(open, Ordering::Release);
+    ACTIVE.store(index, Ordering::Release);
+    crate::wm::invalidate();
+}
 
 // Logical console layout. The window manager decides where the terminal window
 // sits; this module only tracks the text grid and how many cells fit.
@@ -294,21 +343,16 @@ pub fn set_console_size(columns: usize, rows: usize) {
 }
 
 fn reset_cursor() {
-    let mut cursor = TEXT.lock();
+    let mut cursor = console().cursor.lock();
     cursor.column = 0;
     cursor.row = 0;
 }
 
 /// Logical cursor position as `(column, row)`.
 pub fn console_cursor() -> (usize, usize) {
-    let cursor = TEXT.lock();
+    let cursor = console().cursor.lock();
     (cursor.column, cursor.row)
 }
-
-// A shadow copy of the console is the source of truth for terminal text. The
-// compositor replays it into the terminal window on every frame.
-static SHADOW: SpinLock<[[u8; SHADOW_COLS]; SHADOW_ROWS]> =
-    SpinLock::new([[0; SHADOW_COLS]; SHADOW_ROWS]);
 
 const SCROLLBACK_ROWS: usize = 480;
 
@@ -344,11 +388,9 @@ impl Scrollback {
     }
 }
 
-static SCROLLBACK: SpinLock<Scrollback> = SpinLock::new(Scrollback::new());
-
 fn reset_history() {
     // Callers hold no locks; SHADOW is reset separately.
-    let mut history = SCROLLBACK.lock();
+    let mut history = console().history.lock();
     history.start = 0;
     history.len = 0;
     history.offset = 0;
@@ -361,7 +403,7 @@ pub fn scroll_lines(lines: i32) {
         return;
     }
     crate::interrupt::without_interrupts(|| {
-        let mut history = SCROLLBACK.lock();
+        let mut history = console().history.lock();
         if lines > 0 {
             history.offset = (history.offset + lines as usize).min(history.len);
         } else {
@@ -373,9 +415,8 @@ pub fn scroll_lines(lines: i32) {
 
 /// Number of lines currently scrolled back from the live prompt.
 pub fn scroll_offset() -> usize {
-    crate::interrupt::without_interrupts(|| SCROLLBACK.lock().offset)
+    crate::interrupt::without_interrupts(|| console().history.lock().offset)
 }
-
 
 pub(crate) fn draw_glyph_to(
     frame: &mut [u32],
@@ -412,8 +453,8 @@ pub fn draw_console_into(
     frame: &mut [u32],
     stride: usize,
     height: usize,
-    x0: usize,
-    y0: usize,
+    x0: i32,
+    y0: i32,
     clip_w: usize,
     clip_h: usize,
     color: u32,
@@ -421,8 +462,9 @@ pub fn draw_console_into(
     if stride == 0 || height == 0 || frame.len() < stride.saturating_mul(height) {
         return;
     }
-    let shadow = SHADOW.lock();
-    let history = SCROLLBACK.lock();
+    let c = console();
+    let shadow = c.shadow.lock();
+    let history = c.history.lock();
     let offset = history.offset.min(history.len);
     let columns = (clip_w / COL_PITCH).min(SHADOW_COLS);
     let rows = (clip_h / ROW_PITCH).min(SHADOW_ROWS);
@@ -436,25 +478,30 @@ pub fn draw_console_into(
         };
         for column in 0..columns {
             let byte = source[column];
-            if byte != 0 {
-                draw_glyph_to(
-                    frame,
-                    stride,
-                    height,
-                    x0 + column * COL_PITCH,
-                    y0 + row * ROW_PITCH,
-                    byte,
-                    color,
-                );
+            if byte != 0 && byte != b' ' {
+                let x = x0 + (column * COL_PITCH) as i32;
+                let y = y0 + (row * ROW_PITCH) as i32;
+                if x < 0 || y < 0 {
+                    continue;
+                }
+                if let Some(mask) = crate::ui_art::mono(byte) {
+                    for (i, &a) in mask.iter().enumerate() {
+                        let px = x as usize + i % COL_PITCH;
+                        let py = y as usize + i / COL_PITCH;
+                        if a != 0 && px < stride && py < height {
+                            let p = &mut frame[py * stride + px];
+                            *p = blend(*p, color, a);
+                        }
+                    }
+                } else {
+                    draw_glyph_to(frame, stride, height, x as usize, y as usize, byte, color);
+                }
             }
         }
     }
 }
 
-fn scroll_up(
-    shadow: &mut [[u8; SHADOW_COLS]; SHADOW_ROWS],
-    history: &mut Scrollback,
-) {
+fn scroll_up(shadow: &mut [[u8; SHADOW_COLS]; SHADOW_ROWS], history: &mut Scrollback) {
     history.push(shadow[0]);
     history.offset = 0;
     for row in 0..SHADOW_ROWS - 1 {
@@ -473,9 +520,10 @@ pub fn putc(byte: u8) {
 
     let columns = CONSOLE_COLS.load(Ordering::Relaxed);
     let rows = CONSOLE_ROWS.load(Ordering::Relaxed);
-    let mut cursor = TEXT.lock();
-    let mut shadow = SHADOW.lock();
-    let mut history = SCROLLBACK.lock();
+    let c = console();
+    let mut cursor = c.cursor.lock();
+    let mut shadow = c.shadow.lock();
+    let mut history = c.history.lock();
     history.offset = 0;
 
     match byte {
@@ -581,7 +629,9 @@ fn fill_rect_locked(fb: &Framebuffer, x: usize, y: usize, width: usize, height: 
 pub fn text(x: usize, y: usize, message: &str, color: u32) {
     if let Some(fb) = FRAMEBUFFER.lock().as_ref() {
         crate::ui_art::text(x as i32, y as i32, fb.width as i32, message, |px, py, a| {
-            if px >= 0 && py >= 0 { blend_pixel(fb, px as usize, py as usize, color, a); }
+            if px >= 0 && py >= 0 {
+                blend_pixel(fb, px as usize, py as usize, color, a);
+            }
         });
     }
 }
@@ -594,6 +644,14 @@ fn draw_byte(fb: &Framebuffer, x: usize, y: usize, byte: u8, color: u32) {
                 blend_pixel(fb, x + column, y + row, color, alpha);
             }
         }
+    }
+}
+
+/// Larger clock on the isolated credential screen; retain proportional advances.
+#[cfg(feature = "installed-system")]
+pub(crate) fn clock_text(x: usize, y: usize, time: &str, color: u32) {
+    if let Some(fb) = FRAMEBUFFER.lock().as_ref() {
+        crate::ui_art::clock(time, |px, py, a| blend_pixel(fb, x + px, y + py, color, a));
     }
 }
 
@@ -615,8 +673,18 @@ pub fn present(frame: &[u32]) {
 /// damage runs instead of repainting unchanged scanlines.
 pub fn present_rows(frame: &[u32], y_start: usize, y_end: usize) {
     use voryael_ui::geometry::Rect;
-    if y_start > i32::MAX as usize { return; }
-    present_rect(frame, Rect::new(0, y_start as i32, i32::MAX as usize, y_end.saturating_sub(y_start)));
+    if y_start > i32::MAX as usize {
+        return;
+    }
+    present_rect(
+        frame,
+        Rect::new(
+            0,
+            y_start as i32,
+            i32::MAX as usize,
+            y_end.saturating_sub(y_start),
+        ),
+    );
 }
 
 /// Blit a clipped logical rectangle, including for mirrored or padded framebuffers.
@@ -624,36 +692,64 @@ pub fn present_rect(frame: &[u32], rect: voryael_ui::geometry::Rect) {
     present_view(frame, dimensions().0, rect, 0)
 }
 
-pub(crate) fn present_view(frame:&[u32],stride:usize,rect:voryael_ui::geometry::Rect,origin:usize){
-    present_scaled(frame,stride,rect,origin,1);
+pub(crate) fn present_view(
+    frame: &[u32],
+    stride: usize,
+    rect: voryael_ui::geometry::Rect,
+    origin: usize,
+) {
+    present_scaled(frame, stride, rect, origin, 1);
 }
 
 /// Clip in desktop coordinates; scale and mirror within this output only.
-pub(crate) fn present_scaled(frame:&[u32],stride:usize,rect:voryael_ui::geometry::Rect,origin:usize,scale:usize){
+pub(crate) fn present_scaled(
+    frame: &[u32],
+    stride: usize,
+    rect: voryael_ui::geometry::Rect,
+    origin: usize,
+    scale: usize,
+) {
     use voryael_ui::geometry::Rect;
     let framebuffer = FRAMEBUFFER.lock();
     let Some(fb) = framebuffer.as_ref() else {
         return;
     };
-    if fb.bytes_per_pixel != 4 || stride==0 || !(1..=2).contains(&scale) || origin+fb.width/scale>stride {
+    if fb.bytes_per_pixel != 4
+        || stride == 0
+        || !(1..=2).contains(&scale)
+        || origin + fb.width / scale > stride
+    {
         return;
     }
     let flip_x = FLIP_X.load(Ordering::Relaxed);
     let flip_y = FLIP_Y.load(Ordering::Relaxed);
-    let Some(mut r) = rect.intersection(Rect::new(origin as i32, 0, fb.width/scale, (fb.height/scale).min(frame.len()/stride))) else { return };
-    r.x-=origin as i32;
-    if scale==2 {
+    let Some(mut r) = rect.intersection(Rect::new(
+        origin as i32,
+        0,
+        fb.width / scale,
+        (fb.height / scale).min(frame.len() / stride),
+    )) else {
+        return;
+    };
+    r.x -= origin as i32;
+    if scale == 2 {
         for y in r.y as usize..r.bottom() as usize {
             for x in r.x as usize..r.right() as usize {
-                let color = frame[y*stride+origin+x];
+                let color = frame[y * stride + origin + x];
                 for dy in 0..2 {
-                    for dx in 0..2 { put_pixel(fb,2*x+dx,2*y+dy,color); }
+                    for dx in 0..2 {
+                        put_pixel(fb, 2 * x + dx, 2 * y + dy, color);
+                    }
                 }
             }
         }
         return;
     }
-    let x = if flip_x { fb.width - r.right() as usize } else { r.x as usize };
+    let x = if flip_x {
+        fb.width - r.right() as usize
+    } else {
+        r.x as usize
+    };
     for row in r.y as usize..r.bottom() as usize {
         let y = if flip_y { fb.height - 1 - row } else { row };
         let start = row * stride + origin + r.x as usize;
@@ -672,7 +768,9 @@ fn copy_row(fb: &Framebuffer, source: &[u32], left: usize, y: usize, flip_x: boo
     } else {
         let mut x = 0;
         if destination as usize % 8 != 0 && !source.is_empty() {
-            unsafe { core::ptr::write_volatile(destination, source[0]); }
+            unsafe {
+                core::ptr::write_volatile(destination, source[0]);
+            }
             x = 1;
         }
         while x + 2 <= source.len() {
@@ -735,11 +833,20 @@ pub fn recovery_active() -> bool {
 }
 
 /// Console cell origin in screen pixels.
-fn recovery_cell(cols: usize, rows: usize, fb: &Framebuffer, row: usize, col: usize) -> (usize, usize) {
+fn recovery_cell(
+    cols: usize,
+    rows: usize,
+    fb: &Framebuffer,
+    row: usize,
+    col: usize,
+) -> (usize, usize) {
     let width = cols * COL_PITCH;
     let height = rows * ROW_PITCH;
     let x = fb.width.saturating_sub(width) / 2 + col * COL_PITCH;
-    let y = RECOVERY_HEADER + fb.height.saturating_sub(RECOVERY_HEADER + RECOVERY_FOOTER + height) / 2
+    let y = RECOVERY_HEADER
+        + fb.height
+            .saturating_sub(RECOVERY_HEADER + RECOVERY_FOOTER + height)
+            / 2
         + row * ROW_PITCH;
     (x, y)
 }
@@ -757,21 +864,41 @@ fn recovery_paint_chrome(fb: &Framebuffer) {
 
     draw_splash_mark(fb, 20, 9, 36);
     draw_text(fb, 62, 17, "VORYAEL", RECOVERY_FG);
-    draw_text(fb, 62 + 10 * COL_PITCH, 17, " RECOVERY CONSOLE", RECOVERY_ACCENT);
-    let version = concat!("v", env!("CARGO_PKG_VERSION"), " - ", env!("VORYAEL_CODENAME"));
+    draw_text(
+        fb,
+        62 + 10 * COL_PITCH,
+        17,
+        " RECOVERY CONSOLE",
+        RECOVERY_ACCENT,
+    );
+    let version = concat!(
+        "v",
+        env!("CARGO_PKG_VERSION"),
+        " - ",
+        env!("VORYAEL_CODENAME")
+    );
     let version_x = fb.width.saturating_sub(22 + version.len() * COL_PITCH);
     draw_text(fb, version_x, 17, version, RECOVERY_MUTED);
 
     let footer_y = fb.height.saturating_sub(RECOVERY_FOOTER);
     fill_rect_locked(fb, 0, footer_y, fb.width, 1, 0x0020_3248);
-    fill_rect_locked(fb, 0, footer_y + 1, fb.width, RECOVERY_FOOTER - 1, 0x0008_101C);
+    fill_rect_locked(
+        fb,
+        0,
+        footer_y + 1,
+        fb.width,
+        RECOVERY_FOOTER - 1,
+        0x0008_101C,
+    );
     draw_text(
         fb,
         22,
         footer_y + 6,
         if fb.width >= 830 {
             "Type help for commands  |  F12 rotates the display  |  reboot for the desktop"
-        } else { "help: commands   F12: rotate   reboot: desktop" },
+        } else {
+            "help: commands   F12: rotate   reboot: desktop"
+        },
         RECOVERY_MUTED,
     );
 }
@@ -1001,15 +1128,16 @@ fn draw_spaced(fb: &Framebuffer, x: usize, y: usize, message: &str, color: u32, 
     }
 }
 
-fn centered_spaced_text(
-    fb: &Framebuffer,
-    y: usize,
-    message: &str,
-    color: u32,
-    extra: usize,
-) {
+fn centered_spaced_text(fb: &Framebuffer, y: usize, message: &str, color: u32, extra: usize) {
     let width = spaced_width(message, extra);
-    draw_spaced(fb, fb.width.saturating_sub(width) / 2, y, message, color, extra);
+    draw_spaced(
+        fb,
+        fb.width.saturating_sub(width) / 2,
+        y,
+        message,
+        color,
+        extra,
+    );
 }
 
 /// Paint the branded boot splash. Called during real initialisation, so the
@@ -1058,7 +1186,13 @@ pub fn splash_init() {
     centered_text(fb, bar_y - 34, "Starting Voryael...", SPLASH_MUTED);
 
     let footer_y = height.saturating_sub(32);
-    draw_text(fb, 22, footer_y, env!("VORYAEL_RELEASE_ASCII"), SPLASH_MUTED);
+    draw_text(
+        fb,
+        22,
+        footer_y,
+        env!("VORYAEL_RELEASE_ASCII"),
+        SPLASH_MUTED,
+    );
     let right = "Limine native";
     draw_text(
         fb,

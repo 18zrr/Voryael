@@ -35,8 +35,8 @@ message: .ascii "hello from a native ELF process\\n"
 """
 
 
-def run(work, modules, expected, mode="", save=None, entry="runelf", kernel=None, extra_files=(),
-        nic="none", rtc="base=utc", disk=None, cpus=1, until="voryael> "):
+def native_media(work, modules, entry, mode, kernel, extra_files=()):
+    """Create one reusable boot disc for the ABI gates and comparative probes."""
     limine = Path(os.environ.get("LIMINE_DIR") or subprocess.check_output(["limine", "--print-datadir"], text=True).strip())
     config = work / "limine.conf"
     config.write_text("timeout: 0\n/Native execution test\n    protocol: limine\n"
@@ -47,15 +47,22 @@ def run(work, modules, expected, mode="", save=None, entry="runelf", kernel=None
                  *((name, str(path)) for name, path in modules),
                  *extra_files,
                 *((name, str(limine / name)) for name in ("limine-bios.sys", "limine-bios-cd.bin"))])
+    return iso
+
+
+def run(work, modules, expected, mode="", save=None, entry="runelf", kernel=None, extra_files=(),
+        nic="none", rtc="base=utc", disk=None, cpus=1, until="voryael> ", cpu="max", ram=2048,
+        extra_args=()):
+    iso = native_media(work, modules, entry, mode, kernel, extra_files)
     if save:
         shutil.copyfile(iso,save)
     log = work / "serial"
     log.write_bytes(b"")
-    vm = subprocess.Popen(["qemu-system-x86_64", "-m", "2048", "-cpu", "max", "-cdrom", str(iso),
+    vm = subprocess.Popen(["qemu-system-x86_64", "-m", str(ram), "-cpu", cpu, "-cdrom", str(iso),
                            "-smp", str(cpus), "-accel", "tcg,thread=multi",
                            *(["-drive", f"file={disk},format=raw,if=ide,index=0"] if disk else []),
                            "-boot", "d", "-display", "none", "-nic", nic, "-rtc", rtc, "-monitor", "none",
-                           "-serial", f"file:{log}", "-no-reboot"])
+                           "-serial", f"file:{log}", "-no-reboot", *extra_args])
     try:
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
@@ -81,6 +88,7 @@ def main():
         work = Path(tmp)
         kernel = work / "kernel.bin"
         subprocess.run(["make", "-C", ROOT / "kernel", "image-limine", f"LIMINE_IMAGE={kernel}",
+                        f"BUILD_DIR={work}/objects",
                         "CARGO_BUILD_FLAGS=--locked --features native-run"], check=True)
         src = work / "hello.s"
         src.write_text(HELLO)
@@ -88,6 +96,16 @@ def main():
         subprocess.run(["ld", "-o", work / "hello", work / "hello.o"], check=True)
         run(work, [("hello", work / "hello")], ["hello from a native ELF process", "[runelf] status=23"],
             kernel=kernel)
+        signals = work / "signal_wait"
+        subprocess.run(["cc", "-O2", "-static", "-nostdlib", "-no-pie", "-ffreestanding",
+                        "-mno-red-zone", "-fno-stack-protector", "-I", ROOT / "userland/include",
+                        ROOT / "tools/fixtures/signal_wait.c", "-o", signals], check=True)
+        run(work, [("signal_wait", signals)], ["[runelf] status=0"], kernel=kernel, cpus=2)
+        pipe = work / "poll"
+        subprocess.run(["cc", "-O2", "-static", "-nostdlib", "-no-pie", "-ffreestanding",
+                        "-mno-red-zone", "-fno-stack-protector", "-I", ROOT / "userland/include",
+                        ROOT / "tools/fixtures/poll.c", "-o", pipe], check=True)
+        run(work, [("poll", pipe)], ["[runelf] status=0"], kernel=kernel)
         # Exercise the actual dynamic linker with one small shared object.
         src.write_text(".global _start\n.text\n_start: call hello@PLT\n")
         subprocess.run(["as", "-o", work / "start.o", src], check=True)

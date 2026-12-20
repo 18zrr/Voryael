@@ -7,6 +7,15 @@
 /* Foreground profile v1. All handles are local to the launching account.
  * 7/38 read immutable stdin; 2 writes stdout (4096 bytes per transfer). */
 #define VORYAEL_ABI_VERSION 1
+/* Thread, foreground job and paired service masks use logical CPU indices. */
+static inline long vor_affinity(void) { return zen_call(97,0,0); }
+static inline long vor_set_affinity(unsigned mask) { return zen_call(98,mask,0); }
+static inline long vor_cpu(void) { return zen_call(99,0,0); }
+static inline long vor_parent(void) { return zen_call(86,0,0); }
+static inline long vor_uid(void) { return zen_call(93,0,0); }
+static inline long vor_gid(void) { return zen_call(94,0,0); }
+static inline long vor_clock_ns(unsigned clock) { return zen_call(95,clock,0); }
+static inline long vor_resolution_ns(unsigned clock) { return zen_call(96,clock,0); }
 static inline long vor_args(void *dst, unsigned long len, unsigned long offset) {
     return zen_call3(75, (unsigned long)dst, len, offset);
 }

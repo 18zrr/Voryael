@@ -30,11 +30,13 @@ enum Mode {
 }
 
 pub(super) struct Files {
+    pub(super) sidebar_enabled: bool,
     tab: Tab,
     other_tabs: [Option<Tab>; 4],
     slot: usize,
     marked: Vec<String>,
     transfer: Option<transfer::Transfer>,
+    job: Option<transfer::Job>,
     entries: Vec<(String, bool)>,
     selected: usize,
     last_click: Option<(usize, i32, i32, u64)>,
@@ -64,11 +66,13 @@ const KIND_COLUMN: i32 = 112;
 impl Files {
     pub const fn new() -> Self {
         Self {
+            sidebar_enabled: true,
             tab: Tab::new(),
             other_tabs: [const { None }; 4],
             slot: 0,
             marked: Vec::new(),
             transfer: None,
+            job: None,
             entries: Vec::new(),
             selected: 0,
             last_click: None,
@@ -101,7 +105,13 @@ impl Files {
     }
 
     pub(super) fn searchable_entries(&self) -> &[(String, bool)] {
-        if self.mode == Mode::Browse && !self.read_failed { &self.entries } else { &[] }
+        if self.mode == Mode::Browse && !self.read_failed && self.job.is_none() { &self.entries } else { &[] }
+    }
+
+    /// Preview only metadata already present in the current directory listing.
+    pub(super) fn search_preview(&self,index:usize)->Option<String>{
+        let (name,folder)=self.searchable_entries().get(index)?;
+        Some(format!("{}   /   {}/{}",Kind::of(name,*folder).label(),self.tab.dir,name))
     }
 
     pub(super) fn reveal_result(&mut self, index: usize, window: &Window) {
@@ -119,6 +129,7 @@ impl Files {
     }
 
     pub fn request_close(&mut self, window: bool) -> bool {
+        if self.job.is_some() {self.step_transfer(timer::ticks(),true);}
         if self.dirty() {
             self.mode = Mode::ConfirmClose;
             self.close_window = window;
@@ -193,7 +204,7 @@ impl Files {
                     self.selected = i;
                 }
             }
-            Err(FsError::InvalidMagicNumber) => self.status = "No mounted Voryael FS disk".into(),
+            Err(FsError::InvalidMagicNumber) => self.status = "Account storage unavailable".into(),
             Err(e) => self.status = e.to_string(),
         }
         self.selected = self.selected.min(self.entries.len().saturating_sub(1));
@@ -328,7 +339,7 @@ impl Files {
                     copy_too_large = true;
                     return Err(FsError::DiskFull);
                 }
-                let data = fs.read(id)?;
+                let data = fs.contents(id)?;
                 fs.create_with_data(&dest, &data)?;
                 Ok(())
             }
@@ -360,6 +371,10 @@ impl Files {
     }
 
     pub fn key(&mut self, event: KeyEvent, w: &Window) {
+        if self.job.is_some() {
+            if event.key==Key::Escape {self.step_transfer(timer::ticks(),true);}
+            return;
+        }
         self.last_click = None;
         self.editor_first = None;
         self.handle_key(event, w);
@@ -616,6 +631,7 @@ impl Files {
     }
     fn cell_height(&self, w: &Window) -> i32 { if self.tab.view.grid && w.h >= 252 { 58 } else { 24 } }
     pub fn click(&mut self, w: &Window, x: i32, y: i32) {
+        if self.job.is_some(){return;}
         let previous = self.last_click.take();
         if self.mode != Mode::Browse {
             return;
@@ -717,24 +733,25 @@ impl Files {
         for b in text.bytes() { Self::advance(&mut row, &mut col, b, cols); }
         (row, col)
     }
-    pub fn draw(&self, f: &mut [u32], stride: usize, h: usize, w: &Window, accent: u32) {
+    pub fn draw(&self, f: &mut [u32], stride: usize, h: usize, w: &Window, palette: design::Colors) {
+        let accent = palette.accent;
         let pane = self.pane(w);
         if pane.x != w.x {
             let rail = Rect::new(w.x+5, w.y+TITLEBAR_H as i32+5, 127, w.h-TITLEBAR_H-11);
-            voryael_ui::paint::panel(f, stride, rail, 9, CARD_LINE, SEARCH_BG);
+            voryael_ui::paint::panel(f, stride, rail, 9, palette.line, palette.well);
             draw_text(f,stride,h,w.x+16,rail.y+8,pane.x,"Locations",accent);
         }
         self.sidebar(w, |r, name, place| {
             if matches!(place, Place::Heading) {
-                draw_text(f,stride,h,r.x+6,r.y+5,r.right()-4,name,MUTED);
+                draw_text(f,stride,h,r.x+6,r.y+5,r.right()-4,name,palette.muted);
                 return;
             }
             let (mx,my) = mouse::position();
             if r.contains(mx,my) || matches!(place, Place::Path("")) {
-                rounded_rect(f,stride,h,r.x,r.y,r.w,r.h,5,MENU_TILE);
+                rounded_rect(f,stride,h,r.x,r.y,r.w,r.h,5,palette.tile);
             }
-            Kind::Folder.draw_icon(f,stride,h,r.x+5,r.y+5);
-            draw_text(f,stride,h,r.x+31,r.y+4,r.right()-4,name,FG);
+            Kind::Folder.draw_icon(palette, f,stride,h,r.x+5,r.y+5);
+            draw_text(f,stride,h,r.x+31,r.y+4,r.right()-4,name,palette.fg);
         });
         let w = &pane;
         let left = w.x + 12;
@@ -744,14 +761,14 @@ impl Files {
             let width = w.w.saturating_sub(32);
             let x = w.x+16;
             let y = w.y+TITLEBAR_H as i32+24;
-            rounded_rect(f,stride,h,x,y,width,156,10,TITLE_ACTIVE);
+            rounded_rect(f,stride,h,x,y,width,156,10,palette.panel);
             let title = match self.mode {
                 Mode::ConfirmClose => "Unsaved document",
                 Mode::SaveAs => "Save As - new filename",
                 Mode::Properties => "Properties",
                 _ => "Delete selected entry?",
             };
-            draw_text(f,stride,h,x+12,y+12,right,title,FG);
+            draw_text(f,stride,h,x+12,y+12,right,title,palette.fg);
             draw_text(f,stride,h,x+12,y+40,right,
                 self.entries.get(self.selected).map_or("", |(n,_)| n.as_str()),ACCENTS[0]);
             let hint = match self.mode {
@@ -761,22 +778,22 @@ impl Files {
                 _ => "Enter: delete   Esc: cancel",
             };
             if self.mode == Mode::SaveAs {
-                draw_text(f,stride,h,x+12,y+70,right,&self.name_input,FG);
+                draw_text(f,stride,h,x+12,y+70,right,&self.name_input,palette.fg);
             } else if self.mode == Mode::Properties {
                 // Each field gets a row so narrow windows do not hide values.
                 for (i,field) in self.status.split(" | ").enumerate() {
-                    draw_text(f,stride,h,x+12,y+66+i as i32*20,right,field,MUTED);
+                    draw_text(f,stride,h,x+12,y+66+i as i32*20,right,field,palette.muted);
                 }
             }
-            draw_text(f,stride,h,x+12,y+170,right,hint,MUTED);
+            draw_text(f,stride,h,x+12,y+170,right,hint,palette.muted);
             if self.mode != Mode::Properties {
-                draw_text(f,stride,h,left,w.y+w.h as i32-29,right,&self.status,MUTED);
+                draw_text(f,stride,h,left,w.y+w.h as i32-29,right,&self.status,palette.muted);
             }
             return;
         }
         if self.mode == Mode::Edit {
             if self.dirty() { draw_text(f,stride,h,left,path_y,right,"*",ACCENTS[0]); }
-            draw_text(f, stride, h, left+16, path_y, right, &self.entries[self.selected].0, FG);
+            draw_text(f, stride, h, left+16, path_y, right, &self.entries[self.selected].0, palette.fg);
             let (cols, rows) = Self::editor_geometry(w);
             let (cursor_row, cursor_col) = Self::text_position(&self.input[..self.cursor], cols);
             let first = self.editor_first.map_or_else(|| (cursor_row + 1).saturating_sub(rows),
@@ -791,9 +808,9 @@ impl Files {
                     let y = text_y + ((row - first) * ROW_PITCH) as i32;
                     if x >= 0 && y >= 0 {
                         if selection.contains(&index) {
-                            fill(f,stride,h,x,y,COL_PITCH,ROW_PITCH,MENU_TILE_SELECTED);
+                            fill(f,stride,h,x,y,COL_PITCH,ROW_PITCH,palette.selected);
                         }
-                        fb::draw_glyph_to(f, stride, h, x as usize, y as usize, b, FG);
+                        fb::draw_glyph_to(f, stride, h, x as usize, y as usize, b, palette.fg);
                     }
                 }
                 Self::advance(&mut row, &mut col, b, cols);
@@ -802,31 +819,31 @@ impl Files {
                 fill(f,stride,h,left + (cursor_col * COL_PITCH) as i32,
                      text_y + ((cursor_row - first) * ROW_PITCH) as i32,1,ROW_PITCH,ACCENTS[0]);
             }
-            draw_text(f,stride,h,left,w.y+w.h as i32-29,right,&self.status,MUTED);
+            draw_text(f,stride,h,left,w.y+w.h as i32-29,right,&self.status,palette.muted);
             return;
         }
-        self.draw_navigation(f, stride, h, w, accent);
+        self.draw_navigation(f, stride, h, w, palette);
         let toolbar = self.toolbar_visible(w);
         let (mx,my) = mouse::position();
         for (i, (r, name)) in Self::buttons(w).iter().zip(TOOLS).enumerate() {
             if !toolbar { break; }
             let color = if r.contains(mx,my) {
-                if mouse::buttons() & mouse::BUTTON_LEFT != 0 { MENU_TILE_SELECTED } else { MENU_TILE_HOVER }
+                if mouse::buttons() & mouse::BUTTON_LEFT != 0 { palette.selected } else { palette.hover }
             } else { match i {
-                2 | 3 => blend(MENU_TILE, ACCENTS[1], 27),
-                6 => blend(MENU_TILE, ACCENTS[3], 26),
-                _ => MENU_TILE,
+                2 | 3 => blend(palette.tile, ACCENTS[1], 27),
+                6 => blend(palette.tile, ACCENTS[3], 26),
+                _ => palette.tile,
             }};
             rounded_rect(f, stride, h, r.x, r.y, r.w, r.h, 6, color);
-            draw_text_centered(f, stride, h, r.x + r.w as i32 / 2, r.y + 3, name, MUTED);
+            draw_text_centered(f, stride, h, r.x + r.w as i32 / 2, r.y + 3, name, palette.muted);
         }
         let (top, rows, _) = self.list_geometry(w);
-        rounded_rect(f,stride,h,left,top-27,w.w-24,25,5,SEARCH_BG);
+        rounded_rect(f,stride,h,left,top-27,w.w-24,25,5,palette.well);
         draw_text(f, stride, h, left + 8, top - 24, right,
-            if self.tab.view.by_kind { "Name" } else if self.tab.view.descending { "Name (Z-A)" } else { "Name (A-Z)" }, DIM);
+            if self.tab.view.by_kind { "Name" } else if self.tab.view.descending { "Name (Z-A)" } else { "Name (A-Z)" }, palette.muted);
         let kind = if !self.tab.view.by_kind { "Kind" } else if self.tab.view.descending { "Kind (Z-A)" } else { "Kind (A-Z)" };
-        draw_text(f, stride, h, right - KIND_COLUMN, top - 24, right, kind, DIM);
-        fill(f, stride, h, left, top - 2, w.w - 24, 1, CARD_LINE);
+        draw_text(f, stride, h, right - KIND_COLUMN, top - 24, right, kind, palette.muted);
+        fill(f, stride, h, left, top - 2, w.w - 24, 1, palette.line);
         if rows > 0 && self.entries.is_empty() && self.mode == Mode::Browse {
             let mid = top + (rows / self.columns(w)) as i32 * self.cell_height(w) / 2;
             let (title, hint) = if self.read_failed {
@@ -838,8 +855,8 @@ impl Files {
             };
             if mid - top >= 62 {
                 let center = (left + right) / 2;
-                rounded_rect(f,stride,h,center-19,mid-62,38,34,10,blend(CARD_BG,accent,20));
-                Kind::Folder.draw_icon(f,stride,h,center-10,mid-55);
+                rounded_rect(f,stride,h,center-19,mid-62,38,34,10,blend(palette.panel,accent,20));
+                Kind::Folder.draw_icon(palette, f,stride,h,center-10,mid-55);
             }
             draw_text_centered(
                 f,
@@ -848,7 +865,7 @@ impl Files {
                 (left + right) / 2,
                 (mid - 23).max(top),
                 title,
-                FG,
+                palette.fg,
             );
             draw_text_centered(
                 f,
@@ -857,10 +874,10 @@ impl Files {
                 (left + right) / 2,
                 mid + 3,
                 if mid - top >= 24 { hint } else { "" },
-                MUTED,
+                palette.muted,
             );
         }
-        self.draw_entries(f, stride, h, w, accent);
+        self.draw_entries(f, stride, h, w, palette);
         let prompt = match self.mode {
             Mode::Browse | Mode::Edit => self.status.as_str(),
             Mode::File => "New file:",
@@ -875,10 +892,15 @@ impl Files {
         let y = w.y + w.h as i32 - 29;
         if matches!(self.mode, Mode::File | Mode::Folder | Mode::Rename | Mode::Copy)
             && (self.status.starts_with("Operation failed:") || self.status.starts_with("Use a single")) {
-            fill(f,stride,h,left,y-28,w.w-24,26,WINDOW_BG);
-            draw_text(f,stride,h,left,y-26,right,&self.status,STATUS_WARN);
+            fill(f,stride,h,left,y-28,w.w-24,26,palette.bg);
+            draw_text(f,stride,h,left,y-26,right,&self.status,palette.warn);
         }
-        fill(f, stride, h, left, y - 4, w.w - 24, 1, CARD_LINE);
+        fill(f, stride, h, left, y - 4, w.w - 24, 1, palette.line);
+        if let Some((done,total))=self.progress(){
+            let track=w.w-24;
+            fill(f,stride,h,left,y-6,track,3,palette.line);
+            fill(f,stride,h,left,y-6,track*done/total.max(1),3,palette.accent);
+        }
         if self.mode == Mode::Browse && !self.read_failed {
             let selected = self.marked.len().max(usize::from(!self.entries.is_empty()));
             let mut count = TextBuffer::new();
@@ -888,7 +910,7 @@ impl Files {
             count.push_str(" total");
             let width = ui_art::text_width(count.as_str());
             if left + ui_art::text_width(prompt) + 10 <= right - width {
-                draw_text(f, stride, h, right - width, y, right, count.as_str(), MUTED);
+                draw_text(f, stride, h, right - width, y, right, count.as_str(), palette.muted);
             } else {
                 // Keep long operation errors readable in the footer.
                 if width > right - left - 102 - KIND_COLUMN {
@@ -897,7 +919,7 @@ impl Files {
                     count.push(b'/');
                     count.push_dec(self.entries.len() as u64);
                 }
-                draw_text(f, stride, h, left + 100, top - 24, right - KIND_COLUMN - 2, count.as_str(), MUTED);
+                draw_text(f, stride, h, left + 100, top - 24, right - KIND_COLUMN - 2, count.as_str(), palette.muted);
             }
         }
         draw_text(
@@ -908,7 +930,7 @@ impl Files {
             y,
             right,
             prompt,
-            if self.mode == Mode::Browse { MUTED } else { FG },
+            if self.mode == Mode::Browse { palette.muted } else { palette.fg },
         );
         if matches!(self.mode, Mode::File | Mode::Folder | Mode::Rename | Mode::Copy) {
             let start = left + ui_art::text_width(prompt) + 8;

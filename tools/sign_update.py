@@ -10,6 +10,7 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from system_update import MAX_SYSTEM
 
 ROLES = {"system": 1, "packages": 2}
 
@@ -140,7 +141,7 @@ def main():
             + text(a.changelog)
         )
         bundle = body + k.sign(body) + payload
-        if len(bundle) > (480 * 1024 if cert[8] == 2 else 8 << 20):
+        if len(bundle) > (480 * 1024 if cert[8] == 2 else MAX_SYSTEM):
             parser.error("bundle too large")
     with a.output.open("xb") as file:
         file.write(bundle)

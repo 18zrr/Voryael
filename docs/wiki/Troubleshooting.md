@@ -19,8 +19,8 @@ mode each time. For a permanent setting, rebuild with
 - Check the serial log for `[usb] HID mouse ready ep=0x81`. A boot with no USB
   controller logs `[usb] controllers found: 0x0`. `[wm] compositor ... mouse=0`
   means no pointing device initialised.
-- USB support is UHCI only; EHCI/xHCI controllers, USB keyboards, hubs, hotplug
-  and multiple HID devices are not supported.
+- For xHCI, try `-device qemu-xhci,id=x -device usb-mouse,bus=x.0` and
+  look for `[xhci] boot mouse ready`. Check `devices` for report counts.
 - In QEMU, make sure the display is shown (drop `-display none`); a headless VM
   still runs the desktop but you cannot interact with it.
 - If the pointer moves but clicks miss, remember the compositor runs at
@@ -35,20 +35,55 @@ the BIOS disk image, the UEFI disk image and the ISO. QEMU's direct PVH load
 
 ## Text does not appear on screen
 
-Serial output works but the framebuffer is blank. Check that the bootloader
-supplied a linear framebuffer tag; the on-screen console initialises only when
-one is present. Output is always mirrored to COM1 serial, so a kernel booted with
-`-serial stdio` can be diagnosed even without graphics.
+Use `-serial stdio` to see the COM1 boot log. A Limine framebuffer boot
+uses Terminal or the recovery renderer; the VGA text buffer will not
+mirror that output. Without a usable framebuffer the kernel selects VGA
+text at startup. Try `echo visible` and `cat` on a known short text file.
+Both should display text on the active console. The scheduler heartbeat
+and raw trace records are serial-only.
+
+## Kernel panic or stalled desktop
+
+If the shell responds, run `kstats` and save the COM1 output. Check
+`stalls`, the per-CPU counts and the last numeric events. A stall counts
+a missing heartbeat for 500 ticks; it does not identify which subsystem
+caused the delay. `devices` shows the controller and DMA state.
+
+For `KERNEL PANIC`, keep the full line, especially `build=`, `at=` or
+`rip=`, and `trace=`. Match the build ID with `readelf -n` on the exact
+kernel ELF. Installer, installed and Live kernels differ even at the
+same version. `at=` line numbers are hexadecimal. Use
+`addr2line -C -f -e KERNEL_ELF ADDRESS` for kernel code addresses.
+Release binaries may resolve only the function. An empty trace is
+possible: the walker stops at the current stack page or an invalid
+frame. See [build IDs](../overhaul-progress.md#kernel-continuation)
+and the [optional VM journal](../../INTERFACES.md#crash-journal).
 
 ## ISO will not boot
 
 - Confirm `./build_iso.sh` completed and `voryael.iso` exists.
 - The v0.5.0 Live ISO is intentionally padded to 128 MiB; removing the padding
   can make SeaBIOS/QEMU fail to read it. Use the provided script.
-- Boot with `-cdrom voryael.iso -boot d`. If ATAPI is slow, give the VM more time
-  before expecting the shell prompt.
-- The disk images (`voryael.img`, `voryael-uefi.img`) are the primary tested
-  targets if ISO booting is unreliable in a particular VM.
+- On SeaBIOS, try `-cdrom voryael.iso -boot d`. On KVM/OVMF, emulated
+  ATAPI sometimes took over 120 seconds before kernel entry. If the
+  Voryael banner never appears, replace the optical arguments with
+  `-device virtio-scsi-pci,id=scsi -drive file=voryael.iso,media=cdrom,if=none,id=optical,format=raw,readonly=on -device scsi-cd,drive=optical,bus=scsi.0,bootindex=1`.
+  This uses the firmware's CD driver. Keep the installation target on a
+  [supported native controller](Drivers.md).
+- For a slow **disk-only** OVMF boot, check serial output. If it stops at
+  `BdsDxe: starting Boot...` or Limine is still loading the executable,
+  compare the same disk using `-accel tcg,thread=multi -cpu max` in place
+  of `-accel kvm -cpu host`. Keep the selected disk controller and boot
+  order. See [the ATA probes](../filesystem-overhaul-progress.md#supplementary-kernel-disk-probes)
+  for timings. The development disk images use a different data layout
+  from the installed ext4 system.
+- If OVMF reports `Not Found` for an installed NVMe disk, or Limine
+  reports it cannot open `boot():/system.bin`, check the GPT and FAT32
+  ESP before reinstalling. The ESP is GPT 5, and its offset depends on
+  disk capacity. In the [NVMe firmware investigation](../filesystem-overhaul-progress.md#nvme-firmware-investigation),
+  a byte-verified disk reached first run with the same OVMF variables
+  under multi-thread TCG. Keep the NVMe controller at its original PCI
+  address and the same namespace when changing accelerators.
 
 ## Limine tools not found
 
@@ -66,23 +101,27 @@ python3 -m pip install pycdlib
 
 ## Build fails about the bare-metal target
 
-If a build reports a missing `x86_64-unknown-none` target, note that `rustup` is
-not installed here. The scripts fall back to verifying sources on the host
-target and say so; images are built from the host static library. This does not
-prevent the standard local build and boot flow.
+Install `x86_64-unknown-none` for the **same Rust version** as the compiler
+or supply a matching local sysroot using the [Cargo target configuration](Build-System.md#cargo-workspace).
+The image scripts link a `no_std` static library built with the host
+toolchain. A successful image build alone does not verify the separate
+freestanding target builds.
 
 ## Networking does not complete
 
-e1000 transmit works and ARP/DHCP/UDP/TCP frames are constructed and sent, but
-the receive path has never received a packet in QEMU. End-to-end networking is
-unproven — see [Drivers](Drivers.md).
+In Pulsar, attach `-nic user,model=virtio-net-pci`, `e1000` or `e1000e`.
+Use `net list` in the system console (**Super+Enter**). Check carrier, a lease and the
+default route, then try `ping 10.0.2.2` on QEMU's default NAT network.
+Test `nslookup example.com` and check `date` before `https example.com`.
+VMXNET3 has no driver. VMs using the host's wireless uplink normally see
+Ethernet. See [network troubleshooting](../wifi.md#troubleshooting).
 
 ## A USB device is not detected
 
 UHCI supports HID keyboard and mouse input and root-port hotplug.
-EHCI/xHCI controllers and hubs are not supported. Attach a mouse
-with `-usb -device usb-mouse` and look for the `[usb] HID mouse ready` line in
-the serial log. See [Drivers](Drivers.md).
+For USB storage, use xHCI bulk-only media, LUN zero. EHCI and UAS are
+unsupported. Check the guest serial log for enumeration or transfer
+timeouts. See [Drivers](Drivers.md).
 
 ## UEFI boot stops in the Limine loader
 

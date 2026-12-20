@@ -8,57 +8,66 @@ assembly entry points.
 | Module | Purpose |
 |---|---|
 | `lib.rs` | Entry point, subsystem initialisation, panic handler, libc shims |
-| `diagnostics.rs` | Serial/VGA/framebuffer logging |
-| `allocator.rs` | Reclaiming, interrupt-safe kernel heap for `alloc` |
-| `page_table.rs` | 4-level page tables, higher half, demand paging |
-| `interrupt.rs` | IDT, PIC, page-fault and exception reporting |
-| `timer.rs` | PIT at 100 Hz |
+| `diagnostics.rs`, `diagnostics/trace.rs`, `crash/` | Serial/VGA/framebuffer, counters, numeric traces, watchdog, optional VM crash journal |
+| `allocator.rs`, `allocator/slab.rs` | Reclaiming kernel heap for `alloc` |
+| `memory.rs`, `paging/`, `page_table/` | Physical layout, buddy zones, counted frames, protected kernel root |
+| `cpu.rs`, `smp/` | Per-CPU entry state, worker mappings, scoped AP execution |
+| `interrupt.rs`, `interrupt/ioapic.rs` | IDTs, PIC, IOAPIC, exception and IRQ routing |
+| `timer.rs` | PIT tick, monotonic and wall clocks |
 | `keyboard.rs` | PS/2 scancodes, input buffer, raw scancode channel |
 | `mouse.rs` | Shared PS/2/USB mouse state, packet decoding, 128-event queue |
 | `rtc.rs` | CMOS real-time clock |
 | `start_menu.rs` | Start menu state, search filter and selection |
 | `wm.rs` | Compositor, window manager, taskbar and desktop input |
-| `task.rs` | Cooperative task manager, shell loop, heartbeat |
+| `scheduler.rs`, `task.rs`, `wait.rs` | Weighted selection, preemptible desktop, shell, heartbeat, FIFO waiters |
+| `process.rs`, `native/` | Process leases, thread groups, faults, TLS, IPC, grants and ABI brokers |
 | `io.rs` | Port I/O helpers |
-| `pci.rs` | PCI configuration-space enumeration |
-| `ata.rs` | ATA PIO sector reads/writes |
-| `acpi.rs` | RSDP discovery |
-| `e1000.rs` | NIC detection, MAC/link, descriptor rings, TX |
-| `net.rs` | DHCP, UDP, TCP frame construction and RX dispatch |
-| `usb.rs` | UHCI host controller, control transfers, HID boot-mouse polling |
+| `pci.rs`, `pci/` | Serialized PCI config, built-in driver inventory, DMA and VT-d |
+| `block.rs`, `ata.rs`, `ahci.rs`, `nvme.rs` | Selected disk, sector transfers, barriers and shutdown |
+| `acpi.rs`, `acpi/` | Topology, timers, remapping discovery, firmware inventory and power |
+| `e1000.rs`, `net/virtio.rs` | Per-controller Ethernet MAC/link and RX/TX queues |
+| `net.rs`, `net/` | Per-interface smoltcp, routing, DHCP, DNS, process streams and diagnostics |
+| `wifi.rs`, `wifi/iwl/` | Wireless inventory, Intel Gen3 firmware, station management and recovery |
+| `usb.rs`, `xhci/` | UHCI and xHCI input, xHCI hubs and storage |
 | `nvidia.rs` | GPU detection and MMIO probing |
-| `fs.rs` | Mounts Voryael FS, FAT32, NTFS, ext4 test partitions |
+| `fs.rs`, `setup/` | VFS, ext4/JBD2 system and profile mounts, v5, external media, installation and login |
 | `framebuffer.rs` / `font.rs` / `vga.rs` | Graphics and consoles |
 | `limine.rs` | Native Limine request responses |
-| `memory.rs` / `paging.rs` / `process.rs` / `syscalls.rs` | Earlier scaffolding modules |
 
 ## Console
 
-`diagnostics::puts` writes to COM1 serial and to the on-screen console. The
-framebuffer console uses antialiased 10×20 glyphs blended into the compositor.
+`diagnostics::puts` writes to COM1 serial and to the active console.
+The BSP selects VGA text only if no linear framebuffer was found. With
+a framebuffer, recovery draws its own text; the desktop console uses
+antialiased 10×20 glyphs blended into the compositor.
 After boot, `boot_complete()` switches the screen to the compositor in `wm.rs`;
 the shell text is drawn inside the Terminal window rather than directly to the
 framebuffer.
 
 ## Exceptions and interrupts
 
-48 IDT vectors cover exceptions 0–31 and IRQs 32–47. The PIC is remapped and the
-PIT fires at 100 Hz. All 32 CPU exceptions are named and dump registers when
-unexpected. Page faults attempt demand-page recovery, then report CR2 and the
-error-code bits before halting if unhandled.
+The [IDT](Interrupts.md) covers exceptions, legacy IRQs, device messages
+and SMP. Invalid user accesses terminate the offending process. Fatal
+kernel exceptions use bounded, redacted serial reporting and a separate
+double-fault stack. Use `kstats` and `devices` in the system console.
+`kstats` omits CPUs whose counters are all zero. Check the `[smp] online=`
+boot line for the number of online CPUs. See [reading a panic record](Troubleshooting.md#kernel-panic-or-stalled-desktop).
 
 ## Syscalls
 
-`syscalls.rs` installs the `STAR`, `LSTAR`, and `FMASK` MSRs and provides a small
-dispatcher for read/write/open/close. The Live ISO's Servo process uses the
-separate [native application ABI](../native-app-abi.md).
+`syscalls.rs` installs one entry per CPU. The launcher selects the
+[ABI and grants](../native-app-abi.md). Native v1, paired services,
+foreground programs and the isolated ELF compatibility runner have
+different capabilities. Browser and the installed applications use the
+native ABI. Only eligible BSP v1 queries 0, 4 and 17 use the scalar return.
 
 ## Known kernel gaps
 
-- Scheduling is cooperative; no APIC preemption.
-- General demand paging is not implemented (one test page is).
-- Networking is validated on QEMU's e1000 NIC with IPv4.
-- USB keyboard and mouse support is UHCI only; EHCI/xHCI are not initialised.
+- Maximum 32 online CPUs, four simultaneous scoped actors and one
+  executing thread per shared address space. No CPU hotplug or swap.
+- DMA translation is qualified on a limited virtual Intel platform.
+- Application networking is IPv4. See [tested NICs and radio limits](../wifi.md).
+- UHCI and xHCI support boot HID. EHCI remains unsupported.
 - The compositor is software-only. Live resolution changes require a
   supported VM adapter; see [Display Settings](Display-Settings.md).
 

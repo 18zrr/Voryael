@@ -37,6 +37,9 @@ fn mmap(s: &mut Space, f: &interrupt::InterruptFrame) -> i64 {
         let Some(file) = fd(f.r8) else { return -9 };
         Some(file.bytes)
     } else { None };
+    let first = Space::index(addr).unwrap();
+    let last = Space::index(end - 1).unwrap();
+    if s.window.reserve(first..last+1).is_err() { return -12; }
     for p in (addr..end).step_by(PAGE) {
         let i = Space::index(p).unwrap();
         if !fixed && s.ptes[i] != 0 { return -12; }
@@ -60,6 +63,12 @@ fn mmap(s: &mut Space, f: &interrupt::InterruptFrame) -> i64 {
 
 fn fd(n: u64) -> Option<File> {
     if n < 64 { unsafe { FDS[n as usize] } } else { None }
+}
+pub(super) fn open(n: u64) -> bool { fd(n).is_some() }
+
+pub(super) fn reset() {
+    // Called with no compatibility process running.
+    unsafe { addr_of_mut!(FDS).write([None; 64]) };
 }
 
 fn stat(s: &mut Space, file: File, out:u64) -> i64 {
@@ -130,15 +139,22 @@ pub(super) fn syscall(s: &mut Space,f:&interrupt::InterruptFrame) -> i64 {
             let Some(sz) = f.rsi.checked_next_multiple_of(PAGE as u64) else {return -22};
             let Some(end) = f.rdi.checked_add(sz) else {return -22};
             if f.rdi < BASE || f.rdi % PAGE as u64 != 0 || end > end_address() || (f.rax==10 && (prot & !7 != 0 || prot & 6 == 6)) {return -22;}
+            if f.rax == 10 && (f.rdi..end).step_by(PAGE).any(|p| {
+                s.ptes[Space::index(p).unwrap()] & 1 == 0
+            }) { return -12; }
             for addr in (f.rdi..end).step_by(PAGE) {
                 let i = Space::index(addr).unwrap();
                 if f.rax == 11 {s.ptes[i]=0;} else {
-                    if s.ptes[i] & 1 == 0 {return -12;}
                     s.ptes[i] = (s.ptes[i] & 0x000f_ffff_ffff_f000) | 1 |
                         (if prot!=0 {4} else {0}) | (if prot & 2 != 0 {2} else {0}) |
                         (if prot & 4 == 0 {NX} else {0});
                 }
-                unsafe {asm!("invlpg [{}]",in(reg) addr);}
+                if f.rax == 10 || sz < 32 * PAGE as u64 {
+                    unsafe {asm!("invlpg [{}]",in(reg) addr);}
+                }
+            }
+            if f.rax == 11 && sz != 0 {
+                s.window.retire(Space::index(f.rdi).unwrap()..Space::index(end - 1).unwrap()+1);
             }
             0
         }
@@ -150,12 +166,13 @@ pub(super) fn syscall(s: &mut Space,f:&interrupt::InterruptFrame) -> i64 {
             if s.write(f.rsi,&bytes[..n]).is_ok() {n as i64} else {-14}
         }
         39 => 1,
-        102 | 104 | 107 | 108 => 1000,
-        228 | 229 if matches!(f.rdi,1|4|6|7) => {
-            let ticks = if f.rax == 229 {1} else {timer::ticks()};
+        102 | 104 | 107 | 108 => super::identity(),
+        110 => 0, // boot-launched, no userspace parent
+        228 | 229 => {
+            let ns = match timer::time(f.rdi, f.rax == 229) { Ok(ns) => ns, Err(e) => return e };
             let mut ts = [0;16];
-            ts[..8].copy_from_slice(&(ticks/100).to_le_bytes());
-            ts[8..].copy_from_slice(&((ticks%100)*10_000_000).to_le_bytes());
+            ts[..8].copy_from_slice(&(ns/1_000_000_000).to_le_bytes());
+            ts[8..].copy_from_slice(&(ns%1_000_000_000).to_le_bytes());
             if (f.rax == 229 && f.rsi == 0) || s.write(f.rsi,&ts).is_ok() {0} else {-14}
         }
         318 => s.write_random(f.rdi, (f.rsi as usize).min(256)),

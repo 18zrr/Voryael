@@ -240,7 +240,7 @@ fn installer_iso(disk: &mut impl BlockDevice) -> Result<bool> {
 #[cfg(feature = "installed-system")]
 pub(crate) fn update_bundle(system: bool) -> Result<alloc::vec::Vec<u8>> {
     let (blocks, magic, limit) = if system {
-        (32768, b"VUPSYS01", voryael_update::MAX_SYSTEM)
+        ((voryael_update::MAX_SYSTEM / 512 + 1) as u64, b"VUPSYS01", voryael_update::MAX_SYSTEM)
     } else {
         (1024, b"VUPKUSB1", voryael_update::MAX_PACK)
     };
@@ -248,17 +248,20 @@ pub(crate) fn update_bundle(system: bool) -> Result<alloc::vec::Vec<u8>> {
     let host = guard.as_mut().filter(|h| h.live).ok_or("No xHCI controller")?;
     let mut found = None;
     for slot in 1..host.devices.len() {
-        if !host.devices[slot].as_ref().is_some_and(|d| d.sector == 512 && d.blocks == blocks) {
+        let Some(device)=host.devices[slot].as_ref().filter(|d| d.sector == 512 &&
+            (d.blocks == blocks || (system && d.blocks == 32768))) else {
             continue;
-        }
+        };
+        let available = (device.blocks as usize - 1) * 512;
         let header = host.media_sector(slot, 0)?;
         if &header[..8] != magic { continue; }
         let len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
-        if !(1..=limit).contains(&len) { return Err("Invalid USB bundle size"); }
+        if !(1..=limit.min(available)).contains(&len) { return Err("Invalid USB bundle size"); }
         if found.replace((slot, len)).is_some() { return Err("Multiple update media"); }
     }
     let (slot, len) = found.ok_or("No matching update USB media")?;
-    let mut bytes = alloc::vec::Vec::with_capacity(len);
+    let mut bytes = alloc::vec::Vec::new();
+    bytes.try_reserve_exact(len).map_err(|_|"Not enough memory to verify this bundle")?;
     for lba in 1..=len.div_ceil(512) {
         let n = (len - bytes.len()).min(512);
         bytes.extend_from_slice(&host.media_sector(slot, lba as u64)?[..n]);

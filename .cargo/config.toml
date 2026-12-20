@@ -1,0 +1,10 @@
+# This freestanding target disables SIMD. Keep RustCrypto on its portable
+# implementations, including code normally selected by runtime CPU detection.
+[target.x86_64-unknown-none]
+rustflags = [
+    "--cfg", 'sha2_backend="soft"',
+    "--cfg", 'curve25519_dalek_backend="serial"',
+    "--cfg", "aes_force_soft",
+    "--cfg", "poly1305_force_soft",
+    "--cfg", "chacha20_force_soft",
+]

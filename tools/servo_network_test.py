@@ -88,7 +88,7 @@ def verify_tcp_descriptors(work, binary, kernel, runtime_notices=None):
             thread.join()
 
 
-def verify_guest_fetch(work, binary, kernel, notices, webview=False):
+def verify_guest_fetch(work, binary, kernel, notices, webview=False, runner=run):
     """Boot the same executable with independent trust, address and capability inputs."""
     host = "10.0.2.2"  # QEMU user network's host-loopback alias
     body = (b"<title>Page from the guest network test</title>"
@@ -151,7 +151,7 @@ def verify_guest_fetch(work, binary, kernel, notices, webview=False):
     def boot(url, root, expected, status, granted=True, rtc="base=utc"):
         doc = work / "doc"
         doc.write_bytes(zlib.compress(b"fetch\0" + url.encode() + b"\0" + root))
-        run(work, [("app", binary), ("doc", doc)], [expected, f"[runelf] status={status}"],
+        runner(work, [("app", binary), ("doc", doc)], [expected, f"[runelf] status={status}"],
             entry="zenapp", mode="zenapp-document" + (" zenapp-network" if granted else ""),
             kernel=kernel, nic="user,model=e1000", rtc=rtc, extra_files=[("notices.zip", notices)])
 
@@ -176,7 +176,7 @@ def verify_guest_fetch(work, binary, kernel, notices, webview=False):
                 address.write_text(url)
                 expected = (["Servo title: Page from the guest network test", "center #386b4dff"]
                             if valid else ["Servo title: Certificate error"])
-                run(work, [("app", binary), ("url", address), ("trust.tar", bundle)],
+                runner(work, [("app", binary), ("url", address), ("trust.tar", bundle)],
                     [*expected, "[runelf] status=0"], entry="zenapp", kernel=kernel, rtc=rtc,
                     mode="zenapp-network zenapp-url" + (" zenapp-document zenapp-resources" if trust else ""),
                     nic="user,model=e1000", extra_files=[("notices.zip", notices)])

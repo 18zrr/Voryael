@@ -1,0 +1,388 @@
+// Adapted from rust-fs-ext4 caf015b339a697936289c0b35eff540ea0c76a9b (MIT, see LICENSES/ext4-core.txt).
+//! File-write high-level planner (E10).
+//!
+//! Composes bitmap allocation (E5/E6), extent-tree mutation (E7), and
+//! directory-entry mutation (E8) into file-level operations:
+//!
+//! - `split_into_block_writes` — turn a `(offset, data)` byte-range write into
+//!   a list of `(logical_block, offset_in_block, payload_slice)` — the unit
+//!   E11 journals.
+//! - `plan_truncate_shrink` — free the tail extents that fall past a new,
+//!   smaller size; delegates to `extent_mut::plan_free_extent`.
+//! - `plan_truncate_grow` — growing a file without writing is a size-only
+//!   update (creates a sparse hole); emits no extent mutations.
+//! - `plan_append_logical_blocks` — given a file's current size and how many
+//!   bytes the caller wants to append, returns the logical-block range the
+//!   write touches and flags whether the last block is a partial write.
+//!
+//! Plan-only. E11 wraps plan application in a JBD2 transaction.
+
+use crate::error::{Error, Result};
+use crate::extent::{Extent, ExtentHeader};
+use crate::extent_mut::{plan_free_extent, ExtentMutation};
+use crate::prelude::Vec;
+
+/// Plan a shrink through all supported ext4 extent-tree depths. No allocation
+/// or writes occur while planning. Empty subtrees are reclaimed, including
+/// their index/leaf blocks; nonempty nodes retain their original allocation.
+/// The caller verifies external-node checksums in `read` and patches checksums
+/// on returned writes before committing one inode/bitmap/tree transaction.
+pub fn plan_truncate_shrink_deep(
+    old_size: u64,
+    new_size: u64,
+    root: &[u8],
+    block_size: u32,
+    blocks_count: u64,
+    read: &mut impl FnMut(u64) -> Result<Vec<u8>>,
+) -> Result<(SizeChange, Vec<ExtentMutation>)> {
+    if new_size > old_size || !(1024..=65536).contains(&block_size) || !block_size.is_power_of_two()
+    {
+        return Err(Error::InvalidArgument(
+            "invalid truncate size or block size",
+        ));
+    }
+    let header = ExtentHeader::parse(root)?;
+    if root.len() != 60 || header.depth > crate::extent::EXT4_EXT_MAX_DEPTH {
+        return Err(Error::CorruptExtentTree("invalid inline extent root"));
+    }
+    let mut walk = ShrinkWalk {
+        end: new_size.div_ceil(block_size as u64),
+        block_size,
+        blocks_count,
+        read,
+        visited: heap::collections::BTreeSet::new(),
+        physical: Vec::new(),
+        logical_end: 0,
+        mutations: Vec::new(),
+    };
+    let (mut bytes, first) = walk.node(root, header.depth, true)?;
+    if first.is_none() {
+        bytes[6..8].copy_from_slice(&0u16.to_le_bytes());
+    }
+    // Ext4 does not share data/tree blocks between extents. Check before any
+    // bitmap is freed, including data aliases into a node encountered later.
+    walk.physical.sort_unstable();
+    for pair in walk.physical.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(Error::CorruptExtentTree(
+                "overlapping physical extent ranges",
+            ));
+        }
+    }
+    walk.mutations
+        .insert(0, ExtentMutation::WriteRoot { bytes });
+    Ok((SizeChange { old_size, new_size }, walk.mutations))
+}
+
+struct ShrinkWalk<'a, R> {
+    end: u64,
+    block_size: u32,
+    blocks_count: u64,
+    read: &'a mut R,
+    visited: heap::collections::BTreeSet<u64>,
+    physical: Vec<(u64, u64)>,
+    logical_end: u64,
+    mutations: Vec<ExtentMutation>,
+}
+
+impl<R: FnMut(u64) -> Result<Vec<u8>>> ShrinkWalk<'_, R> {
+    fn node(
+        &mut self,
+        original: &[u8],
+        depth: u16,
+        inline: bool,
+    ) -> Result<(Vec<u8>, Option<u32>)> {
+        use crate::extent::{ExtentIdx, EXT4_EXT_NODE_SIZE as N};
+        let header = ExtentHeader::parse(original)?;
+        let body = original.len().saturating_sub(if inline { 0 } else { 4 });
+        if header.depth != depth || header.max == 0 || N * (1 + header.max as usize) > body {
+            return Err(Error::CorruptExtentTree(
+                "invalid extent node depth or capacity",
+            ));
+        }
+        let mut bytes = original.to_vec();
+        // Keep unused bytes untouched: they are covered by the node checksum.
+        let mut kept = 0usize;
+        let mut first = None;
+        let mut previous_index = None;
+        for index in 0..header.entries as usize {
+            let off = N * (index + 1);
+            let mut encoded: [u8; N] = original[off..off + N].try_into().unwrap();
+            if depth == 0 {
+                let extent = Extent::parse(&encoded)?;
+                let begin = extent.logical_block as u64;
+                let end = begin + extent.length as u64;
+                let physical_end = extent.physical_block + extent.length as u64;
+                if extent.length == 0
+                    || begin < self.logical_end
+                    || end > u32::MAX as u64 + 1
+                    || extent.physical_block == 0
+                    || physical_end > self.blocks_count
+                {
+                    return Err(Error::CorruptExtentTree(
+                        "invalid or overlapping leaf extent",
+                    ));
+                }
+                self.logical_end = end;
+                self.physical.push((extent.physical_block, physical_end));
+                let keep = self.end.saturating_sub(begin).min(extent.length as u64);
+                if keep < extent.length as u64 {
+                    self.mutations.push(ExtentMutation::FreePhysicalRun {
+                        start: extent.physical_block + keep,
+                        len: extent.length as u32 - keep as u32,
+                    });
+                }
+                if keep == 0 {
+                    continue;
+                }
+                let encoded_len = keep as u16
+                    + if extent.uninitialized {
+                        crate::extent::EXT_INIT_MAX_LEN
+                    } else {
+                        0
+                    };
+                encoded[4..6].copy_from_slice(&encoded_len.to_le_bytes());
+                first.get_or_insert(extent.logical_block);
+            } else {
+                let child = ExtentIdx::parse(&encoded)?;
+                if previous_index.is_some_and(|prior| prior >= child.logical_block)
+                    || child.leaf_block == 0
+                    || child.leaf_block >= self.blocks_count
+                    || !self.visited.insert(child.leaf_block)
+                {
+                    return Err(Error::CorruptExtentTree("invalid or repeated extent index"));
+                }
+                previous_index = Some(child.logical_block);
+                self.physical.push((child.leaf_block, child.leaf_block + 1));
+                let node = (self.read)(child.leaf_block)?;
+                if node.len() != self.block_size as usize {
+                    return Err(Error::CorruptExtentTree("short extent node read"));
+                }
+                let child_header = ExtentHeader::parse(&node)?;
+                if child_header.entries == 0
+                    || u32::from_le_bytes(node[12..16].try_into().unwrap()) != child.logical_block
+                {
+                    return Err(Error::CorruptExtentTree(
+                        "extent index does not match its child",
+                    ));
+                }
+                let (updated, child_first) = self.node(&node, depth - 1, false)?;
+                let Some(child_first) = child_first else {
+                    self.mutations.push(ExtentMutation::FreePhysicalRun {
+                        start: child.leaf_block,
+                        len: 1,
+                    });
+                    continue;
+                };
+                encoded[..4].copy_from_slice(&child_first.to_le_bytes());
+                if updated != node {
+                    self.mutations.push(ExtentMutation::WriteTreeBlock {
+                        block: child.leaf_block,
+                        bytes: updated,
+                    });
+                }
+                first.get_or_insert(child_first);
+            }
+            bytes[N * (kept + 1)..N * (kept + 2)].copy_from_slice(&encoded);
+            kept += 1;
+        }
+        bytes[2..4].copy_from_slice(&(kept as u16).to_le_bytes());
+        Ok((bytes, first))
+    }
+}
+
+/// One unit of a data-block write. `payload.len() <= block_size`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockWrite {
+    /// Logical block number within the file (offset / block_size).
+    pub logical_block: u64,
+    /// Byte offset within the block where the payload starts (0..block_size).
+    pub offset_in_block: u32,
+    /// Bytes to write. For a full-block write, `payload.len() == block_size`
+    /// and `offset_in_block == 0`.
+    pub payload: Vec<u8>,
+}
+
+/// Split a byte-range write `(offset, data)` into per-block `BlockWrite` units.
+///
+/// Returned writes are in ascending logical order. Each non-final write either
+/// starts at `offset_in_block == 0` AND covers the full block, OR is the
+/// first write whose offset is not block-aligned. The last write may be
+/// partial if `data.len()` does not end on a block boundary.
+pub fn split_into_block_writes(offset: u64, data: &[u8], block_size: u32) -> Vec<BlockWrite> {
+    if data.is_empty() {
+        return Vec::new();
+    }
+    let bs = block_size as u64;
+    let mut out = Vec::new();
+    let mut cur = offset;
+    let end = offset + data.len() as u64;
+    let mut src = 0usize;
+
+    while cur < end {
+        let logical_block = cur / bs;
+        let off_in_block = (cur % bs) as u32;
+        let block_remaining = (bs - off_in_block as u64) as usize;
+        let take = block_remaining.min(end.saturating_sub(cur) as usize);
+        out.push(BlockWrite {
+            logical_block,
+            offset_in_block: off_in_block,
+            payload: data[src..src + take].to_vec(),
+        });
+        src += take;
+        cur += take as u64;
+    }
+    out
+}
+
+/// Describes the logical-block coverage of a write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteBlockRange {
+    /// First logical block touched.
+    pub first: u64,
+    /// Last logical block touched (inclusive).
+    pub last: u64,
+    /// True iff the write starts and ends on block boundaries (no RMW needed
+    /// for the head or tail block).
+    pub full_blocks: bool,
+}
+
+/// Compute the logical block range for a byte-range write.
+pub fn compute_write_range(offset: u64, length: u64, block_size: u32) -> Option<WriteBlockRange> {
+    if length == 0 {
+        return None;
+    }
+    let bs = block_size as u64;
+    let first = offset / bs;
+    let last = (offset + length - 1) / bs;
+    let full_blocks = offset.is_multiple_of(bs) && (offset + length).is_multiple_of(bs);
+    Some(WriteBlockRange {
+        first,
+        last,
+        full_blocks,
+    })
+}
+
+/// Plan to grow `inode_size` to `new_size` without writing any data blocks.
+/// Returns the size delta only — growing a file sparsely costs no blocks,
+/// and the hole reads as zeros (via `extent::lookup` returning None).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SizeChange {
+    pub old_size: u64,
+    pub new_size: u64,
+}
+
+pub fn plan_truncate_grow(old_size: u64, new_size: u64) -> Result<SizeChange> {
+    if new_size < old_size {
+        return Err(Error::Corrupt("plan_truncate_grow: new_size < old_size"));
+    }
+    Ok(SizeChange { old_size, new_size })
+}
+
+/// Plan to shrink `inode_size` to `new_size`: drops whole leaf extents that
+/// fall entirely past the new EOF, and — if the new EOF falls mid-extent —
+/// splits that extent and frees the tail half.
+///
+/// Returns a vec of `ExtentMutation`s (the `WriteRoot` + `FreePhysicalRun`
+/// pairs). Caller pairs these with block-bitmap frees (E5) when applying.
+///
+/// Does NOT issue any bitmap updates itself — callers of the plan apply the
+/// `FreePhysicalRun` entries against the bitmap allocator.
+///
+/// Only handles inline-root (depth 0) trees for now. Multi-level trees
+/// return [`Error::Unsupported`]. Filesystem callers use
+/// [`plan_truncate_shrink_deep`] to traverse external nodes too.
+pub fn plan_truncate_shrink(
+    old_size: u64,
+    new_size: u64,
+    root_bytes: &[u8],
+    block_size: u32,
+) -> Result<(SizeChange, Vec<ExtentMutation>)> {
+    if new_size > old_size {
+        return Err(Error::Corrupt("plan_truncate_shrink: new_size > old_size"));
+    }
+    let header = ExtentHeader::parse(root_bytes)?;
+    if !header.is_leaf() {
+        return Err(Error::Unsupported(
+            "inline truncate planner requires an inline extent root",
+        ));
+    }
+
+    let bs = block_size as u64;
+    let new_logical_end = new_size.div_ceil(bs); // exclusive upper bound
+
+    // Read entries; identify which fully past end → drop, which straddle → split.
+    let mut entries: Vec<Extent> = Vec::new();
+    for i in 0..header.entries {
+        let off = crate::extent::EXT4_EXT_NODE_SIZE * (1 + i as usize);
+        entries.push(Extent::parse(
+            &root_bytes[off..off + crate::extent::EXT4_EXT_NODE_SIZE],
+        )?);
+    }
+
+    let mut muts: Vec<ExtentMutation> = Vec::new();
+    // Walk from tail so indices into the live root stay valid for plan_free_extent.
+    // Note: plan_free_extent re-parses the root each call, so we apply mutations
+    // back onto a local copy and re-emit at the end. Simpler: compute final
+    // entries ourselves + emit FreePhysicalRun for each discarded range, then
+    // serialize once.
+    let mut kept: Vec<Extent> = Vec::new();
+    for e in entries.into_iter() {
+        let e_start = e.logical_block as u64;
+        let e_end = e_start + e.length as u64;
+        if e_end <= new_logical_end {
+            // Fully within the retained range — keep.
+            kept.push(e);
+        } else if e_start >= new_logical_end {
+            // Entirely past EOF — free whole extent.
+            muts.push(ExtentMutation::FreePhysicalRun {
+                start: e.physical_block,
+                len: e.length as u32,
+            });
+        } else {
+            // Straddles EOF — keep the head, free the tail.
+            let keep_len = (new_logical_end - e_start) as u16;
+            let free_len = e.length - keep_len;
+            let free_phys = e.physical_block + keep_len as u64;
+            kept.push(Extent {
+                logical_block: e.logical_block,
+                length: keep_len,
+                physical_block: e.physical_block,
+                uninitialized: e.uninitialized,
+            });
+            muts.push(ExtentMutation::FreePhysicalRun {
+                start: free_phys,
+                len: free_len as u32,
+            });
+        }
+    }
+
+    // Emit the new root with the retained entries.
+    let mut new_root = vec![0u8; root_bytes.len()];
+    new_root[0..2].copy_from_slice(&crate::extent::EXT4_EXT_MAGIC.to_le_bytes());
+    new_root[2..4].copy_from_slice(&(kept.len() as u16).to_le_bytes());
+    new_root[4..6].copy_from_slice(&header.max.to_le_bytes());
+    new_root[6..8].copy_from_slice(&header.depth.to_le_bytes());
+    new_root[8..12].copy_from_slice(&header.generation.to_le_bytes());
+    for (i, e) in kept.iter().enumerate() {
+        let off = crate::extent::EXT4_EXT_NODE_SIZE * (1 + i);
+        new_root[off..off + 4].copy_from_slice(&e.logical_block.to_le_bytes());
+        let ee_len = if e.uninitialized {
+            e.length + crate::extent::EXT_INIT_MAX_LEN
+        } else {
+            e.length
+        };
+        new_root[off + 4..off + 6].copy_from_slice(&ee_len.to_le_bytes());
+        let phys_hi = ((e.physical_block >> 32) & 0xFFFF) as u16;
+        let phys_lo = (e.physical_block & 0xFFFF_FFFF) as u32;
+        new_root[off + 6..off + 8].copy_from_slice(&phys_hi.to_le_bytes());
+        new_root[off + 8..off + 12].copy_from_slice(&phys_lo.to_le_bytes());
+    }
+    muts.insert(0, ExtentMutation::WriteRoot { bytes: new_root });
+
+    // Silence unused-variable warning for now; plan_free_extent is re-exported
+    // for future per-entry flows (E11 may call it directly).
+    let _ = plan_free_extent;
+
+    Ok((SizeChange { old_size, new_size }, muts))
+}

@@ -1,0 +1,705 @@
+// Adapted from rust-fs-ext4 caf015b339a697936289c0b35eff540ea0c76a9b (MIT, see LICENSES/ext4-core.txt).
+//! ext4 superblock parsing.
+//!
+//! Spec: docs/ext4-spec/superblock.md
+//! Located at byte offset 1024, 1024 bytes long. Magic 0xEF53 at offset 56.
+
+use crate::block_io::BlockDevice;
+use crate::error::{Error, Result};
+use crate::prelude::{String, Vec};
+
+pub const SUPERBLOCK_OFFSET: u64 = 1024;
+pub const SUPERBLOCK_SIZE: usize = 1024;
+pub const EXT4_MAGIC: u16 = 0xEF53;
+
+/// `s_state` bits (byte offset 0x3A). The kernel sets `VALID_FS` when a
+/// clean unmount completes and clears it on mount; a dirty value on a
+/// not-currently-mounted image therefore indicates an unclean shutdown
+/// and signals the caller that journal replay (or `fsck`) is required
+/// before writes are safe.
+pub const EXT4_VALID_FS: u16 = 0x0001;
+pub const EXT4_ERROR_FS: u16 = 0x0002;
+
+/// Parsed in-memory representation of the ext4 superblock.
+/// Field names follow `struct ext4_super_block` in the kernel.org format
+/// documentation (s_ prefix dropped).
+#[derive(Debug, Clone)]
+pub struct Superblock {
+    pub inodes_count: u32,
+    pub blocks_count: u64, // combined lo + hi
+    pub free_blocks_count: u64,
+    pub free_inodes_count: u32,
+    /// `s_r_blocks_count` (lo at 0x08, hi at 0x154 — 64-bit on
+    /// INCOMPAT_64BIT volumes). Blocks reserved for the superuser
+    /// — explains the gap between `free_blocks` and what `df`
+    /// reports as available to a normal user.
+    pub r_blocks_count: u64,
+    pub first_data_block: u32,
+    pub log_block_size: u32,
+    pub blocks_per_group: u32,
+    pub inodes_per_group: u32,
+    pub magic: u16,
+    /// `s_state` (0x3A). `EXT4_VALID_FS` = cleanly unmounted. Any other
+    /// value means the FS was mounted and not cleanly unmounted (dirty)
+    /// or that the kernel marked the FS as having errors.
+    pub state: u16,
+    /// `s_errors` (0x3C). Kernel error policy: 1=continue, 2=remount-ro,
+    /// 3=panic. Informational from a Swift host's POV but useful in
+    /// diagnostics output.
+    pub errors_behavior: u16,
+    /// `s_minor_rev_level` (0x3E). Bumped by filesystem admin tools for minor format
+    /// tweaks within a major rev_level.
+    pub minor_rev_level: u16,
+    pub rev_level: u32,
+    pub inode_size: u16,
+    /// `s_first_ino` (0x54, dynamic-rev only). First non-reserved
+    /// inode number; defaults to 11 on rev_level=1+ filesystems.
+    pub first_inode: u32,
+    pub feature_compat: u32,
+    pub feature_incompat: u32,
+    pub feature_ro_compat: u32,
+    pub uuid: [u8; 16],
+    pub volume_name: String,
+    /// `s_last_mounted` (0x88, 64 bytes). Last directory the FS was
+    /// mounted at — handy for diagnostics ("when was this disk last
+    /// in another machine?").
+    pub last_mounted: String,
+    pub desc_size: u16, // BGD size: 32 or 64
+    /// `s_reserved_gdt_blocks` — blocks held back after the group
+    /// descriptor table so the filesystem can be grown online.
+    ///
+    /// They sit between the GDT and the block bitmap in every group that
+    /// carries a superblock backup, and they are **not** free space:
+    /// anything that rebuilds a block bitmap has to mark them used or
+    /// the next allocation writes over the filesystem's own room to
+    /// expand.
+    pub reserved_gdt_blocks: u16,
+    /// `s_backup_bgs` — the only two groups carrying backups when
+    /// `SPARSE_SUPER2` is set. Meaningless without that feature.
+    pub backup_bgs: [u32; 2],
+    pub hash_seed: [u32; 4],
+    pub default_hash_version: u8,
+    pub checksum_seed: u32, // s_checksum_seed (used when INCOMPAT_CSUM_SEED)
+    pub journal_inode: u32,
+    /// `s_last_orphan` (0xE8). Head of the orphan-inode list — inodes
+    /// whose link count reached zero while still open. The kernel
+    /// inserts unlink-while-open targets here so that, on the next
+    /// mount, recovery can reclaim them. Each inode's `i_dtime` field
+    /// is overloaded to point at the next orphan in the chain; the
+    /// chain terminates with a zero `dtime`.
+    pub last_orphan: u32,
+    /// `s_mtime` (0x2C). Timestamp the FS was last mounted.
+    pub mtime: u32,
+    /// `s_wtime` (0x30). Timestamp the FS was last written to.
+    pub wtime: u32,
+    /// `s_mnt_count` (0x34). Mounts since last fsck.
+    pub mnt_count: u16,
+    /// `s_max_mnt_count` (0x36). Forced fsck after this many mounts;
+    /// 0 disables.
+    pub max_mnt_count: u16,
+    /// `s_lastcheck` (0x40). Timestamp of the last fsck pass.
+    pub lastcheck: u32,
+    /// `s_checkinterval` (0x44). Seconds between forced fscks; 0
+    /// disables time-based forced fsck.
+    pub checkinterval: u32,
+    /// `s_creator_os` (0x48). 0=Linux, 1=Hurd, 2=Masix, 3=FreeBSD,
+    /// 4=Lites.
+    pub creator_os: u32,
+    /// `s_def_resuid` (0x50). UID with access to reserved blocks.
+    pub def_resuid: u16,
+    /// `s_def_resgid` (0x52). GID with access to reserved blocks.
+    pub def_resgid: u16,
+    pub raw: Vec<u8>, // keep raw bytes for re-checksum on writes (future)
+}
+
+/// The classic `RO_COMPAT_SPARSE_SUPER` layout: groups 0 and 1, and
+/// every power of 3, 5 or 7.
+///
+/// Separate from [`Superblock::group_has_super`] because `mkfs` needs the
+/// rule without a filesystem to ask — it is deciding what to write, not
+/// reading what someone else wrote.
+pub(crate) fn classic_sparse_super(g: u64) -> bool {
+    fn is_power_of(mut g: u64, base: u64) -> bool {
+        while g.is_multiple_of(base) {
+            g /= base;
+        }
+        g == 1
+    }
+    g <= 1 || is_power_of(g, 3) || is_power_of(g, 5) || is_power_of(g, 7)
+}
+
+/// The largest block ext4 defines, as its base-2 log over 1024.
+///
+/// 6, which is a 64 KiB block.
+pub const MAX_LOG_BLOCK_SIZE: u32 = 6;
+
+/// The first inode a filesystem may hand out, before `s_first_ino`.
+///
+/// 11. Inodes 1 through 10 are the filesystem's own -- 2 is the root
+/// directory and 8 the journal -- and the kernel refuses a superblock
+/// whose `s_first_ino` is below it.
+pub const GOOD_OLD_FIRST_INODE: u32 = 11;
+
+impl Superblock {
+    /// Read and parse the superblock from a block device.
+    pub fn read<D: BlockDevice + ?Sized>(dev: &D) -> Result<Self> {
+        let mut buf = vec![0u8; SUPERBLOCK_SIZE];
+        dev.read_at(SUPERBLOCK_OFFSET, &mut buf)?;
+        Self::parse(buf)
+    }
+
+    pub fn parse(raw: Vec<u8>) -> Result<Self> {
+        if raw.len() < SUPERBLOCK_SIZE {
+            return Err(Error::Corrupt("superblock buffer too small"));
+        }
+
+        let magic = u16::from_le_bytes([raw[0x38], raw[0x39]]);
+        if magic != EXT4_MAGIC {
+            return Err(Error::BadMagic {
+                found: magic,
+                expected: EXT4_MAGIC,
+            });
+        }
+
+        let inodes_count = u32::from_le_bytes(raw[0x00..0x04].try_into().unwrap());
+        let blocks_count_lo = u32::from_le_bytes(raw[0x04..0x08].try_into().unwrap());
+        let r_blocks_count_lo = u32::from_le_bytes(raw[0x08..0x0C].try_into().unwrap());
+        let free_blocks_count_lo = u32::from_le_bytes(raw[0x0C..0x10].try_into().unwrap());
+        let free_inodes_count = u32::from_le_bytes(raw[0x10..0x14].try_into().unwrap());
+        let first_data_block = u32::from_le_bytes(raw[0x14..0x18].try_into().unwrap());
+        let log_block_size = u32::from_le_bytes(raw[0x18..0x1C].try_into().unwrap());
+        let blocks_per_group = u32::from_le_bytes(raw[0x20..0x24].try_into().unwrap());
+        let inodes_per_group = u32::from_le_bytes(raw[0x28..0x2C].try_into().unwrap());
+        let mtime = u32::from_le_bytes(raw[0x2C..0x30].try_into().unwrap());
+        let wtime = u32::from_le_bytes(raw[0x30..0x34].try_into().unwrap());
+        let mnt_count = u16::from_le_bytes(raw[0x34..0x36].try_into().unwrap());
+        let max_mnt_count = u16::from_le_bytes(raw[0x36..0x38].try_into().unwrap());
+        let state = u16::from_le_bytes(raw[0x3A..0x3C].try_into().unwrap());
+        let errors_behavior = u16::from_le_bytes(raw[0x3C..0x3E].try_into().unwrap());
+        let minor_rev_level = u16::from_le_bytes(raw[0x3E..0x40].try_into().unwrap());
+        let lastcheck = u32::from_le_bytes(raw[0x40..0x44].try_into().unwrap());
+        let checkinterval = u32::from_le_bytes(raw[0x44..0x48].try_into().unwrap());
+        let creator_os = u32::from_le_bytes(raw[0x48..0x4C].try_into().unwrap());
+        let rev_level = u32::from_le_bytes(raw[0x4C..0x50].try_into().unwrap());
+        let def_resuid = u16::from_le_bytes(raw[0x50..0x52].try_into().unwrap());
+        let def_resgid = u16::from_le_bytes(raw[0x52..0x54].try_into().unwrap());
+
+        // Dynamic-rev fields (rev_level >= 1). Pre-rev1 filesystems
+        // pin sensible defaults — `inode_size = 128` (the historical
+        // ext2 size), `first_inode = 11` (the spec-defined start of
+        // user-visible inodes; lower numbers are reserved).
+        // A `s_first_ino` below 11 would hand the reserved inodes -- 2
+        // is the root directory, 8 the journal -- to the allocator, so
+        // the kernel refuses one and this takes the floor rather than
+        // the field. Nothing legitimate writes a lower value; a
+        // filesystem that does is claiming its own root is available.
+        let first_inode = if rev_level >= 1 {
+            u32::from_le_bytes(raw[0x54..0x58].try_into().unwrap()).max(GOOD_OLD_FIRST_INODE)
+        } else {
+            GOOD_OLD_FIRST_INODE
+        };
+        let inode_size = if rev_level >= 1 {
+            u16::from_le_bytes(raw[0x58..0x5A].try_into().unwrap())
+        } else {
+            128
+        };
+        let feature_compat = if rev_level >= 1 {
+            u32::from_le_bytes(raw[0x5C..0x60].try_into().unwrap())
+        } else {
+            0
+        };
+        let feature_incompat = if rev_level >= 1 {
+            u32::from_le_bytes(raw[0x60..0x64].try_into().unwrap())
+        } else {
+            0
+        };
+        let feature_ro_compat = if rev_level >= 1 {
+            u32::from_le_bytes(raw[0x64..0x68].try_into().unwrap())
+        } else {
+            0
+        };
+
+        // s_reserved_gdt_blocks at 0xCE, and s_backup_bgs[2] at 0x24C, between
+        // s_overhead_clusters and s_encrypt_algos. Both are zero on a
+        // revision-0 filesystem, which has neither.
+        let reserved_gdt_blocks = if rev_level >= 1 {
+            u16::from_le_bytes(raw[0xCE..0xD0].try_into().unwrap())
+        } else {
+            0
+        };
+        let backup_bgs = if rev_level >= 1 && raw.len() >= 0x254 {
+            [
+                u32::from_le_bytes(raw[0x24C..0x250].try_into().unwrap()),
+                u32::from_le_bytes(raw[0x250..0x254].try_into().unwrap()),
+            ]
+        } else {
+            [0, 0]
+        };
+
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(&raw[0x68..0x78]);
+
+        let volume_name_bytes = &raw[0x78..0x88];
+        let nul = volume_name_bytes.iter().position(|&b| b == 0).unwrap_or(16);
+        let volume_name = String::from_utf8_lossy(&volume_name_bytes[..nul]).into_owned();
+
+        // s_last_mounted at 0x88, 64 bytes. The kernel writes the path
+        // here on every successful mount; a freshly mkfs'd filesystem
+        // leaves it zero-padded.
+        let last_mounted_bytes = &raw[0x88..0xC8];
+        let nul = last_mounted_bytes
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(64);
+        let last_mounted = String::from_utf8_lossy(&last_mounted_bytes[..nul]).into_owned();
+
+        let desc_size = u16::from_le_bytes(raw[0xFE..0x100].try_into().unwrap());
+        // If desc_size is 0, default to 32 (legacy); spec says 32 or 64
+        let desc_size = if desc_size == 0 { 32 } else { desc_size };
+
+        let mut hash_seed = [0u32; 4];
+        for (i, slot) in hash_seed.iter_mut().enumerate() {
+            let off = 0xEC + i * 4;
+            *slot = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+        }
+        let default_hash_version = raw[0xFC];
+
+        // 64-bit fields (only valid when INCOMPAT_64BIT). Pre-64bit
+        // filesystems leave the high halves zero so combining is safe
+        // unconditionally.
+        let blocks_count_hi = u32::from_le_bytes(raw[0x150..0x154].try_into().unwrap());
+        let r_blocks_count_hi = u32::from_le_bytes(raw[0x154..0x158].try_into().unwrap());
+        let free_blocks_count_hi = u32::from_le_bytes(raw[0x158..0x15C].try_into().unwrap());
+
+        let blocks_count = ((blocks_count_hi as u64) << 32) | (blocks_count_lo as u64);
+        let r_blocks_count = ((r_blocks_count_hi as u64) << 32) | (r_blocks_count_lo as u64);
+        let free_blocks_count =
+            ((free_blocks_count_hi as u64) << 32) | (free_blocks_count_lo as u64);
+
+        let checksum_seed = u32::from_le_bytes(raw[0x270..0x274].try_into().unwrap());
+        let journal_inode = u32::from_le_bytes(raw[0xE0..0xE4].try_into().unwrap());
+        let last_orphan = u32::from_le_bytes(raw[0xE8..0xEC].try_into().unwrap());
+
+        // Reject impossible geometry early so downstream arithmetic never
+        // divides by zero. All three are required for the filesystem to
+        // name even a single block or inode.
+        if blocks_per_group == 0 {
+            return Err(Error::Corrupt("superblock: blocks_per_group == 0"));
+        }
+        if inodes_per_group == 0 {
+            return Err(Error::Corrupt("superblock: inodes_per_group == 0"));
+        }
+        if inode_size == 0 {
+            return Err(Error::Corrupt("superblock: inode_size == 0"));
+        }
+        // ext4 tops out at a 64 KiB block, which is `log_block_size = 6`.
+        // The guard used to admit 20, a 1 GiB block, on the argument that
+        // anything larger was "certainly a corrupt field" -- which is
+        // true of 20 as well. Every `vec![0u8; block_size]` in this
+        // crate is sized by this field, and `mount_inner` wraps the
+        // device in a 256-entry cache, so a 1 GiB block is 256 GiB of
+        // resident memory from a sparse image; three `read_block` calls
+        // allocated and zero-filled 3 GiB in five seconds. It is also
+        // what makes `ppb * ppb * ppb` overflow in the indirect-block
+        // map.
+        if log_block_size > MAX_LOG_BLOCK_SIZE {
+            return Err(Error::Corrupt(
+                "superblock: log_block_size exceeds the largest ext4 block",
+            ));
+        }
+        check_group_fits_bitmap(
+            raw.as_slice(),
+            log_block_size,
+            blocks_per_group,
+            feature_ro_compat & crate::features::RoCompat::BIGALLOC.bits() != 0,
+        )?;
+        // 32 bytes without the 64BIT feature, 64 or more with it, and a
+        // power of two either way -- the kernel's own rule. The parser
+        // reads fixed offsets up to 0x20, and up to 0x3C when the field
+        // says 64, so a smaller value indexes past the buffer: 8 gave
+        // "range end index 12 out of range for slice of length 8" during
+        // mount.
+        let sixty_four_bit = feature_incompat & crate::features::Incompat::BIT64.bits() != 0;
+        // WITHOUT 64BIT THE FIELD IS NOT READ AT ALL (#140). The format
+        // documentation defines `s_desc_size` only "if the 64bit incompat
+        // feature flag is set"; without it a descriptor is 32 bytes whatever
+        // the field says, and the kernel mounts such a volume. Under 64BIT
+        // it is a power of two from 64 to 1024. A floor alone let a
+        // non-64BIT volume with a padded field of 64 have its descriptors
+        // read at 64-byte stride with the 64-bit halves filled from the
+        // next descriptor -- and refusing it instead would refuse a volume
+        // Linux mounts.
+        let desc_size = if sixty_four_bit {
+            if !(64..=1024).contains(&desc_size) || !desc_size.is_power_of_two() {
+                return Err(Error::Corrupt(
+                    "superblock: desc_size is not a group descriptor size",
+                ));
+            }
+            desc_size
+        } else {
+            32
+        };
+        if blocks_count == 0 {
+            return Err(Error::Corrupt("superblock: blocks_count == 0"));
+        }
+        // THE FIRST GROUP STARTS INSIDE THE FILESYSTEM (#181). Every block
+        // the allocator returns is `group * blocks_per_group +
+        // first_data_block + bit`, so a first data block at or past the
+        // end put every allocation outside the filesystem -- and on a
+        // device larger than it, as an FSKit mount routinely is, inside
+        // somebody else's bytes. The kernel refuses both of these at mount
+        // ("bad geometry").
+        if u64::from(first_data_block) >= blocks_count {
+            return Err(Error::Corrupt(
+                "superblock: first_data_block is at or past the end of the filesystem",
+            ));
+        }
+        // On a 1 KiB block size block 0 is the boot block, so the first
+        // group starts at block 1 -- unless clusters are larger than a
+        // block, which bigalloc allows.
+        if first_data_block == 0
+            && log_block_size == 0
+            && feature_ro_compat & crate::features::RoCompat::BIGALLOC.bits() == 0
+        {
+            return Err(Error::Corrupt(
+                "superblock: a 1 KiB-block filesystem's first data block is 0, not 1",
+            ));
+        }
+
+        Ok(Self {
+            inodes_count,
+            blocks_count,
+            free_blocks_count,
+            free_inodes_count,
+            r_blocks_count,
+            first_data_block,
+            log_block_size,
+            blocks_per_group,
+            inodes_per_group,
+            magic,
+            state,
+            errors_behavior,
+            minor_rev_level,
+            rev_level,
+            inode_size,
+            first_inode,
+            feature_compat,
+            feature_incompat,
+            feature_ro_compat,
+            uuid,
+            volume_name,
+            last_mounted,
+            desc_size,
+            reserved_gdt_blocks,
+            backup_bgs,
+            hash_seed,
+            default_hash_version,
+            checksum_seed,
+            journal_inode,
+            last_orphan,
+            mtime,
+            wtime,
+            mnt_count,
+            max_mnt_count,
+            lastcheck,
+            checkinterval,
+            creator_os,
+            def_resuid,
+            def_resgid,
+            raw,
+        })
+    }
+
+    /// Whether the filesystem was cleanly unmounted. `false` here means
+    /// the FS was not cleanly unmounted and a journal replay (or fsck)
+    /// is required before writes are safe. Read-only consumers can
+    /// still mount a dirty FS; callers that intend to write should
+    /// surface this to the user and either run fsck or refuse to
+    /// mount read-write.
+    pub fn is_clean(&self) -> bool {
+        self.state & EXT4_VALID_FS != 0
+    }
+
+    /// Whether block group `g` carries a superblock and group-descriptor
+    /// backup.
+    ///
+    /// Three layouts, and the filesystem's own flags decide which:
+    ///
+    /// - **`SPARSE_SUPER2`**: group 0, and the two groups named by
+    ///   `s_backup_bgs`. Nothing else.
+    /// - **`SPARSE_SUPER` clear**: every group. This is the old ext2
+    ///   layout, and the one that costs most to get wrong — assuming the
+    ///   sparse rule leaves real backups looking like free space.
+    /// - **otherwise**: the classic sparse rule — groups 0 and 1, and
+    ///   every power of 3, 5 or 7.
+    ///
+    /// Answering unconditionally with the classic rule is wrong in both
+    /// of the first two cases, and wrong in the direction that matters:
+    /// on a filesystem without `SPARSE_SUPER` it reports "no backup here"
+    /// for groups that have one, so a rebuilt bitmap offers the backup
+    /// superblock and its descriptor table as free blocks.
+    pub fn group_has_super(&self, g: u64) -> bool {
+        use crate::features::{Compat, RoCompat};
+
+        if g == 0 {
+            return true;
+        }
+        if self.feature_compat & Compat::SPARSE_SUPER2.bits() != 0 {
+            return self.backup_bgs.iter().any(|&b| u64::from(b) == g);
+        }
+        if self.feature_ro_compat & RoCompat::SPARSE_SUPER.bits() == 0 {
+            return true;
+        }
+        classic_sparse_super(g)
+    }
+
+    /// Group descriptors per descriptor-table block.
+    pub fn descs_per_block(&self) -> u64 {
+        u64::from(self.block_size()) / u64::from(self.desc_size.max(1))
+    }
+
+    /// `s_first_meta_bg` (0x104): the first meta group whose descriptors
+    /// live in the meta group rather than the contiguous table. Zero
+    /// without `META_BG`.
+    pub fn first_meta_bg(&self) -> u64 {
+        if self.feature_incompat & crate::features::Incompat::META_BG.bits() == 0 {
+            return 0;
+        }
+        self.raw
+            .get(0x104..0x108)
+            .map_or(0, |f| u64::from(u32::from_le_bytes(f.try_into().unwrap())))
+    }
+
+    // -----------------------------------------------------------------
+    // Where descriptors live, and what heads a group
+    // -----------------------------------------------------------------
+    //
+    // From kernel.org's ext4 documentation (blockgroup.html "Layout" and
+    // "Meta Block Groups", group_descr.html):
+    //
+    // - The superblock is always at byte 1024. With 1 KiB blocks that is
+    //   block 1 (block 0 is left for a boot sector); with larger blocks it
+    //   is inside block 0. The descriptor table starts in the next block.
+    // - Without META_BG the table is one run of blocks, and each group that
+    //   carries a superblock copy (see `group_has_super`) carries a copy of
+    //   the whole run right after it, followed by the reserved GDT blocks
+    //   kept for growing the table.
+    // - With META_BG the groups are split into meta groups of as many groups
+    //   as one block holds descriptors for. A meta group's single
+    //   descriptor block sits at the head of its first group (after that
+    //   group's superblock copy, if it has one), with copies at the head of
+    //   its second and last groups.
+    //
+    // Where that starts is `s_first_meta_bg`, which super.html lists as
+    // "First metablock block group, if the meta_bg feature is enabled". The
+    // documentation does not say whether it counts meta groups or block
+    // groups, nor what becomes of the groups before it. `dumpe2fs` does:
+    // on a volume the kernel converted to META_BG by growing it online (1
+    // KiB blocks, 32-byte descriptors, 32 to a block), it reports "First
+    // meta block group: 1", the descriptors of groups 32 to 63 at the heads
+    // of groups 32, 33 and 63, and group 0's table after the superblock
+    // one block long. So it is a meta group number: meta groups from
+    // `s_first_meta_bg` on have their own blocks, and those before it keep
+    // the run after the superblock, which is then `s_first_meta_bg` blocks
+    // long, one per meta group.
+    //
+    // Checked against `dumpe2fs` on mke2fs-made volumes with and without
+    // META_BG, SPARSE_SUPER and SPARSE_SUPER2, at 1 KiB and 4 KiB, with
+    // many groups, and on two volumes the kernel grew online, with 32- and
+    // 64-byte descriptors (tests/group_layout_oracle.rs). mke2fs left
+    // `s_first_meta_bg` at 0 on each of its META_BG volumes there, so only
+    // the kernel-grown ones tell the two readings apart. On a META_BG volume whose last meta group is short,
+    // dumpe2fs shows no copy in the volume's last group: the copy belongs to
+    // the meta group's last *possible* group, which does not exist.
+
+    /// The block holding the primary superblock (the one at byte 1024).
+    fn primary_superblock_block(&self) -> u64 {
+        SUPERBLOCK_OFFSET / u64::from(self.block_size())
+    }
+
+    /// The first block of group `group`.
+    fn first_block_of_group(&self, group: u64) -> u64 {
+        u64::from(self.first_data_block) + group * u64::from(self.blocks_per_group)
+    }
+
+    /// The meta group whose own descriptor block describes `group`, or
+    /// `None` when `group` is described by the run after the superblock.
+    fn meta_group_holding(&self, group: u64) -> Option<u64> {
+        if self.feature_incompat & crate::features::Incompat::META_BG.bits() == 0 {
+            return None;
+        }
+        let meta_group = group / self.descs_per_block();
+        (meta_group >= self.first_meta_bg()).then_some(meta_group)
+    }
+
+    /// Length in blocks of the descriptor run that follows a superblock.
+    fn shared_descriptor_run(&self) -> u64 {
+        if self.feature_incompat & crate::features::Incompat::META_BG.bits() != 0 {
+            self.first_meta_bg()
+        } else {
+            self.block_group_count().div_ceil(self.descs_per_block())
+        }
+    }
+
+    /// Where group `group`'s descriptor lives: the block, and the byte
+    /// offset within it (#73). The primary copy; backups are elsewhere.
+    pub fn descriptor_location(&self, group: u64) -> (u64, usize) {
+        let per_block = self.descs_per_block();
+        let offset = ((group % per_block) * u64::from(self.desc_size)) as usize;
+        let block = match self.meta_group_holding(group) {
+            // The run begins the block after the superblock's own block.
+            // That is `first_data_block + 1` on every volume but a 1 KiB
+            // bigalloc one, whose groups start at block 0 while the
+            // superblock is still in block 1 (#75).
+            None => self.primary_superblock_block() + 1 + group / per_block,
+            Some(meta_group) => {
+                let head_group = meta_group * per_block;
+                if head_group == 0 {
+                    self.primary_superblock_block() + 1
+                } else {
+                    self.first_block_of_group(head_group)
+                        + u64::from(self.group_has_super(head_group))
+                }
+            }
+        };
+        (block, offset)
+    }
+
+    /// How many blocks at the head of `group` are superblock copy,
+    /// descriptor blocks and reserved GDT blocks: what precedes any bitmap
+    /// or inode table the group holds.
+    pub fn group_head_metadata_blocks(&self, group: u64) -> u64 {
+        let superblock = u64::from(self.group_has_super(group));
+        match self.meta_group_holding(group) {
+            Some(meta_group) => {
+                let per_block = self.descs_per_block();
+                let place = group - meta_group * per_block;
+                let holds_descriptor_copy = place == 0 || place == 1 || place == per_block - 1;
+                superblock + u64::from(holds_descriptor_copy)
+            }
+            None if superblock == 1 => {
+                1 + self.shared_descriptor_run() + u64::from(self.reserved_gdt_blocks)
+            }
+            None => 0,
+        }
+    }
+
+    /// Whether directory names are hashed as unsigned bytes: `s_flags`
+    /// (0x160) carries `EXT2_FLAGS_UNSIGNED_HASH` (0x2). See
+    /// [`crate::hash::effective_version`].
+    pub fn unsigned_hash(&self) -> bool {
+        self.raw
+            .get(0x160..0x164)
+            .is_some_and(|f| u32::from_le_bytes(f.try_into().unwrap()) & 0x2 != 0)
+    }
+
+    /// Block size in bytes: 1024 << log_block_size.
+    pub fn block_size(&self) -> u32 {
+        1024u32 << self.log_block_size
+    }
+
+    /// `blocks_count * block_size`, or `None` when the product overflows
+    /// a `u64` -- which no real filesystem does, so a caller refuses it
+    /// rather than saturating to a bound that admits anything.
+    pub fn filesystem_bytes(&self) -> Option<u64> {
+        self.blocks_count.checked_mul(u64::from(self.block_size()))
+    }
+
+    /// THE FILESYSTEM FITS ITS DEVICE (#321), the kernel's "block count
+    /// exceeds size of device". Every bound that reads `blocks_count`
+    /// otherwise trusts a size nothing checked: a superblock claiming
+    /// 2^32 blocks on a few megabytes let `read_all` ask for terabytes.
+    /// A device larger than the filesystem is normal (a partition, an
+    /// FSKit volume); a smaller one is a truncated or forged image.
+    pub fn check_fits_device(&self, device_bytes: u64) -> Result<()> {
+        match self.filesystem_bytes() {
+            Some(bytes) if bytes <= device_bytes => Ok(()),
+            _ => Err(Error::Corrupt(
+                "superblock: blocks_count makes the filesystem larger than the device",
+            )),
+        }
+    }
+
+    /// Number of block groups.
+    ///
+    /// Counted from `s_first_data_block` (format documentation: "at least 1
+    /// for 1k-block filesystems"): on a 1 KiB-block filesystem block 0 is the
+    /// boot block and the
+    /// groups start at block 1. Dividing the whole of `s_blocks_count`
+    /// gave one group too many whenever it was one past a multiple of
+    /// `s_blocks_per_group`, and the phantom group's descriptor -- zeros --
+    /// failed its checksum and refused a volume Linux mounts (#86). The
+    /// rest of the crate (`alloc::blocks_in_group`, the block-to-group
+    /// mapping) already subtracted it.
+    pub fn block_group_count(&self) -> u64 {
+        group_count(
+            self.blocks_count,
+            self.first_data_block,
+            self.blocks_per_group,
+        )
+    }
+
+    /// Whether the 64BIT incompat feature is enabled.
+    pub fn is_64bit(&self) -> bool {
+        self.feature_incompat & crate::features::Incompat::BIT64.bits() != 0
+    }
+}
+
+/// The largest `s_log_cluster_size` the kernel mounts: 20, a cluster of
+/// 2^(10 + 20) bytes, 1 GiB (the field is a log2 above 1 KiB, as the format
+/// documentation defines it).
+const MAX_LOG_CLUSTER_SIZE: u32 = 20;
+
+/// A GROUP FITS ITS BITMAP (#321). Each group has one bitmap block, so it
+/// cannot track more units than that block has bits. Without this bound
+/// the allocator's scan ran past the bitmap -- `bit_is_set` reads a bit
+/// past the end as free -- and handed out the next group's blocks, and a
+/// single group of `u32::MAX` blocks passed the descriptor-table check.
+///
+/// The unit is a block, or under BIGALLOC a cluster: there the bitmap
+/// counts clusters, `s_clusters_per_group` is what is bounded, and
+/// `s_blocks_per_group` must be exactly that many clusters in blocks.
+/// The kernel refuses to mount a volume that breaks any of these.
+fn check_group_fits_bitmap(
+    raw: &[u8],
+    log_block_size: u32,
+    blocks_per_group: u32,
+    bigalloc: bool,
+) -> Result<()> {
+    let bitmap_bits = 8u64 << (10 + log_block_size);
+    if !bigalloc {
+        if u64::from(blocks_per_group) > bitmap_bits {
+            return Err(Error::Corrupt(
+                "superblock: blocks_per_group exceeds the bits in one bitmap block",
+            ));
+        }
+        return Ok(());
+    }
+    let log_cluster_size = u32::from_le_bytes(raw[0x1C..0x20].try_into().unwrap());
+    if log_cluster_size < log_block_size || log_cluster_size > MAX_LOG_CLUSTER_SIZE {
+        return Err(Error::Corrupt(
+            "superblock: bigalloc cluster is smaller than a block or larger than ext4 allows",
+        ));
+    }
+    let clusters_per_group = u32::from_le_bytes(raw[0x24..0x28].try_into().unwrap());
+    if clusters_per_group == 0 || u64::from(clusters_per_group) > bitmap_bits {
+        return Err(Error::Corrupt(
+            "superblock: clusters_per_group is zero or exceeds the bits in one bitmap block",
+        ));
+    }
+    let cluster_ratio_log = log_cluster_size - log_block_size;
+    if u64::from(clusters_per_group) << cluster_ratio_log != u64::from(blocks_per_group) {
+        return Err(Error::Corrupt(
+            "superblock: blocks_per_group is not clusters_per_group clusters",
+        ));
+    }
+    Ok(())
+}
+
+/// `ceil((blocks_count - first_data_block) / blocks_per_group)`, the
+/// kernel's group count; see [`Superblock::block_group_count`].
+pub fn group_count(blocks_count: u64, first_data_block: u32, blocks_per_group: u32) -> u64 {
+    blocks_count
+        .saturating_sub(u64::from(first_data_block))
+        .div_ceil(u64::from(blocks_per_group).max(1))
+}

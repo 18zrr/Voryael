@@ -1,6 +1,80 @@
 //! Coherent CMOS wall-clock snapshots. Firmware time is used as supplied;
 //! there is no timezone database or network clock synchronization.
 use crate::io::{inb, outb};
+use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+static ZONE: AtomicU8 = AtomicU8::new(12);
+static REGION: AtomicU8 = AtomicU8::new(0);
+static CLOCK: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(feature = "installed-system")]
+pub(crate) fn configure(zone: u8, region: u8, clock: u8) {
+    ZONE.store(zone.min(26), Relaxed);
+    REGION.store(region, Relaxed);
+    CLOCK.store(clock, Relaxed);
+}
+pub fn twelve_hour() -> bool {
+    CLOCK.load(Relaxed) == 1
+}
+pub fn date(t: DateTime) -> alloc::string::String {
+    match REGION.load(Relaxed) {
+        1 => alloc::format!("{:02}/{:02}/{:04}", t.month, t.day, t.year),
+        2 => alloc::format!("{:02}/{:02}/{:04}", t.day, t.month, t.year),
+        _ => alloc::format!("{:04}-{:02}-{:02}", t.year, t.month, t.day),
+    }
+}
+pub fn time(t: DateTime) -> alloc::string::String {
+    if twelve_hour() {
+        alloc::format!(
+            "{:02}:{:02} {}",
+            (t.hour + 11) % 12 + 1,
+            t.minute,
+            if t.hour < 12 { "AM" } else { "PM" }
+        )
+    } else {
+        alloc::format!("{:02}:{:02}", t.hour, t.minute)
+    }
+}
+pub(crate) fn month_days(year: u16, month: u8) -> u8 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Presentation only: TLS, filesystem and updater continue to use UTC.
+pub fn local() -> Option<DateTime> {
+    let mut t = now()?;
+    let hour = i16::from(t.hour) + i16::from(ZONE.load(Relaxed)) - 12;
+    t.hour = hour.rem_euclid(24) as u8;
+    if hour < 0 {
+        if t.day == 1 {
+            if t.month == 1 {
+                t.year = t.year.checked_sub(1)?;
+                t.month = 12;
+            } else {
+                t.month -= 1;
+            }
+            t.day = month_days(t.year, t.month);
+        } else {
+            t.day -= 1;
+        }
+    } else if hour >= 24 {
+        if t.day == month_days(t.year, t.month) {
+            if t.month == 12 {
+                t.year = t.year.checked_add(1)?;
+                t.month = 1;
+            } else {
+                t.month += 1;
+            }
+            t.day = 1;
+        } else {
+            t.day += 1;
+        }
+    }
+    Some(t)
+}
 
 fn register(index: u8) -> u8 {
     unsafe {

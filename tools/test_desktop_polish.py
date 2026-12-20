@@ -45,7 +45,7 @@ class Desktop:
             time.sleep(.12)
 
     def enter(self, text):
-        self.keys(*({" ": "spc", ".": "dot", "/": "slash"}.get(c, c) for c in text), "ret")
+        self.keys(*({" ": "spc", ".": "dot", "/": "slash", "-": "minus"}.get(c, c) for c in text), "ret")
         time.sleep(.2)
 
     def launch(self, name):
@@ -77,7 +77,16 @@ class Desktop:
             return im.convert("RGB")
 
     def label(self, text, x, y, color=FG):
-        expect_label(self.shot(), text, x, y, color)
+        # A QMP reply can arrive in the middle of a software present.
+        # Keep the exact glyph check and bound how long a transition may take.
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                expect_label(self.shot(), text, x, y, color)
+                return
+            except AssertionError:
+                if time.monotonic() >= deadline:
+                    raise
 
     def focus(self, index):
         # Sample the middle of each pinned app's actual running indicator.
@@ -86,9 +95,20 @@ class Desktop:
         assert active == ([] if index is None else [index]), (active, index)
 
 
+def scsi_cd(iso):
+    """Firmware-only optical transport for the OVMF/KVM matrix.
+
+    On this host the default emulated ATAPI path can spend over 120 s
+    reading the same disc before entering Limine. No guest disk uses SCSI.
+    """
+    return ["-device", "virtio-scsi-pci,id=scsi", "-drive",
+            f"file={iso},media=cdrom,if=none,id=optical,format=raw,readonly=on",
+            "-device", "scsi-cd,drive=optical,bus=scsi.0,bootindex=1"]
+
+
 @contextmanager
 def boot(iso, work, disk, extra_args=(), nic="none", rtc="base=2026-12-31T23:59:38,clock=vm",
-         prompt=b"voryael> ", boot_media=None):
+         prompt=b"voryael> ", boot_media=None, boot_timeout=45):
     log, qmp = work / "serial", work / "qmp"
     log.write_bytes(b"")
     with subprocess.Popen(["qemu-system-x86_64", "-display", "none", "-m", "512",
@@ -98,7 +118,7 @@ def boot(iso, work, disk, extra_args=(), nic="none", rtc="base=2026-12-31T23:59:
                            *(["-drive", f"id=fixture,file={disk},format=raw,if=ide,index=0"] if disk else []),
                            "-serial", f"file:{log}", "-qmp", f"unix:{qmp},server=on,wait=off"]) as vm:
         try:
-            deadline = time.monotonic() + 45
+            deadline = time.monotonic() + boot_timeout
             while prompt not in log.read_bytes():
                 if time.monotonic() > deadline or vm.poll() is not None:
                     raise RuntimeError(log.read_text(errors="replace")[-2000:])
@@ -296,7 +316,7 @@ def view_and_sampling_checks(iso, work, disk):
         grid_by_kind(d)
         reference = d.shot()
         d.keys("f10", "f10", "f3")
-        d.label("Saved /Screenshot-0002.qoi", 488, 529)
+        d.label("Saved /Screenshot-0002.qoi", 488, 561)
         for number in (1, 2):
             with Image.open(io.BytesIO(fixture_file(disk, f"Screenshot-{number:04}.qoi"))) as capture:
                 assert capture.size == reference.size
@@ -307,10 +327,12 @@ def view_and_sampling_checks(iso, work, disk):
         d.keys("ctrl-f")
         d.enter("nonexistent")
         d.hmp("drive_del fixture")
-        d.keys("f5")
+        # Reading the same directory can hit the write-through sector cache.
+        # The failed screenshot write invalidates it before the F5 read.
+        d.keys("f10", "f5")
         centered(d, "Cannot read directory", 666, 447)
-        d.keys("f10", "f3")
-        d.label("Screenshot not saved:", 488, 529)
+        d.keys("f3")
+        d.label("Screenshot not saved:", 488, 561)
 
 
 def run(iso, work, disk):
