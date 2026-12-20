@@ -1,5 +1,14 @@
 # Voryael desktop engineering log
 
+## Release screenshot gallery
+
+[DONE] The [Pulsar gallery](../README.md#pulsar-screenshots) uses 11
+1024×768 captures from a QEMU/KVM snapshot of `p11-pool/desktop.img`
+(four vCPUs, 2 GiB, standard VGA) and four verified `p11-pool/bios/`
+installer and first-boot captures. The snapshot session used a fixed
+guest clock and no network adapter. Historical comparisons below link
+to the original screenshots in the `v0.7.0` tag.
+
 **Voryael v0.7.0 — Pulsar**. See the [release media record](filesystem-overhaul-progress.md#pulsar-kernel-media).
 The earlier Eclipse/development fixture
 results are preserved below the current evidence.
@@ -145,12 +154,12 @@ was used for UI verification.
 ## Pulsar native dock
 
 QEMU captures from the installer’s `system.bin`:
-[Desktop](screenshots/visual-overhaul/dock-desktop.png) ·
-[Explorer window actions](screenshots/visual-overhaul/dock-groups.png) ·
-[Liquid Glass](screenshots/visual-overhaul/dock-liquid.png) ·
-[Live Browser preview](screenshots/visual-overhaul/dock-preview.png) ·
-[14-frame magnification sequence](screenshots/visual-overhaul/dock-zoom.png) ·
-[Dock on the 2× output](screenshots/visual-overhaul/dock-scaled.png).
+[Desktop](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/dock-desktop.png) ·
+[Explorer window actions](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/dock-groups.png) ·
+[Liquid Glass](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/dock-liquid.png) ·
+[Live Browser preview](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/dock-preview.png) ·
+[14-frame magnification sequence](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/dock-zoom.png) ·
+[Dock on the 2× output](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/dock-scaled.png).
 
 [DONE] Ported Noctalia's snapshot, ordered pins, interaction, edge geometry
 and visibility policies to a native Rust instance. See [source mapping and
@@ -316,13 +325,13 @@ Evidence under `target/oobe/`:
 - [PARTIAL] Fixed offsets, English/Spanish subset and US/Colemak input.
   No screen reader, physical touchpad qualification or Wi-Fi association.
 
-**Installer:** [Welcome](screenshots/visual-overhaul/pulsar-oobe-welcome.png) ·
-[Manual layout](screenshots/visual-overhaul/pulsar-oobe-layout.png) ·
-[Spanish high-contrast confirmation](screenshots/visual-overhaul/pulsar-oobe-confirm-es.png) ·
-[Deployment progress](screenshots/visual-overhaul/pulsar-oobe-progress.png)
+**Installer:** [Welcome](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-oobe-welcome.png) ·
+[Manual layout](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-oobe-layout.png) ·
+[Spanish high-contrast confirmation](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-oobe-confirm-es.png) ·
+[Deployment progress](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-oobe-progress.png)
 
-**Installed system:** [First run](screenshots/visual-overhaul/pulsar-oobe-first-run.png) ·
-[Personalization](screenshots/visual-overhaul/pulsar-oobe-personalize.png)
+**Installed system:** [First run](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-oobe-first-run.png) ·
+[Personalization](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-oobe-personalize.png)
 
 The following capacity and desktop sections describe older builds.
 
@@ -543,11 +552,11 @@ Original QMP captures; the RTC is fixed by the test fixture. The second
 display image shows the VirtIO **2D** path. Paths under `target/pulsar/after/`
 also contain the complete logs, disposable images and uncropped captures.
 
-- [Installer](screenshots/visual-overhaul/pulsar-installer.png) · [Login](screenshots/visual-overhaul/pulsar-login.png) · [Safe graphics](screenshots/visual-overhaul/pulsar-safe.png) · [Lock](screenshots/visual-overhaul/pulsar-locked.png)
-- [Starting desktop](screenshots/visual-overhaul/pulsar-before.png) · [Pulsar desktop](screenshots/visual-overhaul/pulsar-desktop.png) · [Columns](screenshots/visual-overhaul/pulsar-tiling.png) · [Stack](screenshots/visual-overhaul/pulsar-stack.png) · [Overview](screenshots/visual-overhaul/pulsar-overview.png) · [Spread](screenshots/visual-overhaul/pulsar-touch.png)
-- [Editor](screenshots/visual-overhaul/pulsar-editor.png) · [Left panel](screenshots/visual-overhaul/pulsar-panel.png) · [Top panel](screenshots/visual-overhaul/pulsar-top.png) · [Right reveal](screenshots/visual-overhaul/pulsar-reveal.png) · [System](screenshots/visual-overhaul/pulsar-widgets.png) · [Storage](screenshots/visual-overhaul/pulsar-storage.png)
-- [Shortcuts](screenshots/visual-overhaul/pulsar-bindings.png) · [Custom icons](screenshots/visual-overhaul/pulsar-themes.png) · [Performance preview](screenshots/visual-overhaul/pulsar-performance.png) · [Control Center](screenshots/visual-overhaul/pulsar-control.png) · [Search history](screenshots/visual-overhaul/pulsar-search.png) · [Browser](screenshots/visual-overhaul/pulsar-browser.png)
-- [4K](screenshots/visual-overhaul/pulsar-4k.png) · [Mixed-scale primary](screenshots/visual-overhaul/pulsar-primary.png) · [Scaled secondary](screenshots/visual-overhaul/pulsar-scaled.png)
+- [Installer](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-installer.png) · [Login](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-login.png) · [Safe graphics](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-safe.png) · [Lock](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-locked.png)
+- [Starting desktop](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-before.png) · [Pulsar desktop](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-desktop.png) · [Columns](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-tiling.png) · [Stack](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-stack.png) · [Overview](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-overview.png) · [Spread](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-touch.png)
+- [Editor](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-editor.png) · [Left panel](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-panel.png) · [Top panel](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-top.png) · [Right reveal](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-reveal.png) · [System](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-widgets.png) · [Storage](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-storage.png)
+- [Shortcuts](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-bindings.png) · [Custom icons](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-themes.png) · [Performance preview](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-performance.png) · [Control Center](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-control.png) · [Search history](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-search.png) · [Browser](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-browser.png)
+- [4K](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-4k.png) · [Mixed-scale primary](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-primary.png) · [Scaled secondary](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/pulsar-scaled.png)
 
 ### Reproduction
 
@@ -577,7 +586,7 @@ python3 tools/test_pulsar.py "$disk" "$work/gpu" --rendernode /dev/dri/renderD12
 
 ## A · Baseline and compatibility
 
-Clean overhaul/rebirth at 984034ee044e7bb22435c96bd65c9f0ceb85b1e1. Locked workspace build and tests passed (61), installed-system linked. BIOS QEMU TCG, std VGA, max CPU, 1 GiB, existing images, one cold process start to serial marker each. Installer 18.03 s, development live shell 15.24 s. See [desktop](screenshots/visual-overhaul/before.png) and [installer](screenshots/visual-overhaul/installer-before.png). tools/bench_desktop.py, 1280x800 Settings, vCPU time per 3 s idle 0.04 s, pointer motion 0.18 s. These measurements include emulation and boot menu time where applicable.
+Clean overhaul/rebirth at 984034ee044e7bb22435c96bd65c9f0ceb85b1e1. Locked workspace build and tests passed (61), installed-system linked. BIOS QEMU TCG, std VGA, max CPU, 1 GiB, existing images, one cold process start to serial marker each. Installer 18.03 s, development live shell 15.24 s. See [desktop](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/before.png) and [installer](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/installer-before.png). tools/bench_desktop.py, 1280x800 Settings, vCPU time per 3 s idle 0.04 s, pointer motion 0.18 s. These measurements include emulation and boot menu time where applicable.
 
 The retained scene in kernel/src/wm.rs owns seven singleton window kinds, frame and presentation buffers, clipped paint, focus fades, grid, dock, Search and Settings. CPU composition with row damage and a separate cursor path. VirtIO 2D supports presentation and an extended output. VirGL commands and Intel 9bc4 BLT tests are separate from desktop composition. No render API for accelerated effects. Keyboard and relative pointer events have no contact IDs. Browser has a native buffer bridge. Installed foreground packages use a separate cooperative foreground ABI, including the WASM app, without a general window or widget service. The storage and process boundaries remain unchanged. Two Voryael FS profiles, Argon2id setup and blocking installed authentication are separate from the Slint installer. The default ISO builds two kernels, the live image is a developer fixture.
 
@@ -656,10 +665,10 @@ Final development live benchmark, `python3 tools/bench_desktop.py target/visual/
 
 `python3 tools/test_visual_overhaul.py DISPOSABLE_TEST_DISK docs/screenshots/visual-overhaul` uses the two accounts created by the installer regression on a QEMU snapshot. The first run exposed Super+Enter advancing the username prompt. Installed authentication now filters Ctrl, Alt and Super chords. On rerun, Escape, Alt+Tab, F1, F3, Super+Tab and Super+Enter left the locked frame unchanged, and the serial log recorded no password prompt. This is a scoped regression test.
 
-- [Desktop and panel](screenshots/visual-overhaul/desktop.png) · [Floating Settings](screenshots/visual-overhaul/settings.png) · [Scrollable layout](screenshots/visual-overhaul/tiling.png) · [Stack](screenshots/visual-overhaul/stack.png)
-- [Hybrid](screenshots/visual-overhaul/hybrid.png) · [Fullscreen](screenshots/visual-overhaul/fullscreen.png) · [Workspace](screenshots/visual-overhaul/workspace.png) · [Overview](screenshots/visual-overhaul/overview.png)
-- [Glass Control Center](screenshots/visual-overhaul/control.png) · [Search](screenshots/visual-overhaul/search.png) · [Theme and panel editor](screenshots/visual-overhaul/editor.png) · [Performance preview](screenshots/visual-overhaul/performance.png)
-- [System widget](screenshots/visual-overhaul/widgets.png) · [Login](screenshots/visual-overhaul/login.png) · [Locked](screenshots/visual-overhaul/locked.png)
+- [Desktop and panel](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/desktop.png) · [Floating Settings](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/settings.png) · [Scrollable layout](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/tiling.png) · [Stack](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/stack.png)
+- [Hybrid](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/hybrid.png) · [Fullscreen](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/fullscreen.png) · [Workspace](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/workspace.png) · [Overview](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/overview.png)
+- [Glass Control Center](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/control.png) · [Search](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/search.png) · [Theme and panel editor](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/editor.png) · [Performance preview](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/performance.png)
+- [System widget](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/widgets.png) · [Login](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/login.png) · [Locked](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/locked.png)
 
 Compared with the baseline, the shell retains Meridian, the original glyphs, focus stripe and app identities. The graphite panels, violet active titles and workspace switcher are new. The installed default is 1024×768 while the baseline developer image starts at 1920×1080. The installed system widget capture shows the kernel heap counter. It does not measure total OS memory.
 
@@ -668,10 +677,10 @@ Compared with the baseline, the shell retains Meridian, the original glyphs, foc
 - `cargo build --locked -p voryael-kernel --features installer-media` and the installed-system variant passed. The ISO fixture retained the original setup binary to preserve its exact appearance.
 - `python3 tools/test_servo_desktop.py target/visual/*live.iso` passed guest HTTP, DOM input, tabs, reload, maximize, close, Explorer downloads, history, bookmark persistence, cold Search URL navigation, wheel input and CSS reduced motion. Launchpad to first sampled Browser page took 12.17 s including key injection and QMP sampling during concurrent emulation.
 - `python3 tools/test_visual_preferences.py target/visual/*live.iso` passed cancellation without a disk change, saved v6 field checks, pixel comparison of the repositioned panel after reboot and a second rollback. The clock setting was present in the saved bytes.
-- [Same-size post-change developer desktop](screenshots/visual-overhaul/after.png) reached the serial shell marker in 18.64 s versus 15.24 s on the old developer fixture. One process start each, no KVM, no claim of improvement. Guest mode changes produced [1280×720](screenshots/visual-overhaul/desktop-1280.png), [1920×1080](screenshots/visual-overhaul/desktop-1920.png) and [2560×1440](screenshots/visual-overhaul/desktop-2560.png). Default VGA memory rejected 4K.
+- [Same-size post-change developer desktop](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/after.png) reached the serial shell marker in 18.64 s versus 15.24 s on the old developer fixture. One process start each, no KVM, no claim of improvement. Guest mode changes produced [1280×720](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/desktop-1280.png), [1920×1080](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/desktop-1920.png) and [2560×1440](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/desktop-2560.png). Default VGA memory rejected 4K.
 - Another developer run at 1280×800 cycled column focus and overview four times. Last 128 scene samples gave 60 / 110 / 130 ms. These are aggregate samples including other scene changes. Per-operation attribution is still open.
-- Separate [firmware](screenshots/visual-overhaul/firmware-head.png) and [VirtIO](screenshots/visual-overhaul/virtio-head.png) captures after `gpu extend` and `gpu 2x` show the 1920×480 logical desktop. Only the common height is used. The lower firmware area is black. Real fractional scaling is absent. Host layout tests cover logical rectangles calculated at 100%, 125%, 150% and 200%.
-- With QEMU `-global VGA.vgamem_mb=64`, [3840×2160 desktop](screenshots/visual-overhaul/desktop-3840.png) and [tiled windows](screenshots/visual-overhaul/tiling-3840.png) were captured successfully. Glyphs and controls are still fixed in pixels and look small at this size.
+- Separate [firmware](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/firmware-head.png) and [VirtIO](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/virtio-head.png) captures after `gpu extend` and `gpu 2x` show the 1920×480 logical desktop. Only the common height is used. The lower firmware area is black. Real fractional scaling is absent. Host layout tests cover logical rectangles calculated at 100%, 125%, 150% and 200%.
+- With QEMU `-global VGA.vgamem_mb=64`, [3840×2160 desktop](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/desktop-3840.png) and [tiled windows](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/tiling-3840.png) were captured successfully. Glyphs and controls are still fixed in pixels and look small at this size.
 - `python3 tools/test_nebula_desktop.py target/visual/*live.iso` first sampled Launchpad during an animation. After a bounded wait for the same glyph masks and closed framebuffer, it passed PS/2, USB chords, menu reversal, interrupted snap, fuzzy file reveal, no matches, mirrored cursor restoration, session confirmation, motion preference persistence, restart and poweroff. Selected result ink expectation now matches #16141F.
 - `tools/test_desktop_polish.py` passed in sections. First run passed reset, cancellation, save errors, Monitor sorting and reboot, Explorer shortcuts, focus, dock indicators, date hover and midnight rollover. The notification check needed the new row position at y=561. After disk removal, F5 could still read cached sectors. The final fixture attempts a screenshot write before F5 so the existing cache invalidates on failure. Rerunning view_and_sampling_checks and both EDID configurations passed clipboard, file views, sampling, screenshot pixel comparisons, notification success and failure, directory read failure and refresh labels. Immediate unplug detection on a cache hit remains a limitation.
 - New regression tools are `tools/test_visual_overhaul.py` and `tools/test_visual_preferences.py`. The microbenchmark is in `gui/voryael-ui/examples/material_bench.rs`. Final workspace build, tests, installed feature build, image decoding and `git diff --check` passed. No full updater, radio passthrough, USB hotplug, hardware graphics or exhaustive security suite ran.
@@ -750,7 +759,7 @@ Compared with the baseline, the shell retains Meridian, the original glyphs, foc
 [DONE] Replaced the 22×28 custom arrow with [Bibata Modern Classic](../LICENSES/Bibata.md)
 at 22×22 (44×44 in large setup mode). `kernel/src/ui_art.rs` places the
 hotspot at (4, 1) or (8, 2). Both presenters restore the
-shadow footprint and clip at the screen edges. [4× QEMU crops](screenshots/visual-overhaul/cursor-detail.png):
+shadow footprint and clip at the screen edges. [4× QEMU crops](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/cursor-detail.png):
 dark desktop, Light desktop, normal setup and large setup. Evidence in
 `target/visual/bibata-{desktop,setup}`: overlapping moves, edge clipping,
 Light Apply click and setup size toggle back to normal. QEMU booted the
@@ -812,17 +821,17 @@ All 35 linked captures matched the QEMU originals by SHA-256
 clock starts just before the year boundary. The enrolled desktop uses
 Landscape and Mint; the login surface starts from the system defaults.
 
-Compare Launchpad at 1024×768 [before](screenshots/visual-overhaul/advanced-before.png)
-and [after](screenshots/visual-overhaul/advanced-after.png). The former
+Compare Launchpad at 1024×768 [before](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-before.png)
+and [after](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-after.png). The former
 `Explorer - File Mana` caption now fits, Code and Photos have distinct
 marks, and diagnostics moved off the wallpaper.
 
-- [Desktop](screenshots/visual-overhaul/advanced-desktop.png) · [Launchpad](screenshots/visual-overhaul/advanced-launchpad.png) · [Reordered pins](screenshots/visual-overhaul/advanced-pinned.png) · [Overview](screenshots/visual-overhaul/advanced-overview.png) · [2× secondary snap](screenshots/visual-overhaul/advanced-snap.png)
-- [Empty workspace](screenshots/visual-overhaul/advanced-workspace.png) · [Two panels and widgets](screenshots/visual-overhaul/advanced-custom.png) · [High contrast](screenshots/visual-overhaul/advanced-contrast.png) · [Amber shell with wallpaper mix](screenshots/visual-overhaul/advanced-amber.png)
-- [Context menu](screenshots/visual-overhaul/advanced-context.png) · [Search](screenshots/visual-overhaul/advanced-search.png) · [Power confirmation](screenshots/visual-overhaul/advanced-confirm.png) · [NVMe installation review](screenshots/visual-overhaul/advanced-install.png) · [Disk-only first run](screenshots/visual-overhaul/advanced-first-run.png)
-- [Compact Control Center](screenshots/visual-overhaul/advanced-compact.png) · [Expanded](screenshots/visual-overhaul/advanced-control.png) · [Calendar](screenshots/visual-overhaul/advanced-calendar.png) · [Banner](screenshots/visual-overhaul/advanced-notification.png) · [Grouped history](screenshots/visual-overhaul/advanced-grouped.png)
-- [Settings](screenshots/visual-overhaul/advanced-settings.png) · [Scoped search](screenshots/visual-overhaul/advanced-settings-search.png) · [Style](screenshots/visual-overhaul/advanced-appearance.png) · [Theme editor](screenshots/visual-overhaul/advanced-theme.png) · [Imported theme](screenshots/visual-overhaul/advanced-imported.png) · [Panel editor](screenshots/visual-overhaul/advanced-panel.png) · [Widget](screenshots/visual-overhaul/advanced-widgets.png)
-- [Explorer](screenshots/visual-overhaul/advanced-explorer.png) · [Terminal tabs](screenshots/visual-overhaul/advanced-tabs.png) · [Monitor](screenshots/visual-overhaul/advanced-monitor.png) · [Disks](screenshots/visual-overhaul/advanced-disks.png) · [Browser](screenshots/visual-overhaul/advanced-browser.png) · [Login](screenshots/visual-overhaul/advanced-login.png) · [Lock](screenshots/visual-overhaul/advanced-locked.png)
+- [Desktop](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-desktop.png) · [Launchpad](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-launchpad.png) · [Reordered pins](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-pinned.png) · [Overview](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-overview.png) · [2× secondary snap](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-snap.png)
+- [Empty workspace](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-workspace.png) · [Two panels and widgets](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-custom.png) · [High contrast](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-contrast.png) · [Amber shell with wallpaper mix](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-amber.png)
+- [Context menu](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-context.png) · [Search](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-search.png) · [Power confirmation](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-confirm.png) · [NVMe installation review](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-install.png) · [Disk-only first run](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-first-run.png)
+- [Compact Control Center](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-compact.png) · [Expanded](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-control.png) · [Calendar](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-calendar.png) · [Banner](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-notification.png) · [Grouped history](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-grouped.png)
+- [Settings](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-settings.png) · [Scoped search](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-settings-search.png) · [Style](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-appearance.png) · [Theme editor](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-theme.png) · [Imported theme](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-imported.png) · [Panel editor](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-panel.png) · [Widget](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-widgets.png)
+- [Explorer](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-explorer.png) · [Terminal tabs](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-tabs.png) · [Monitor](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-monitor.png) · [Disks](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-disks.png) · [Browser](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-browser.png) · [Login](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-login.png) · [Lock](https://github.com/18zrr/Voryael/blob/v0.7.0/docs/screenshots/visual-overhaul/advanced-locked.png)
 
 ### Advanced Afterglow measurements
 

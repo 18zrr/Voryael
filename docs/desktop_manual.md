@@ -280,7 +280,7 @@ boot mode, memory and available display/pointer information.
 
 ## Voryael Explorer
 
-![Explorer listing the home folder, with file-type labels and a selected entry](screenshots/visual-overhaul/advanced-explorer.png)
+![Pulsar Explorer showing the ext4 home folder with a selected file](screenshots/pulsar/explorer.png)
 
 The launcher still accepts `file`. Click **+** or press Ctrl+T to open a directory tab. Ctrl+Tab /
 Ctrl+Shift+Tab switches, and Ctrl+W closes one (up to four). Click a breadcrumb

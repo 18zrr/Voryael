@@ -115,7 +115,8 @@ hover/focus, disk, target, settings, review, two progress frames and done.
 Diagnostics must leave the whole target disk zeroed; the harness asserts
 that. Current captures are in `target/eclipse-stage/visual-final/`; the
 screenshots used in the documentation and the release page are
-`docs/eclipse-installer.png` and `docs/eclipse-installer-review.png`, taken
+[installer](https://github.com/18zrr/Voryael/blob/v0.6.0/docs/eclipse-installer.png)
+and [review](https://github.com/18zrr/Voryael/blob/v0.6.0/docs/eclipse-installer-review.png), taken
 from the released ISO.
 
 `tools/installer_reference` compiles the unchanged upstream `app.slint` on

@@ -41,12 +41,32 @@ the native Rust driver and JBD2 recovery. Limine uses the FAT32 boot partition.
 Existing v5 disks require separate copy-based migration.
 See the [compatibility matrix, recovery instructions and verification record](docs/filesystem-overhaul-progress.md).
 
-![Pulsar desktop with the Nightfall landscape, workspace selector and floating dock](docs/screenshots/visual-overhaul/dock-desktop.png)
+## Pulsar screenshots
 
-[Grouped Explorer windows](docs/screenshots/visual-overhaul/dock-groups.png) ·
-[Browser preview](docs/screenshots/visual-overhaul/dock-preview.png) ·
-[Liquid Glass settings](docs/screenshots/visual-overhaul/dock-liquid.png) ·
-[Earlier status panel and widgets](docs/screenshots/visual-overhaul/advanced-custom.png)
+![Pulsar desktop with the Nightfall landscape, workspace selector and floating dock](docs/screenshots/pulsar/desktop.png)
+
+| Launchpad | Workspace overview |
+|---|---|
+| ![Launchpad app grid](docs/screenshots/pulsar/launchpad.png) | ![Five windows across two workspaces](docs/screenshots/pulsar/overview.png) |
+| **Explorer** | **Control Center** |
+| ![Explorer showing the ext4 home folder](docs/screenshots/pulsar/explorer.png) | ![Control Center with quick settings and notifications](docs/screenshots/pulsar/control.png) |
+
+<details>
+<summary>More screenshots: applications, installation and sign-in</summary>
+
+| Terminal | Search |
+|---|---|
+| ![Pulsar interactive shell](docs/screenshots/pulsar/terminal.png) | ![Search matching Settings](docs/screenshots/pulsar/search.png) |
+| **Settings** | **System Monitor** |
+| ![System information in Settings](docs/screenshots/pulsar/settings.png) | ![CPU, memory and storage usage](docs/screenshots/pulsar/monitor.png) |
+| **Browser** | **Sign-in** |
+| ![Browser start page](docs/screenshots/pulsar/browser.png) | ![Username prompt at login](docs/screenshots/pulsar/login.png) |
+| **Installer** | **Storage layout** |
+| ![Installer welcome screen](docs/screenshots/pulsar/installer.png) | ![Disk partition layout](docs/screenshots/pulsar/layout.png) |
+| **First boot** | **Personalization** |
+| ![First account setup](docs/screenshots/pulsar/first-run.png) | ![Wallpaper and accent options](docs/screenshots/pulsar/personalize.png) |
+
+</details>
 
 **Pulsar** is the 0.7.x codename. Release identity is derived from
 `workspace.package.version` in `Cargo.toml` and `release-codenames.txt`; patch
@@ -178,10 +198,6 @@ downloads. Type `keybinds` in Terminal for the full
   ELF loading, private heaps, IPC streams, notifications and exit codes.
 - **Installer** — a native graphical setup with disk inventory, serial
   confirmation, destructive-action gate, full readback and cancel support.
-
-| Voryael Search | Explorer on Voryael FS | Control Center |
-|---|---|---|
-| ![Search filtering the application list](docs/eclipse-search.png) | ![Explorer listing files with the selected entry highlighted](docs/eclipse-files.png) | ![Control Center with network state, display, motion and session actions](docs/eclipse-control-center.png) |
 
 ## Eclipse verification
 

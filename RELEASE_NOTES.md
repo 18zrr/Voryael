@@ -1,6 +1,7 @@
 # Voryael v0.7.0 — Pulsar
 
 [Download the installer, Live ISO and checksums](https://github.com/18zrr/Voryael/releases/tag/v0.7.0).
+[View the Pulsar screenshot gallery](README.md#pulsar-screenshots).
 See the [ext4 installer record](docs/filesystem-overhaul-progress.md#pulsar-kernel-media)
 for the current ISO checksum and the [desktop engineering log](docs/visual-overhaul-progress.md)
 for the desktop baseline, current results and remaining work.
@@ -394,7 +395,7 @@ new corruption; they do not repair files damaged by previous builds.
   kind columns. About and the welcome screen share the refreshed visual style.
 - System version labels now follow the kernel package version.
 
-[Desktop preview](docs/eclipse-desktop.png)
+[Desktop preview](https://github.com/18zrr/Voryael/blob/v0.6.0/docs/eclipse-desktop.png)
 
 # ZenithOS v0.2.0 — Horizon
 
