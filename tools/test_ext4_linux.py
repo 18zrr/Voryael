@@ -9,11 +9,17 @@ from pathlib import Path
 import shutil
 import subprocess
 
+from system_update import check_ext4
+from test_ext4 import check_profile
+
 
 def verify(kernel, profile, work):
     work = work.resolve()
-    if not kernel.is_file() or not profile.is_file() or profile.stat().st_size != 32 << 20:
-        raise ValueError("use a Linux kernel and a GPT 3 baseline export")
+    if not kernel.is_file():
+        raise ValueError("use a local Linux test kernel")
+    check_profile(profile)
+    if subprocess.check_output(["debugfs", "-R", "cat /profile/private", profile]) != b"protected":
+        raise ValueError("use logout-1000.ext4 after test_installer has written the private file")
     work.mkdir(parents=True)
     clean, dirty = work / "profile.img", work / "wrap.img"
     shutil.copyfile(profile, clean)
@@ -38,7 +44,7 @@ def verify(kernel, profile, work):
     if b"PASS: Linux ext4 read, write and journal replay" not in serial.read_bytes():
         raise RuntimeError(serial.read_text(errors="replace")[-2000:])
     for image in (clean, dirty):
-        subprocess.run(["e2fsck", "-fn", image], check=True)
+        print(check_ext4(image).decode(errors="replace"), end="")
     assert subprocess.check_output(["debugfs", "-R", "cat /profile/linux", clean]) == b"fromlinux"
     print("PASS: Linux ext4 read/write, JBD2 replay of wrapped native transaction, clean unmount")
 

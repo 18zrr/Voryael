@@ -61,22 +61,27 @@ and the [optional VM journal](../../INTERFACES.md#crash-journal).
 
 ## ISO will not boot
 
-- Confirm `./build_iso.sh` completed and `voryael.iso` exists.
-- The v0.5.0 Live ISO is intentionally padded to 128 MiB; removing the padding
-  can make SeaBIOS/QEMU fail to read it. Use the provided script.
-- On SeaBIOS, try `-cdrom voryael.iso -boot d`. On KVM/OVMF, emulated
+- Verify the [named installer or Live image](Release-Identity.md) with
+  `sha256sum -c voryael-v0.7.1-pulsar-SHA256SUMS` when both are present.
+  `voryael.iso` follows the last build and can refer to either image.
+- Keep the ISO padding; removing it can make SeaBIOS/QEMU fail to read
+  the disc. Use the provided scripts.
+- On SeaBIOS, try `-cdrom voryael-v0.7.1-pulsar-x86_64-installer.iso -boot d`.
+  On KVM/OVMF, emulated
   ATAPI sometimes took over 120 seconds before kernel entry. If the
   Voryael banner never appears, replace the optical arguments with
-  `-device virtio-scsi-pci,id=scsi -drive file=voryael.iso,media=cdrom,if=none,id=optical,format=raw,readonly=on -device scsi-cd,drive=optical,bus=scsi.0,bootindex=1`.
+  `-device virtio-scsi-pci,id=scsi -drive file=voryael-v0.7.1-pulsar-x86_64-installer.iso,media=cdrom,if=none,id=optical,format=raw,readonly=on -device scsi-cd,drive=optical,bus=scsi.0,bootindex=1`.
   This uses the firmware's CD driver. Keep the installation target on a
   [supported native controller](Drivers.md).
 - For a slow **disk-only** OVMF boot, check serial output. If it stops at
   `BdsDxe: starting Boot...` or Limine is still loading the executable,
   compare the same disk using `-accel tcg,thread=multi -cpu max` in place
   of `-accel kvm -cpu host`. Keep the selected disk controller and boot
-  order. See [the ATA probes](../filesystem-overhaul-progress.md#supplementary-kernel-disk-probes)
-  for timings. The development disk images use a different data layout
-  from the installed ext4 system.
+  order. The [current disk-only tests](../filesystem-overhaul-progress.md#disk-only-firmware-timings)
+  reached the ATA login after 43–44 seconds on both accelerators. Most
+  of that time elapsed before the kernel banner. The development disk
+  images in the [earlier ATA probes](../filesystem-overhaul-progress.md#supplementary-kernel-disk-probes)
+  use a different data layout from the installed ext4 system.
 - If OVMF reports `Not Found` for an installed NVMe disk, or Limine
   reports it cannot open `boot():/system.bin`, check the GPT and FAT32
   ESP before reinstalling. The ESP is GPT 5, and its offset depends on
@@ -84,6 +89,68 @@ and the [optional VM journal](../../INTERFACES.md#crash-journal).
   a byte-verified disk reached first run with the same OVMF variables
   under multi-thread TCG. Keep the NVMe controller at its original PCI
   address and the same namespace when changing accelerators.
+
+### Cold OVMF diagnostics
+
+On the development host, QEMU 11.2.0 sometimes paused before OVMF
+started the loader. A standalone EFI program reproduced the discovery
+error on a GPT disk without Voryael. The host sometimes stopped watching
+a pending notification. A private QEMU build with the proposed event
+monitor fix passed 24/24 boots; the matching stock build passed 22/24.
+The installed emulator was left unchanged. See the [host tests and
+firmware timings](../overhaul-progress.md#separating-firmware-delays-from-kernel-startup).
+Preserve the failed disk and serial output. A failed discovery alone
+does not establish that the account filesystem needs repair.
+
+For a slow BIOS restart, also try a single guest with no other test
+VMs running. In a separate six-guest experiment, reads continued while
+the initial kernel banner missed its deadline. Record the last serial
+line, the boot device, the accelerator and any failed block reads.
+
+For a **stopped, disposable test image** created by the installer tests,
+run the following from the repository root on a Linux KVM test host.
+Use a new output directory each time. This example expects enrollment
+to have completed. Add `--first-run` for the setup prompt. Use `--ata`
+or `--ahci` for disks installed on those routes.
+
+```sh
+python3 tools/test_ovmf_boot.py target/ovmf-cold --kvm --nvme target/test-install/blank.img --trials 4
+```
+
+The test uses the project's QEMU test dependencies, `mtools` and
+`OVMF_CODE.4m.fd` / `OVMF_VARS.4m.fd` under `/usr/share/edk2/x64`
+or `--firmware DIR`. Each boot gets a fresh variable store and temporary
+overlay. Compare `before-monitor.log`, `result.json` and the initial
+`trace_bytes` of `trace`. `after_monitor` is a later block-statistics
+query. Connecting QMP can itself change a stalled boot. The test returns
+failure if any boot misses its target.
+
+For an optional paired comparison, build the launcher with the host's
+libseccomp development files:
+
+```sh
+cc -O2 tools/ovmf_poll_control.c -lseccomp -o target/ovmf-poll
+python3 tools/test_ovmf_boot.py target/ovmf-pairs --kvm --nvme target/test-install/blank.img --trials 4 --control target/ovmf-poll
+```
+
+The launcher makes `io_uring_setup` return `ENOSYS` for the control
+process and its descendants. Check the recorded `rings` and `epoll`
+samples to confirm the backends actually differed. The comparison is
+diagnostic; keep both sets of results.
+
+## Setup spends a long time checking every sector
+
+`ERASE` checks the entire disk before writing, even when the host allocated
+almost no storage to a sparse virtual disk. The time shown is for the current
+step. On a new disposable disk you created and know to be blank, you can
+cancel during this initial check and start again with `FRESH`. It skips
+unused profile space and can miss data that will be lost. Never use it
+to bypass a warning about existing data.
+
+After copying starts, use the same ISO, device, profile sizes and
+confirmation word for a retry. If the controller is offline, preserve
+the image and check the underlying storage before restarting. An interrupted
+format cannot be retried in place. See the [recovery guide](../filesystem-overhaul-progress.md#installer-and-recovery-guide).
 
 ## Limine tools not found
 
@@ -123,11 +190,29 @@ For USB storage, use xHCI bulk-only media, LUN zero. EHCI and UAS are
 unsupported. Check the guest serial log for enumeration or transfer
 timeouts. See [Drivers](Drivers.md).
 
+## Live changes disappeared after reboot
+
+Ordinary Live, text recovery and Try sessions use RAM. For a persistent
+Live session, select **Live with persistence** with one [prepared USB
+disk](Filesystems.md#live-profiles) attached. Before saving, check for
+`USB (persistent)` under **Settings → Storage**. If the page says
+`RAM (temporary)`, keep the session running until you have copied any
+important data out. A missing, ambiguous or unusable USB profile cannot
+be enabled in the current session.
+
+## A file copy was interrupted
+
+Keep the original. Check the destination directory for a private
+`.copy-*.part`. An incomplete file can remain there after journal replay.
+Verify the source and available space before retrying. If `fscheck /`
+fails, stop the guest and preserve the original disk. For a stopped
+installed VM, follow [offline repair](../filesystem-overhaul-progress.md#offline-repair).
+
 ## UEFI boot stops in the Limine loader
 
 With too little guest RAM, the Limine loader prints
-`High memory allocator: Out of memory` before the kernel runs. UEFI was verified
-with **512 MiB**; start QEMU with `-m 512M`. See
+`High memory allocator: Out of memory` before the kernel runs. The developer
+disk booted with **512 MiB**. For installation, use at least **1 GiB**. See
 [Getting Started](Getting-Started.md).
 
 See also [Status](Status.md) for the verified feature baseline.

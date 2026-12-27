@@ -1,5 +1,5 @@
 use super::*;
-use crate::task::{self, IDLE_TASK, TASK_NAMES};
+use crate::{smp::idle, task::{self, TASK_NAMES}};
 
 const SAMPLES: usize = 60;
 
@@ -15,7 +15,7 @@ pub(super) fn pause_button(window: &Window) -> Rect {
 pub(super) struct Monitor {
     pub(super) paused: bool,
     last_sample: Option<u64>,
-    previous: Option<[u64; TASK_NAMES.len()]>,
+    previous: Option<([u64; TASK_NAMES.len()], (u64, u64))>,
     next: u64,
     cpu: [u8; SAMPLES],
     heap: [u8; SAMPLES],
@@ -78,6 +78,7 @@ impl Monitor {
         }
         self.next = now + u64::from(seconds) * 100;
         let (runtime, live) = task::accounting();
+        let current = idle::bsp();
         self.live = live;
         self.volume_kib = crate::fs::volume(|fs| {
             let sb = fs.space()?;
@@ -87,18 +88,18 @@ impl Monitor {
             ))
         })
         .ok();
-        if let Some(previous) = self.previous.replace(runtime) {
+        if let Some((previous, before)) = self.previous.replace((runtime, current)) {
             let elapsed: [u64; TASK_NAMES.len()] =
                 core::array::from_fn(|i| runtime[i].saturating_sub(previous[i]));
             let total: u64 = elapsed.iter().sum();
-            if total > 0 {
+            if let Some(busy) = idle::busy(before, current).filter(|_| total > 0) {
                 self.last_sample = Some(now);
                 self.share = elapsed.map(|v| ((u128::from(v) * 100) / u128::from(total)) as u8);
                 self.cpu.rotate_left(1);
                 self.heap.rotate_left(1);
-                self.cpu[SAMPLES - 1] = ((total - elapsed[IDLE_TASK]) * 100 / total) as u8;
+                self.cpu[SAMPLES - 1] = busy;
                 self.heap[SAMPLES - 1] =
-                    (crate::allocator::used() * 100 / crate::allocator::HEAP_SIZE) as u8;
+                    (crate::allocator::used() * 100 / crate::allocator::committed()).min(100) as u8;
                 self.count = (self.count + 1).min(SAMPLES);
             }
         }
@@ -190,7 +191,7 @@ impl Wm {
             );
         }
         for (row, (samples, label, color)) in [
-            (&m.cpu, "CPU busy", self.accent),
+            (&m.cpu, "CPU 0 busy", self.accent),
             (&m.heap, "Kernel heap", self.colors.good),
         ]
         .iter()

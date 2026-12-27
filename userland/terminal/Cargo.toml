@@ -4,4 +4,4 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-# Add dependencies as needed
+filemanager = { path = "../filemanager" }

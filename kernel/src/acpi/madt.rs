@@ -13,6 +13,8 @@ pub struct Topology {
 }
 
 impl Topology {
+    pub(crate) fn count(&self) -> usize { self.count }
+
     pub fn contains(&self, uid: u32, apic: u32) -> bool {
         self.processors[..self.count].contains(&(uid, apic))
     }

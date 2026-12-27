@@ -29,6 +29,21 @@ awk '/^[[:space:]]*cmdline:/ && $0 !~ /[[:space:]]text([[:space:]]|$)/ {
         print "    module_path: boot():/ax211.pnvm"
         next
     } { print }' boot/limine-native.conf > "$STAGE/limine.conf"
+cat >> "$STAGE/limine.conf" <<'MENU'
+
+/Live with persistence (one provisioned USB disk)
+    protocol: limine
+    kaslr: yes
+    randomise_hhdm_base: yes
+    kernel_path: boot():/kernel.bin
+    cmdline: voryael persist=usb browser-app zenapp-document ax200-fw ax211-fw
+    module_path: boot():/browser.elf
+    module_path: boot():/home.html
+    module_path: boot():/ax200.ucode
+    module_path: boot():/ax211.ucode
+    module_path: boot():/ax211.pnvm
+    resolution: 1920x1080x32
+MENU
 
 echo "Building kernel image..."
 make -C kernel image-limine "BUILD_DIR=$STAGE/objects" "LIMINE_IMAGE=$STAGE/kernel.bin" \
@@ -50,6 +65,7 @@ python3 tools/make_iso.py "$STAGE/$OUTPUT" \
     "iwl-license.txt=boot/firmware/LICENCE.iwlwifi_firmware" \
     "anyos-mit.txt=LICENSES/anyOS-MIT.txt" \
     "noctalia.txt=LICENSES/Noctalia-MIT.txt" \
+    "wallpapers.txt=LICENSES/wallpapers.txt" \
     "nyx-gfx.txt=LICENSES/Nyx-graphics.txt" \
     "wallpaper.png=boot/wallpaper.png" \
     "limine-bios.sys=$LIMINE_DIR/limine-bios.sys" \

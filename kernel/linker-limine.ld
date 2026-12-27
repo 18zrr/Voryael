@@ -8,6 +8,7 @@ PHDRS
     text PT_LOAD FLAGS(5);
     rodata PT_LOAD FLAGS(4);
     data PT_LOAD FLAGS(6);
+    dynamic PT_DYNAMIC FLAGS(4);
 }
 
 SECTIONS
@@ -45,10 +46,22 @@ SECTIONS
         *(.eh_frame .eh_frame.*)
     } :rodata
 
+    /* Limine resolves relative references before installing the page
+       permissions. Seal the pointers, GOT and relocation metadata too. */
+    .dynsym : { *(.dynsym) } :rodata
+    .dynstr : { *(.dynstr) } :rodata
+    .gnu.hash : { *(.gnu.hash) } :rodata
+    .hash : { *(.hash) } :rodata
+    .rela.dyn : { *(.rela.dyn) } :rodata
+    .data.rel.ro : {
+        *(.data.rel.ro .data.rel.ro.*)
+        *(.got .got.*)
+    } :rodata
+    .dynamic : { *(.dynamic) } :rodata :dynamic
+
     .data : ALIGN(4096) {
         __data_start = .;
         *(.data .data.*)
-        *(.got .got.*)
     } :data
 
     .bss : ALIGN(4096) {

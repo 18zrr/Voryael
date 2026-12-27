@@ -11,7 +11,7 @@ graph = json.loads(subprocess.check_output([
 ]))
 packages = {p["id"]: p for p in graph["packages"]}
 nodes = {n["id"]: n for n in graph["resolve"]["nodes"]}
-stack = [i for i, p in packages.items() if p["name"] in ("argon2", "subtle", "zeroize", "ed25519-dalek", "sha2")]
+stack = [i for i, p in packages.items() if p["name"] in ("argon2", "subtle", "zeroize", "ed25519-dalek", "sha2", "triomphe")]
 for pkg in graph["workspace_members"]:
     if packages[pkg]["name"] == "wlan":
         stack.extend(nodes[pkg]["dependencies"])

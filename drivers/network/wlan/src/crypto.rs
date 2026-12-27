@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 use hmac::{Hmac, Mac as _};
 use sha1::Sha1;
 use sha2::Sha256;
+use zeroize::Zeroizing;
 
 type HmacSha1 = Hmac<Sha1>;
 type HmacSha256 = Hmac<Sha256>;
@@ -32,36 +33,24 @@ pub fn wpa_psk(passphrase: &[u8], ssid: &[u8]) -> [u8; 32] {
 }
 
 /// PRF-n from 802.11i (HMAC-SHA1 based).
-pub fn prf_sha1(key: &[u8], label: &[u8], data: &[u8], len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(len + 20);
-    let mut i = 0u8;
-    while out.len() < len {
-        out.extend_from_slice(&hmac_sha1(key, &[label, &[0], data, &[i]]));
-        i += 1;
+pub(crate) fn prf_sha1(key: &[u8], label: &[u8], data: &[u8], out: &mut [u8]) {
+    for (i, dst) in out.chunks_mut(20).enumerate() {
+        let block = Zeroizing::new(hmac_sha1(key, &[label, &[0], data, &[i as u8]]));
+        dst.copy_from_slice(&block[..dst.len()]);
     }
-    out.truncate(len);
-    out
 }
 
-/// KDF-SHA-256 with an output length of `bits` (§12.7.1.7.2).
-pub fn kdf_sha256(key: &[u8], label: &[u8], context: &[u8], bits: usize) -> Vec<u8> {
-    let len = bits.div_ceil(8);
-    let mut out = Vec::with_capacity(len + 32);
-    let mut i: u16 = 1;
-    while out.len() < len {
-        out.extend_from_slice(&hmac_sha256(
+/// KDF-SHA-256 (§12.7.1.7.2). All station outputs use whole bytes.
+pub(crate) fn kdf_sha256(key: &[u8], label: &[u8], context: &[u8], out: &mut [u8]) {
+    let bits = (out.len() * 8) as u16;
+    for (index, dst) in out.chunks_mut(32).enumerate() {
+        let i = (index + 1) as u16;
+        let block = Zeroizing::new(hmac_sha256(
             key,
-            &[
-                &i.to_le_bytes(),
-                label,
-                context,
-                &(bits as u16).to_le_bytes(),
-            ],
+            &[&i.to_le_bytes(), label, context, &bits.to_le_bytes()],
         ));
-        i += 1;
+        dst.copy_from_slice(&block[..dst.len()]);
     }
-    out.truncate(len);
-    out
 }
 
 /// AES-128-CMAC.
@@ -73,13 +62,29 @@ pub fn aes_cmac(key: &[u8; 16], data: &[u8]) -> [u8; 16] {
 
 /// AES key wrap (RFC 3394) with a 128-bit KEK.
 pub fn aes_wrap(kek: &[u8; 16], data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 16 || data.len() % 8 != 0 {
+        return None;
+    }
     let kek = aes_kw::KekAes128::from(*kek);
-    kek.wrap_vec(data).ok()
+    let mut out = Vec::new();
+    let size = data.len().checked_add(aes_kw::IV_LEN)?;
+    out.try_reserve_exact(size).ok()?;
+    out.resize(size, 0);
+    kek.wrap(data, &mut out).ok()?;
+    Some(out)
 }
 
 pub fn aes_unwrap(kek: &[u8; 16], data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 24 || data.len() % 8 != 0 {
+        return None;
+    }
     let kek = aes_kw::KekAes128::from(*kek);
-    kek.unwrap_vec(data).ok()
+    let mut out = Zeroizing::new(Vec::new());
+    let size = data.len() - aes_kw::IV_LEN;
+    out.try_reserve_exact(size).ok()?;
+    out.resize(size, 0);
+    kek.unwrap(data, &mut out).ok()?;
+    Some(core::mem::take(&mut *out))
 }
 
 /// Orders two byte strings (min, max) as the key derivations require.
@@ -120,9 +125,10 @@ mod tests {
     #[test]
     fn prf_rfc2202_style() {
         // 802.11 Annex J.3 PRF test vector 1: key 0x0b*20, "prefix", "Hi There".
-        let out = prf_sha1(&[0x0b; 20], b"prefix", b"Hi There", 64);
+        let mut out = [0; 64];
+        prf_sha1(&[0x0b; 20], b"prefix", b"Hi There", &mut out);
         assert_eq!(
-            out,
+            out.as_slice(),
             hex(
                 "bcd4c650b30b9684951829e0d75f9d54b862175ed9f00606e17d8da35402ffee75df78c3d31e0f889f012120c0862beb67753e7439ae242edb8373698356cf5a"
             )
@@ -145,5 +151,8 @@ mod tests {
         let w = aes_wrap(&kek, &data).unwrap();
         assert_eq!(w, hex("1FA68B0A8112B447AEF34BD8FB5A7B829D3E862371D2CFE5"));
         assert_eq!(aes_unwrap(&kek, &w).unwrap(), data);
+        for n in 0..24 {
+            assert!(aes_unwrap(&kek, &w[..n]).is_none());
+        }
     }
 }

@@ -12,6 +12,9 @@ use core::sync::atomic::{fence, Ordering};
 const CTRL: usize = 0;
 const STATUS: usize = 8;
 const EERD: usize = 0x14;
+const ICR: usize = 0xc0;
+const IMS: usize = 0xd0;
+const IMC: usize = 0xd8;
 const RCTL: usize = 0x100;
 const TCTL: usize = 0x400;
 const RDT: usize = 0x2818;
@@ -24,6 +27,8 @@ struct Ring {
     descriptors: DmaBuffer,
     packets: DmaBuffer,
     next: usize,
+    dirty: bool,
+    notifications: u64,
 }
 impl Ring {
     fn new(dev: Function) -> Result<Self> {
@@ -36,6 +41,8 @@ impl Ring {
             descriptors,
             packets,
             next: 0,
+            dirty: false,
+            notifications: 0,
         })
     }
     fn configure(&self, bar: Bar, base: usize, tail: usize, express: bool) {
@@ -47,6 +54,22 @@ impl Ring {
             bar.put(base + 40, bar.get(base + 40) | (3 << 24));
         }
     }
+
+    fn advance(&mut self) {
+        self.next = (self.next + 1) % N;
+        self.dirty = true;
+    }
+
+    /// RDT names the last replenished slot; TDT names the next unused one.
+    /// The stack consumes at most 48 RX descriptors per pass, less than N.
+    fn flush(&mut self, bar: Bar, register: usize) {
+        if !self.dirty { return; }
+        self.dirty = false;
+        self.notifications = self.notifications.wrapping_add(1);
+        let tail = if register == RDT { (self.next + N - 1) % N } else { self.next };
+        fence(Ordering::Release);
+        bar.put(register, tail as u32);
+    }
 }
 
 pub(crate) struct Controller {
@@ -54,26 +77,27 @@ pub(crate) struct Controller {
     bar: Bar,
     mac: [u8; 6],
     express: bool,
+    irq: bool,
     rx: Ring,
     tx: Ring,
     clean: usize,
 }
 
 impl Controller {
-    pub(crate) fn probe(func: Function, express: bool) -> Result<Self> {
+    pub(crate) fn probe(func: Function, express: bool, expected: Option<[u8; 6]>) -> Result<Self> {
         func.power_up()?;
         let bar = func.ethernet_bar()?;
         if !bar.contains(0, 0x5408) {
             return Err("short e1000 BAR");
         }
-        func.enable();
-        bar.put(0xd8, u32::MAX);
+        func.stop_and_drain()?;
+        bar.put(IMC, u32::MAX);
         bar.put(RCTL, 0);
         bar.put(TCTL, 1 << 3);
         bar.put(CTRL, bar.get(CTRL) | (1 << 26));
         wait(10, || bar.get(CTRL) & (1 << 26) == 0)?;
-        bar.put(0xd8, u32::MAX);
-        let _ = bar.get(0xc0);
+        bar.put(IMC, u32::MAX);
+        let _ = bar.get(ICR);
         if express {
             bar.put(0x18, bar.get(0x18) | (1 << 28));
         }
@@ -95,6 +119,7 @@ impl Controller {
         if !crate::net::valid_mac(mac) {
             return Err("invalid NVM address");
         }
+        if expected.is_some_and(|previous| previous != mac) { return Err("MAC address changed"); }
         bar.put(0x5400, u32::from_le_bytes(mac[..4].try_into().unwrap()));
         bar.put(
             0x5404,
@@ -114,16 +139,25 @@ impl Controller {
         bar.put(CTRL, (bar.get(CTRL) | 0x60) & !0x88);
         let rx = Ring::new(func)?;
         let tx = Ring::new(func)?;
+        // All fallible allocation and reset work precedes bus mastering.
+        func.enable();
         rx.configure(bar, 0x2800, N - 1, express);
         tx.configure(bar, 0x3800, 0, express);
         bar.put(0x410, 10 | (8 << 10) | (6 << 20));
         bar.put(TCTL, (1 << 1) | (1 << 3) | (15 << 4) | (63 << 12));
         bar.put(RCTL, (1 << 1) | (1 << 15) | (1 << 26));
+        let irq = express && func.msi(crate::net::VECTOR).is_some();
+        if irq {
+            let _ = bar.get(ICR);
+            bar.put(IMS, (1 << 7) | (1 << 6) | (1 << 2)); // RX, overrun and link
+            crate::diagnostics::serial_puts("[e1000e] RX MSI\n");
+        }
         Ok(Self {
             func,
             bar,
             mac,
             express,
+            irq,
             rx,
             tx,
             clean: 0,
@@ -145,6 +179,9 @@ impl NetDevice for Controller {
     fn link_up(&self) -> bool {
         self.bar.get(STATUS) & 2 != 0
     }
+    fn acknowledge(&self) {
+        if self.irq { let _ = self.bar.get(ICR); }
+    }
     fn tx_ready(&mut self) -> bool {
         while self.clean != self.tx.next
             && self.tx.descriptors.read::<u8>(16 * self.clean + 12) & 1 != 0
@@ -164,9 +201,7 @@ impl NetDevice for Controller {
         self.tx
             .descriptors
             .write::<u64>(i * 16 + 8, frame.len() as u64 | (0x0b << 24));
-        fence(Ordering::Release);
-        self.tx.next = (i + 1) % N;
-        self.bar.put(TDT, self.tx.next as u32);
+        self.tx.advance();
         true
     }
     fn receive(&mut self, out: &mut [u8]) -> Option<usize> {
@@ -185,14 +220,30 @@ impl NetDevice for Controller {
             self.rx.packets.load(i * BUF, &mut out[..n])
         }
         self.rx.descriptors.write::<u64>(d + 8, 0);
-        fence(Ordering::Release);
-        self.rx.next = (i + 1) % N;
-        self.bar.put(RDT, i as u32);
+        self.rx.advance();
+        if !valid { crate::net::notify(); }
         valid.then_some(n)
     }
-    fn shutdown(&mut self) {
+    fn flush_queues(&mut self) {
+        self.rx.flush(self.bar, RDT);
+        self.tx.flush(self.bar, TDT);
+    }
+    fn notifications(&self) -> Option<(u64, u64)> {
+        Some((self.rx.notifications, self.tx.notifications))
+    }
+    fn shutdown(&mut self) -> Result<()> {
+        self.bar.put(IMC, u32::MAX);
+        self.irq = false;
         self.bar.put(RCTL, 0);
         self.bar.put(TCTL, 0);
-        self.func.stop_dma();
+        let _ = self.bar.get(STATUS); // drain posted RX/TX disable writes
+        self.bar.put(CTRL, self.bar.get(CTRL) | (1 << 26));
+        let reset = wait(50, || self.bar.get(CTRL) & (1 << 26) == 0);
+        self.func.stop_and_drain()?;
+        reset?;
+        if (self.bar.get(RCTL) | self.bar.get(TCTL)) & 2 != 0 {
+            return Err("Ethernet queues still enabled");
+        }
+        Ok(())
     }
 }

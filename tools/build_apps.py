@@ -1,4 +1,4 @@
-"""Link the installed x86_64 foreground packages. All target outputs are static ELFs."""
+"""Link the installed x86_64 foreground packages as freestanding static PIEs."""
 
 import concurrent.futures
 import fcntl
@@ -16,6 +16,7 @@ from urllib.request import urlopen
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "userland/apps"
 WORK = ROOT / "target/apps-stage"
+PICO_BUILD = WORK / "picolibc-pic"
 PICO = "2ae376c6cdf4fef90ca2388ecf7a07457fa63cff"
 LUA = "6e22fedb74cf0c9b6656e9fce8b7331db847c605"
 PYTHON = "f498a16c7db6d4b2de200b3e0856528dfe0613c3"
@@ -29,6 +30,7 @@ NAMES = (
     "sample",
     "lua",
     "python",
+    "scene",  # private layout service, outside the user package catalog
 )
 
 
@@ -57,7 +59,7 @@ def checkout(repo, pin, existing=None):
 
 def libc(pico):
     dest = WORK / "sysroot"
-    build = WORK / "picolibc-build"
+    build = PICO_BUILD
     if not (build / "build.ninja").exists():
         run(
             "meson",
@@ -69,6 +71,8 @@ def libc(pico):
             f"--prefix={dest}",
             "--libdir=lib",
             "--buildtype=minsize",
+            "-Dc_args=-fPIC",
+            "-Db_staticpic=true",
             "-Dspecsdir=none",
             "-Dmultilib=false",
             "-Dthread-local-storage=false",
@@ -96,7 +100,7 @@ def build(stage, lua, mp, sysroot, *, link_maps=False):
         manifest,
         "--target-dir",
         target,
-        env=dict(os.environ, RUSTFLAGS="-C relocation-model=static -C no-redzone=yes"),
+        env=dict(os.environ, RUSTFLAGS="-C relocation-model=pic -C no-redzone=yes"),
     )
     flags = [
         "clang",
@@ -110,7 +114,7 @@ def build(stage, lua, mp, sysroot, *, link_maps=False):
         APP,
         "-Oz",
         "-ffreestanding",
-        "-fno-pie",
+        "-fPIE",
         "-fno-stack-protector",
         "-mno-red-zone",
         "-ffunction-sections",
@@ -197,9 +201,14 @@ def build(stage, lua, mp, sysroot, *, link_maps=False):
         run(
             "ld.lld",
             "--static",
+            "-pie",
+            "--no-dynamic-linker",
+            "-Bsymbolic",
+            "-z", "text",
+            "-z", "relro",
+            "-z", "now",
             "--gc-sections",
             "-s",
-            "--image-base=0x400000",
             *([f"-Map={stage}/{name}.map"] if link_maps else []),
             "-z",
             "separate-code",
@@ -210,6 +219,15 @@ def build(stage, lua, mp, sysroot, *, link_maps=False):
             sysroot / "lib/libc.a",
             target / "release/libvoryael_tools.a",
         )
+        # A hosted interpreter or relocation needing symbol resolution
+        # would be unusable by the capability-scoped native launcher.
+        image = apps / name
+        headers = subprocess.check_output(["readelf", "-Wldr", image], text=True)
+        if (image.read_bytes()[16:20] != b"\x03\0>\0" or "INTERP" in headers or
+                "NEEDED" in headers or "RWE" in headers or any(
+                    "R_X86_64_" in row and "R_X86_64_RELATIVE " not in row
+                    for row in headers.splitlines())):
+            raise RuntimeError(f"{name}: unsupported static PIE layout")
     with tarfile.open(stage / "apps.tar", "w", format=tarfile.USTAR_FORMAT) as tar:
         for name in NAMES:
             data = apps / name
@@ -235,6 +253,7 @@ def notices(dest, pico, lua, mp):
     )
     with zipfile.ZipFile(dest, "x", zipfile.ZIP_DEFLATED) as out:
         out.write(ROOT / "LICENSES/DejaVu.txt", "font/DejaVu.txt")
+        out.write(ROOT / "LICENSES/Noctalia-MIT.txt", "scene/Noctalia-MIT.txt")
         rust = Path(
             subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
         )

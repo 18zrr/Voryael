@@ -2,7 +2,7 @@
 #include "zenith.h"
 typedef unsigned long word;
 static volatile int calls;
-static unsigned futex;
+static unsigned futex, live = 1, release;
 static char stack[16384] __attribute__((aligned(16)));
 static const word delay[] = {0, 10000000};
 
@@ -28,6 +28,11 @@ static void child(void) {
         zen_call3(309, (word)&cpu, (word)&node, 0) || cpu != 1 || node) stop(12);
     if (zen_call(186, 0, 0) != 2 || zen_call(35, (word)delay, 0) ||
         zen_call3(234, 1, 1, 10)) stop(11);
+    /* Remain alive until the interrupted thread has observed us. */
+    while (!__atomic_load_n(&release, __ATOMIC_ACQUIRE)) {
+        long rc = zen_call4(202, (word)&release, 128, 0, 0);
+        if (rc && rc != -11) stop(14);
+    }
     zen_call(60, 0, 0);
     __builtin_unreachable();
 }
@@ -57,12 +62,21 @@ __attribute__((force_align_arg_pointer)) void _start(void) {
     /* A real thread interrupts a sleeping peer. The child has a new
        stack, so branch to it without returning through the caller frame. */
     long tid;
+    register word r10 __asm__("r10") = (word)&live; /* CLONE_CHILD_CLEARTID */
     __asm__ volatile ("syscall; test %%rax,%%rax; jnz 1f; call *%4; ud2; 1:"
-                      : "=a"(tid) : "0"(56L), "D"(0x10f00L), "S"(stack+sizeof stack),
-                        "d"(child)
+                      : "=a"(tid) : "0"(56L), "D"(0x210f00L), "S"(stack+sizeof stack),
+                        "d"(child), "r"(r10)
                       : "rcx", "r11", "cc", "memory");
     word longer[] = {1, 0};
     if (tid != 2 || zen_call(35, (word)longer, 0) != -4 || calls != 2) stop(7);
-    if (zen_call(24, 0, 0) || zen_call(200, 2, 0) != -3) stop(8);
+    if (zen_call(24, 0, 0) || zen_call(200, 2, 0)) stop(8);
+    __atomic_store_n(&release, 1, __ATOMIC_RELEASE);
+    if (zen_call3(202, (word)&release, 129, 1) < 0) stop(15);
+    /* Yield is CPU-local. The clear-TID store and wake establish exit. */
+    while (__atomic_load_n(&live, __ATOMIC_ACQUIRE)) {
+        long rc = zen_call4(202, (word)&live, 128, 1, (word)longer);
+        if (rc && rc != -11) stop(16);
+    }
+    if (zen_call(200, 2, 0) != -3) stop(17);
     stop(0);
 }

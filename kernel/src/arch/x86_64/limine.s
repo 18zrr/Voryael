@@ -13,13 +13,6 @@ limine_base_revision:
 .quad 0xf9562b2d5c95a6c8, 0x6a7b384944536bdc, 0
 .quad 0
 
-# Early volume probes and the first desktop paint run before task stacks
-# are active. Include room for interrupt frames above Limine's 64 KiB default.
-limine_stack_size_request:
-.quad 0xc7b1dd30df4c8b88, 0x0a82e883a194f07b
-.quad 0x224ef0460a8e8926, 0xe1cb0fc25f46ea3d
-.quad 0, 0, 262144
-
 .global limine_framebuffer_request
 .global limine_mp_request
 limine_mp_request:
@@ -73,6 +66,12 @@ limine_kernel_address_request:
 .quad 0
 .quad 0
 
+.global limine_entropy_request
+limine_entropy_request:
+.quad 0xc7b1dd30df4c8b88, 0x0a82e883a194f07b
+.quad 0x65ea80255d5682c5, 0x9117240723f493eb
+.quad 0, 0, 4
+
 .global limine_executable_cmdline_request
 limine_executable_cmdline_request:
 .quad 0xc7b1dd30df4c8b88, 0x0a82e883a194f07b
@@ -104,10 +103,10 @@ limine_start:
     fninit
     ldmxcsr kernel_mxcsr(%rip)
 
-    # Limine enters in long mode with a valid stack. Remember the code selector
-    # so our IDT gates use the correct one.
+    # Own the BSP's stack before any call. The private root removes its
+    # bottom page before volume probes, interrupt delivery or desktop paint.
     mov %cs, limine_cs(%rip)
-    and $-16, %rsp
+    lea boot_stack_top(%rip), %rsp
     call kernel_main
 1:
     cli
@@ -128,5 +127,13 @@ limine_cs: .word 0x08
 mb2_info_ptr: .quad 0
 mb2_magic:    .quad 0
 mb2_valid:    .long 0
+
+.section .bss.boot_stack,"aw",@nobits
+.balign 4096
+.global boot_stack_guard
+boot_stack_guard:
+    .skip 4096
+    .skip 256 * 1024
+boot_stack_top:
 
 .section .note.GNU-stack,"",@progbits

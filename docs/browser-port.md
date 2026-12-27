@@ -4,7 +4,11 @@ Open **Start → Browser**, type `browser` in the shell (**Super+Enter**), or en
 in **Voryael Search** (Super+Space). Explorer opens `.html` and `.htm` files in
 Browser.
 
-## Voryael v0.7.0 — Pulsar
+## Voryael v0.7.1 — Pulsar
+
+Browser stores its database under `BrowserData` in the active ext4 profile.
+Live uses RAM unless [USB persistence](wiki/Filesystems.md#live-profiles)
+is selected. Downloads use separate, non-overwriting names in `Downloads`.
 
 The [development installer](filesystem-overhaul-progress.md#pulsar-kernel-media)
 includes Browser for the installed desktop. For QEMU use
@@ -35,7 +39,7 @@ license archive. Boot it with a CPU exposing RDRAND and an e1000 NIC:
 qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -boot d -cdrom voryael-v0.6.0-eclipse-x86_64-live.iso
 ```
 
-Attach a writable Voryael FS data disk for downloads and persistent bookmarks
+That release required a compatible data disk for downloads and persistent bookmarks
 and history. Without one, the browser can still browse and use a session
 profile. The text recovery entry and the separate disk-image builds do not
 load the Browser modules.
@@ -68,19 +72,25 @@ selected WebView's pixels. There is no host display service or Linux guest.
   a snapshot of the selected document (up to 1 MiB); web content cannot
   name arbitrary disk files. An Explorer selection does not grant sibling
   stylesheets or images. The separate probe ABI can grant a read-only
-  subresource archive explicitly.
+  subresource archive explicitly. One Browser window can retain eight
+  snapshots. Close it to release them. When the input queue is full,
+  a rejected navigation leaves the address field editable for retry.
 * **Profile:** Bookmarks and the 96 most recent distinct HTTP(S) URLs use
   SQLite rollback journals in `BrowserData/browser.sqlite`. Browsing history
   omits embedded URL credentials. Site storage is in memory. A trusted
   download action allows one completed response (at most 512 KiB) to be
   created in `Downloads`; collisions get numbered names. Download saves the
   current URL. Automatic attachment downloads and a download queue are not
-  implemented.
+  implemented. The profile and downloads stay on the account volume
+  acquired at launch. Replacing `Downloads` during a transfer invalidates
+  that request. Each trusted download action authorizes one save attempt.
 * **Isolation and limits:** The browser runs outside the kernel and yields
   to the desktop on timer slices. Up to eight tabs share one address space and
   one software painter; there is no per-site process sandbox or JS JIT.
-  The broker supports 32 thread slots, eight outbound IPv4 sockets and DNS A
-  queries. Viewports above 1280×800 are scaled. Complex public sites,
+  The broker uses the [native thread and descriptor limits](native-app-abi.md).
+  The default per-process quotas are 512 threads, eight outbound IPv4
+  sockets, eight DNS queries and 16 profile files. Memory and address space
+  can limit operation sooner. Viewports above 1280×800 are scaled. Complex public sites,
   video/audio, extensions, broad font coverage and general-purpose browser
   compatibility have not been qualified.
 

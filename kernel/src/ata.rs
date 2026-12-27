@@ -4,18 +4,36 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::diagnostics;
 use crate::io::{inb, inw, outb, outl, outw};
+use crate::pci::device::Identity;
 
-/// True when the primary master responded to a sector read during probe.
+/// True after a successful IDENTIFY on the selected primary master.
 static PRESENT: AtomicBool = AtomicBool::new(false);
 static PIO32: AtomicBool = AtomicBool::new(false);
 static SECTORS_READ: AtomicU64 = AtomicU64::new(0);
 static SECTORS_WRITTEN: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "installer-media")]
 static MULTIPLE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(1);
+static EXTENDED: AtomicBool = AtomicBool::new(false);
+static CAPACITY: AtomicU64 = AtomicU64::new(0);
+// The task file and data FIFO are shared by every mount on this channel.
+// Pinning alone cannot exclude a transfer from a different processor.
+static PRIMARY: crate::sync::SpinLock<Option<Identity>> = crate::sync::SpinLock::new(None);
+
+fn check_owner(owner: &mut Option<Identity>) -> Result<(), &'static str> {
+    if owner.is_some_and(Identity::io_enabled) {
+        return Ok(());
+    }
+    // A changed decoder never authorizes reuse of an already mounted disk.
+    *owner = None;
+    PRESENT.store(false, Ordering::Release);
+    Err("ATA primary controller unavailable")
+}
 
 /// Successful PIO sector transfers since boot, including filesystem metadata.
 pub fn sector_counts() -> (u64, u64) {
-    (SECTORS_READ.load(Ordering::Relaxed), SECTORS_WRITTEN.load(Ordering::Relaxed))
+    (
+        SECTORS_READ.load(Ordering::Relaxed),
+        SECTORS_WRITTEN.load(Ordering::Relaxed),
+    )
 }
 
 /// Whether a readable ATA disk was detected at boot.
@@ -43,8 +61,12 @@ const STATUS_DF: u8 = 1 << 5;
 /// PIIX3 packs two ATA words per dword. Never infer this from drive IDENTIFY
 /// data, change the timings, or try a different width after a partial write.
 pub(crate) fn configure_primary(owner: Option<crate::pci::device::Function>) {
+    *PRIMARY.lock() = owner
+        .and_then(Identity::read)
+        .filter(|id| id.class >> 16 == 0x0101 && id.class & 0x100 == 0 && id.io_enabled());
     let wide = owner.is_some_and(|crate::pci::device::Function(bus, slot, function)| {
-        bus == 0 && function == 1
+        bus == 0
+            && function == 1
             && core::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0
             && crate::pci::read(bus, slot, function, 0) == 0x7010_8086
             && crate::pci::read16(bus, slot, function, 0x40) & 0x8000 != 0 // IDETIM decode
@@ -55,45 +77,81 @@ pub(crate) fn configure_primary(owner: Option<crate::pci::device::Function>) {
     }
 }
 
-/// Read the IDENTIFY LBA28 capacity before mounting a whole foreign volume.
-pub(crate) fn capacity()->Option<usize>{
+/// Read the full IDENTIFY capacity before mounting a whole foreign volume.
+pub(crate) fn capacity() -> Option<usize> {
     identify().map(|(count, _, _)| count)
 }
 
-/// Read LBA28 size and the word-swapped ATA model and serial strings.
-pub(crate) fn identify()->Option<(usize, alloc::string::String, alloc::string::String)>{
-    let _bus = crate::cpu::Pin::new();
-    unsafe{
-        if !wait_not_busy(){return None;}
-        outb(DRIVE_HEAD,0xa0);
+/// Never put a backup GPT at the saturated LBA28 capacity of a larger disk.
+pub(crate) fn identify() -> Option<(usize, alloc::string::String, alloc::string::String)> {
+    let mut bus = PRIMARY.lock();
+    check_owner(&mut bus).ok()?;
+    unsafe {
+        if !wait_not_busy() {
+            return None;
+        }
+        outb(DRIVE_HEAD, 0xa0);
         settle_bus();
-        outb(COMMAND,0xec);
+        outb(COMMAND, 0xec);
         wait_phase(true).ok()?;
-        let mut words=[0u16;256];
-        for word in &mut words{*word=inw(DATA);}
+        let mut words = [0u16; 256];
+        for word in &mut words {
+            *word = inw(DATA);
+        }
         wait_phase(false).ok()?;
-        if words[49]&(1<<9)==0 || (words[106] & 0xd000 == 0x5000 && words[117..119] != [256, 0]) {return None;}
-        let sectors=(u32::from(words[61])<<16)|u32::from(words[60]);
-        if sectors == 0 || sectors > 1<<28 {return None;}
-        #[cfg(feature = "installer-media")]
+        if words[49] & (1 << 9) == 0
+            || (words[106] & 0xd000 == 0x5000 && words[117..119] != [256, 0])
+        {
+            return None;
+        }
+        let legacy = (usize::from(words[61]) << 16) | usize::from(words[60]);
+        let sectors = if words[83] & 0xc400 == 0x4400 {
+            let count = words[100..104]
+                .iter()
+                .rev()
+                .fold(0usize, |n, &w| n << 16 | usize::from(w));
+            if count < legacy || count > 1 << 48 || (count > 1 << 28 && words[83] & 0x2000 == 0) {
+                return None;
+            }
+            count
+        } else if legacy < 0x0fff_ffff {
+            legacy
+        } else {
+            return None;
+        };
+        if sectors == 0 {
+            return None;
+        }
+        EXTENDED.store(sectors > 1 << 28, Ordering::Relaxed);
+        CAPACITY.store(sectors as u64, Ordering::Relaxed);
         {
             // Use only an already enabled READ MULTIPLE mode. Never change
             // the drive's transfer mode during read-only disk inspection.
             let count = words[59] as u8;
-            let enabled = words[59] & 0x100 != 0 && count.is_power_of_two()
-                && count <= 128 && count <= words[47] as u8;
+            let enabled = words[59] & 0x100 != 0
+                && count.is_power_of_two()
+                && count <= 128
+                && count <= words[47] as u8;
             MULTIPLE.store(if enabled { count } else { 1 }, Ordering::Relaxed);
         }
-        let text = |s: &[u16]| -> alloc::string::String {
-            let bytes: alloc::vec::Vec<_> = s.iter().flat_map(|w| w.to_be_bytes()).collect();
-            alloc::string::String::from_utf8_lossy(&bytes).trim_matches([' ', '\0']).into()
+        let text = |s: &[u16]| -> Option<alloc::string::String> {
+            let mut bytes = [0; 40];
+            for (dst, w) in bytes.chunks_exact_mut(2).zip(s) {
+                dst.copy_from_slice(&w.to_be_bytes());
+            }
+            let field = core::str::from_utf8(&bytes[..s.len() * 2]).ok()?;
+            crate::allocator::try_format(format_args!("{}", field.trim_matches([' ', '\0']))).ok()
         };
-        Some((sectors as usize,text(&words[27..47]),text(&words[10..20])))
+        let id = (sectors, text(&words[27..47])?, text(&words[10..20])?);
+        PRESENT.store(true, Ordering::Release);
+        Some(id)
     }
 }
 
 unsafe fn settle_bus() {
-    for _ in 0..4 { inb(ALT_STATUS); }
+    for _ in 0..4 {
+        inb(ALT_STATUS);
+    }
 }
 
 /// Poll for the requested PIO phase. A device may clear BSY before DRQ
@@ -102,10 +160,16 @@ unsafe fn wait_phase(data: bool) -> Result<(), &'static str> {
     settle_bus();
     for _ in 0..1_000_000 {
         let status = inb(STATUS);
-        if status == 0 || status == 0xff { return Err("ATA device unavailable"); }
+        if status == 0 || status == 0xff {
+            return Err("ATA device unavailable");
+        }
         if status & STATUS_BSY == 0 {
-            if status & (STATUS_ERR | STATUS_DF) != 0 { return Err("ATA device error"); }
-            if (status & STATUS_DRQ != 0) == data { return Ok(()); }
+            if status & (STATUS_ERR | STATUS_DF) != 0 {
+                return Err("ATA device error");
+            }
+            if (status & STATUS_DRQ != 0) == data {
+                return Ok(());
+            }
         }
         core::hint::spin_loop();
     }
@@ -123,175 +187,143 @@ unsafe fn wait_not_busy() -> bool {
     false
 }
 
-/// Full zero check in bounded PIO batches. Drain every issued command,
-/// even if a nonzero word was already found in an earlier data phase.
-#[cfg(feature = "installer-media")]
-pub(crate) fn blank(start: usize, count: usize) -> Result<bool, &'static str> {
-    let _bus = crate::cpu::Pin::new();
-    let end = start.checked_add(count).filter(|n| *n <= 1 << 28).ok_or("ATA range")?;
-    let multiple = usize::from(MULTIPLE.load(Ordering::Relaxed));
-    let mut buffer = [0u64; 16 * 64];
-    for lba in (start..end).step_by(128) {
-        let n = (end - lba).min(128);
-        let mut clean = true;
+/// Issue one bounded PIO command. The caller pins the bus and drains
+/// every data phase. High task-file bytes precede low bytes on LBA48.
+unsafe fn begin(lba: usize, count: usize, write: bool) -> Result<usize, &'static str> {
+    let ext = EXTENDED.load(Ordering::Relaxed);
+    if !(1..=128).contains(&count) || lba + count > if ext { 1 << 32 } else { 1 << 28 } {
+        return Err("ATA range");
+    }
+    if !wait_not_busy() {
+        return Err("ATA busy timeout");
+    }
+    outb(
+        DRIVE_HEAD,
+        if ext { 0xe0 } else { 0xe0 | (lba >> 24) as u8 },
+    );
+    settle_bus();
+    if ext {
+        outb(SECTOR_COUNT, 0);
+        outb(LBA_LOW, (lba >> 24) as u8);
+        outb(LBA_MID, 0);
+        outb(LBA_HIGH, 0);
+    }
+    outb(SECTOR_COUNT, count as u8);
+    outb(LBA_LOW, lba as u8);
+    outb(LBA_MID, (lba >> 8) as u8);
+    outb(LBA_HIGH, (lba >> 16) as u8);
+    let multiple = if count == 1 {
+        1
+    } else {
+        MULTIPLE.load(Ordering::Relaxed) as usize
+    };
+    outb(
+        COMMAND,
+        match (write, ext, multiple > 1) {
+            (false, false, false) => 0x20,
+            (false, false, true) => 0xc4,
+            (false, true, false) => 0x24,
+            (false, true, true) => 0x29,
+            (true, false, false) => 0x30,
+            (true, false, true) => 0xc5,
+            (true, true, false) => 0x34,
+            (true, true, true) => 0x39,
+        },
+    );
+    Ok(multiple)
+}
+
+// Reject an entire out-of-range request before submitting even its first chunk.
+fn check_range(lba: u32, count: usize) -> Result<(), &'static str> {
+    let capacity = CAPACITY.load(Ordering::Relaxed);
+    let limit = if EXTENDED.load(Ordering::Relaxed) {
+        1 << 32
+    } else {
+        1 << 28
+    };
+    let max = capacity.min(limit);
+    if u64::from(lba) + count as u64 > max {
+        return Err("ATA range");
+    }
+    Ok(())
+}
+
+pub(crate) fn read_many(lba: u32, out: &mut [[u8; 512]]) -> Result<(), &'static str> {
+    let mut bus = PRIMARY.lock();
+    check_owner(&mut bus)?;
+    check_range(lba, out.len())?;
+    for (i, chunk) in out.chunks_mut(128).enumerate() {
         unsafe {
-            if !wait_not_busy() { return Err("ATA busy timeout"); }
-            outb(DRIVE_HEAD, 0xe0 | ((lba >> 24) as u8));
-            settle_bus();
-            outb(SECTOR_COUNT, n as u8);
-            outb(LBA_LOW, lba as u8);
-            outb(LBA_MID, (lba >> 8) as u8);
-            outb(LBA_HIGH, (lba >> 16) as u8);
-            outb(COMMAND, if multiple > 1 { 0xc4 } else { 0x20 });
-            for i in (0..n).step_by(multiple) {
+            let multiple = begin(lba as usize + i * 128, chunk.len(), false)?;
+            for phase in chunk.chunks_mut(multiple) {
                 wait_phase(true)?;
-                let mut left = (n - i).min(multiple);
-                while left != 0 {
-                    let chunk = left.min(16);
-                    // x86_64 ABI requires DF clear. Transfer exactly 256
-                    // words per sector into the bounded scratch buffer.
-                    core::arch::asm!("rep insw", in("dx") DATA,
-                        inout("rdi") buffer.as_mut_ptr() => _,
-                        inout("rcx") chunk * 256 => _, options(nostack));
-                    clean &= buffer[..chunk * 64].iter().all(|word| *word == 0);
-                    left -= chunk;
+                core::arch::asm!("rep insw", in("dx") DATA,
+                    inout("rdi") phase.as_mut_ptr() => _,
+                    inout("rcx") phase.len() * 256 => _, options(nostack));
+            }
+            wait_phase(false)?;
+        }
+        SECTORS_READ.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+pub(crate) fn write_many(lba: u32, data: &[[u8; 512]]) -> Result<(), &'static str> {
+    let mut bus = PRIMARY.lock();
+    check_owner(&mut bus)?;
+    check_range(lba, data.len())?;
+    for (i, chunk) in data.chunks(128).enumerate() {
+        unsafe {
+            let multiple = begin(lba as usize + i * 128, chunk.len(), true)?;
+            for phase in chunk.chunks(multiple) {
+                wait_phase(true)?;
+                // KVM can exit for each element of REP OUTS.
+                if PIO32.load(Ordering::Relaxed) {
+                    for &pair in phase.as_flattened().as_chunks::<4>().0 {
+                        outl(DATA, u32::from_le_bytes(pair));
+                    }
+                } else {
+                    for &word in phase.as_flattened().as_chunks::<2>().0 {
+                        outw(DATA, u16::from_le_bytes(word));
+                    }
                 }
             }
             wait_phase(false)?;
         }
-        SECTORS_READ.fetch_add(n as u64, Ordering::Relaxed);
-        if !clean { return Ok(false); }
+        SECTORS_WRITTEN.fetch_add(chunk.len() as u64, Ordering::Relaxed);
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Read one 512-byte sector into `buffer`.
 pub fn read_sector(lba: u32, buffer: &mut [u8; 512]) -> Result<(), &'static str> {
-    if lba >= 1 << 28 { return Err("ATA range"); }
-    let _bus = crate::cpu::Pin::new();
-    unsafe {
-        if !wait_not_busy() {
-            return Err("ATA busy timeout");
-        }
-        // Wait for the device to become ready after reset/handoff.
-        for _ in 0..100_000 {
-            let status = inb(STATUS);
-            if status & (STATUS_BSY | 0x40) == 0x40 {
-                break;
-            }
-            core::hint::spin_loop();
-        }
-
-        // Select master drive with LBA addressing.
-        outb(DRIVE_HEAD, 0xE0 | (((lba >> 24) & 0x0F) as u8));
-        settle_bus();
-        outb(SECTOR_COUNT, 1);
-        outb(LBA_LOW, lba as u8);
-        outb(LBA_MID, (lba >> 8) as u8);
-        outb(LBA_HIGH, (lba >> 16) as u8);
-        outb(COMMAND, 0x20); // READ SECTORS
-
-        wait_phase(true)?;
-
-        // A single PIO data phase, exactly 512 bytes. Kernel DF is clear;
-        // keep the compiler memory clobber and both phase checks.
-        core::arch::asm!("rep insw", in("dx") DATA,
-            inout("rdi") buffer.as_mut_ptr() => _, inout("rcx") 256usize => _,
-            options(nostack));
-        wait_phase(false)?;
-    }
-    SECTORS_READ.fetch_add(1, Ordering::Relaxed);
-    Ok(())
+    read_many(lba, core::slice::from_mut(buffer))
 }
 
 /// Write one 512-byte sector at `lba`.
 pub fn write_sector(lba: u32, data: &[u8; 512]) -> Result<(), &'static str> {
-    if lba >= 1 << 28 { return Err("ATA range"); }
-    let _bus = crate::cpu::Pin::new();
-    unsafe {
-        if !wait_not_busy() {
-            return Err("ATA busy timeout");
-        }
-        outb(DRIVE_HEAD, 0xE0 | (((lba >> 24) & 0x0F) as u8));
-        settle_bus();
-        outb(SECTOR_COUNT, 1);
-        outb(LBA_LOW, lba as u8);
-        outb(LBA_MID, (lba >> 8) as u8);
-        outb(LBA_HIGH, (lba >> 16) as u8);
-        outb(COMMAND, 0x30); // WRITE SECTORS
-
-        wait_phase(true)?;
-
-        // KVM can exit for each element of REP OUTS. Use scalar port writes
-        // for this one 512-byte data phase. The input need not be aligned.
-        if PIO32.load(Ordering::Relaxed) {
-            for &pair in data.as_chunks::<4>().0 {
-                outl(DATA, u32::from_le_bytes(pair));
-            }
-        } else {
-            for &word in data.as_chunks::<2>().0 {
-                outw(DATA, u16::from_le_bytes(word));
-            }
-        }
-
-        wait_phase(false)?;
-    }
-    SECTORS_WRITTEN.fetch_add(1, Ordering::Relaxed);
-    Ok(())
+    write_many(lba, core::slice::from_ref(data))
 }
 
 /// Order journal phases on the primary master's write-back cache.
 pub fn flush_cache() -> Result<(), &'static str> {
-    let _bus = crate::cpu::Pin::new();
+    let mut bus = PRIMARY.lock();
+    check_owner(&mut bus)?;
     unsafe {
-        if !wait_not_busy() { return Err("ATA busy timeout"); }
+        if !wait_not_busy() {
+            return Err("ATA busy timeout");
+        }
         outb(DRIVE_HEAD, 0xE0);
         settle_bus();
-        outb(COMMAND, 0xE7); // FLUSH CACHE
+        outb(
+            COMMAND,
+            if EXTENDED.load(Ordering::Relaxed) {
+                0xea
+            } else {
+                0xe7
+            },
+        );
         wait_phase(false)?;
     }
     Ok(())
-}
-
-/// Probe the primary master and, if present, dump the first sector's signature.
-pub fn probe() {
-    unsafe {
-        // A soft reset brings the controller to a known state after firmware
-        // handoff (especially under UEFI).
-        outb(0x3F6, 4);
-        for _ in 0..1000 {
-            core::hint::spin_loop();
-        }
-        outb(0x3F6, 0);
-        for _ in 0..1000 {
-            core::hint::spin_loop();
-        }
-
-        if !wait_not_busy() {
-            diagnostics::debug("ATA: no respond; skipping probe");
-            return;
-        }
-        outb(DRIVE_HEAD, 0xE0);
-
-        let mut buffer = [0u8; 512];
-        match read_sector(0, &mut buffer) {
-            Ok(()) => {
-                PRESENT.store(true, Ordering::Relaxed);
-                diagnostics::puts("[ata] primary master LBA0: ");
-                for &byte in &buffer[..8] {
-                    diagnostics::put_hex(byte as u64);
-                    diagnostics::putc(b' ');
-                }
-                diagnostics::puts("\n");
-                if buffer[510] == 0x55 && buffer[511] == 0xAA {
-                    diagnostics::debug("ATA: valid MBR signature");
-                }
-            }
-            Err(error) => {
-                diagnostics::puts("[ata] probe failed: ");
-                diagnostics::puts(error);
-                diagnostics::puts("\n");
-            }
-        }
-    }
 }

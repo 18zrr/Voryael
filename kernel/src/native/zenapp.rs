@@ -1,6 +1,6 @@
 //! Voryael application ABI v1. Only dispatched for an explicitly selected
 //! `zenapp` boot module, never for the Linux compatibility runner.
-use super::{native_finish, Space};
+use super::Space;
 use crate::{allocator, diagnostics, interrupt::InterruptFrame, limine, timer};
 use voryael_elf::PAGE;
 
@@ -110,7 +110,7 @@ impl Space {
         if len == 0 || !len.is_multiple_of(PAGE as u64) { return -22; }
         let start = self.heap_end;
         let Some(end) = start.checked_add(len) else { return -12 };
-        if end > self.heap_limit.min(super::zen_threads::stack_floor()) { return -12; }
+        if end > self.heap_limit.min(self.stack_floor) { return -12; }
         let first = Space::index(start).unwrap();
         let last = Space::index(end - 1).unwrap();
         if self.fresh_writable(first..last+1).is_err() { return -12; }
@@ -122,7 +122,6 @@ impl Space {
 pub(super) fn dispatch(space: &mut Space, frame: &InterruptFrame) -> i64 {
     match frame.rax {
         0 => 1, // ABI version
-        1 => unsafe { native_finish(frame.rdi & 255) },
         2 => {
             if frame.rsi > 4096 {
                 return -22;
@@ -177,8 +176,12 @@ pub(super) fn dispatch(space: &mut Space, frame: &InterruptFrame) -> i64 {
         8 => space.write_random(frame.rdi, frame.rsi as usize),
         9 => space.grow_heap(frame.rdi),
         15 => crate::rtc::unix_seconds().map_or(-1, |s| s as i64),
-        17 => super::PROCESS_ID.load(core::sync::atomic::Ordering::Relaxed) as i64,
         93 | 94 => super::identity(),
+        113 => (space.window.resident() + space.file_pages()) as i64,
+        117 => space.swapped_pages() as i64,
+        118 => space.page_out(frame.rdi, frame.rsi),
+        129 => space.table_pages() as i64,
+        131 => space.reclaim_range(frame.rdi, frame.rsi),
         95 | 96 => timer::time(frame.rdi, frame.rax == 96)
             .map_or_else(|e| e, |ns| ns.min(i64::MAX as u64) as i64),
         40..=43 => space.anonymous_call(frame),

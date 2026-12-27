@@ -1,30 +1,36 @@
 # Getting Started
 
-The local Pulsar ext4 installer accepts a **blank 192 MiB–50 GiB disk**.
+The **Voryael v0.7.1 — Pulsar** ext4 installer accepts a **blank
+192 MiB–2 TiB disk** with 512-byte logical sectors. Use a disposable virtual disk for testing.
 Use **Install Voryael**, choose regional settings, review the automatic
 Ethernet connection or continue offline, then select the target and choose one or two profile volumes. Type
-`ERASE` at final review. Remove the ISO. First boot creates local accounts,
+`ERASE` for a full blank check. `FRESH` checks installation areas only:
+use it exclusively for a disk known to be new and blank, since other data
+can be missed and lost. Retry with the same word. Remove the ISO after
+installation. First boot creates local accounts,
 names the machine and saves personalization before opening the desktop.
 See [current instructions](../../README.md#install-voryael) and the [installer, recovery
 and migration guide](../filesystem-overhaul-progress.md#installer-and-recovery-guide).
-The published downloads below predate that storage work.
+Live and Try use RAM by default. See [Live profiles](Filesystems.md#live-profiles)
+for the optional persistent USB image. The published v0.7.1 downloads include the final ext4 migration.
 
 ## Boot the published version
 
-Download the **installer ISO** from [Voryael v0.6.0 — Eclipse](https://github.com/18zrr/Voryael/releases/tag/v0.6.0).
-The separately named **Live ISO** in the same release includes Browser and
-needs no host browser. From the download directory:
+Download both ISOs and the checksum manifest from
+[Voryael v0.7.1 — Pulsar](https://github.com/18zrr/Voryael/releases/tag/v0.7.1).
+The **Live ISO** includes Browser. From the download directory:
 
 ```bash
-qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -boot d -cdrom voryael-v0.6.0-eclipse-x86_64-installer.iso
-qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -boot d -cdrom voryael-v0.6.0-eclipse-x86_64-live.iso
+sha256sum -c voryael-v0.7.1-pulsar-SHA256SUMS
+qemu-system-x86_64 -m 2048 -cpu max -nic user,model=e1000 -boot d -cdrom voryael-v0.7.1-pulsar-x86_64-installer.iso
+qemu-system-x86_64 -m 2048 -cpu max -nic user,model=e1000 -boot d -cdrom voryael-v0.7.1-pulsar-x86_64-live.iso
 ```
 
-The installer image installs to a blank 192 MiB ATA disk and reboots into the
-installed system; the Live image opens the desktop directly. In the Live
-image, open **Start → Browser** or type `keybinds` in Terminal. The separate
-BIOS and UEFI disk images boot the installed desktop; neither bundles Browser.
-For a source build, check out `v0.6.0` and install the
+These commands boot without a target disk. For an installation, attach
+a new blank disk as in the [installation example](../../README.md#install-voryael),
+using the filename for the version you downloaded. In Live, open
+**Start → Browser** or type `keybinds` in Terminal.
+For a source build of the published version, check out `v0.7.1` and install the
 [Browser build dependencies](../browser-port.md#build-and-verify).
 
 ## Prerequisites
@@ -43,11 +49,11 @@ the build scripts verify sources on the host target and say so.
 ## Build and test
 
 ```bash
-cargo build --workspace
-cargo test --workspace
+cargo build --workspace --locked
+cargo test --workspace --locked
 ```
 
-The locked workspace suite passed **61 tests** for v0.6.0.
+See [Status](Status.md) for the tested versions and counts.
 
 ## Build the applications
 
@@ -60,9 +66,10 @@ The locked workspace suite passed **61 tests** for v0.6.0.
 | Method | Command |
 |---|---|
 | QEMU PVH direct load (text only) | `cd kernel && make qemu` |
-| BIOS disk image | `./build_image.sh` then `qemu-system-x86_64 -drive format=raw,file=voryael.img -serial stdio` |
+| BIOS disk image | `./build_image.sh` then `qemu-system-x86_64 -m 512 -cpu max -drive format=raw,file=voryael.img -serial stdio` |
 | UEFI disk image | `./build_uefi_image.sh` then the OVMF command printed by the script (use `-m 512M`) |
-| Bootable ISO | `./build_iso.sh` then `qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -cdrom voryael.iso -boot d -serial stdio` |
+| Installer ISO | `./build_iso.sh` then `qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -cdrom voryael-v0.7.1-pulsar-x86_64-installer.iso -boot d -serial stdio` |
+| Live ISO | `./build_iso.sh --live` then follow [the Live desktop example](../../README.md#try-the-live-desktop) |
 
 The branch's default ISO opens the installer. To boot its installed desktop,
 follow the [blank target example](../../README.md#install-voryael) and
@@ -95,7 +102,8 @@ QEMU's default PS/2 mouse works out of the box. Add `-usb -device usb-mouse` to
 any QEMU command to attach a USB HID mouse as well; the serial log then reports
 `[usb] HID mouse ready ep=0x81 packet=4 interval=10 addr=1`.
 
-UEFI was verified with 512 MiB of guest RAM. With 128 MiB the Limine loader
+The UEFI developer image was verified with 512 MiB of guest RAM. Use
+at least 1 GiB for the installer. With 128 MiB the Limine loader
 reports `High memory allocator: Out of memory` before the kernel starts:
 
 ```bash
@@ -108,16 +116,17 @@ qemu-system-x86_64 -m 512M \
 
 ## What you should see
 
-The verbose boot log goes to COM1 serial only. On screen, Voryael shows a
-brief splash and then a Windows 11-inspired desktop: a blue gradient wallpaper,
-a centred [dock](../desktop_manual.md#dock) with Launchpad and pinned apps, and the Terminal window
-active. The serial log confirms the compositor with a line like:
+In the **v0.7.1** builds, logging in or entering Live or Try shows
+the wallpaper and [dock](../desktop_manual.md#dock) with no windows open.
+The verbose boot log goes to COM1 serial. A line like this confirms that
+the compositor started:
 
 ```
 [wm] compositor 1024x768, mouse=1
 ```
 
-The terminal shows:
+Press **Super+Enter** or click **Terminal** in the dock to open the system
+console. For example, to list keyboard shortcuts, enter:
 
 ```
 voryael> keybinds
@@ -126,6 +135,8 @@ voryael> keybinds
 At the `voryael> ` prompt, type `help` for the command list. Commands read real
 data from implemented subsystems:
 
+- `mounts`, `fsinfo /`, `fscheck /` — available volumes, ext4 metadata
+  and a non-repairing integrity check
 - `sysinfo` — boot mode, display resolution, memory, MAC and link status
 - `pci` — PCI devices found by configuration-space enumeration
 - `mem` — usable memory and region count from the Limine memory map
@@ -160,8 +171,8 @@ The terminal only receives typing while its window is focused.
 | Change accent colour | Settings window → accent swatch |
 | Cycle display orientation | **F12** |
 
-In Eclipse the installer runs directly from the installation ISO. **Disks**
-on the installed desktop is read-only. See the [installer guide](../eclipse-installer.md).
+The installer runs directly from the installation ISO. **Disks** on the
+installed desktop is read-only. See the [installer guide](../filesystem-overhaul-progress.md#installer-and-recovery-guide).
 
 Full boot diagnostics remain available on serial (`-serial stdio`).
 

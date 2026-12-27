@@ -1,5 +1,6 @@
+use super::Wallpaper;
 use crate::{display, fs::volume};
-use voryael_fs::FsError;
+use voryael_storage::FsError;
 use voryael_ui::design::Appearance;
 use voryael_ui::dock::{config::Config, model::Order};
 use voryael_ui::motion::Preset;
@@ -77,32 +78,6 @@ impl Shell {
             modules,
             sidebar: sidebar != 0,
         })
-    }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-#[repr(u8)]
-pub(super) enum Wallpaper {
-    Landscape,
-    Gradient,
-    Meridian,
-}
-
-impl Wallpaper {
-    pub fn next(self) -> Self {
-        match self {
-            Self::Meridian => Self::Landscape,
-            Self::Landscape => Self::Gradient,
-            Self::Gradient => Self::Meridian,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Meridian => "Meridian",
-            Self::Landscape => "Landscape",
-            Self::Gradient => "Gradient",
-        }
     }
 }
 
@@ -209,7 +184,7 @@ impl Prefs {
                 let bytes = self.theme();
                 return fs.create_with_data(name, &bytes).map(|_| ());
             }
-            let id = fs.resolve(name)?;
+            let id = fs.resolve_unique(name)?;
             let data = fs.read_range(id, 0, THEME + 1)?;
             let mut candidate = *self;
             candidate.import(&data)?;
@@ -233,7 +208,7 @@ impl Prefs {
         width: 0,
         height: 0,
         accent: 0,
-        wallpaper: Wallpaper::Meridian,
+        wallpaper: Wallpaper::DEFAULT,
         reduced_motion: false,
         preset: Preset::Balanced,
         sample_seconds: 1,
@@ -245,8 +220,8 @@ impl Prefs {
         volume(|fs| {
             // Read the old file until the first successful save. Leave it
             // in place so the same disk can still boot the previous release.
-            let id = match fs.resolve(NAME) {
-                Err(FsError::FileNotFound) => fs.resolve(LEGACY_NAME)?,
+            let id = match fs.resolve_unique(NAME) {
+                Err(FsError::FileNotFound) => fs.resolve_unique(LEGACY_NAME)?,
                 result => result?,
             };
             let data = fs.read_range(id, 0, RECORD + Config::SIZE + 1)?;
@@ -292,12 +267,10 @@ impl Prefs {
             else {
                 return Err(FsError::InvalidPath);
             };
-            let wallpaper = match (version, wall) {
-                (_, 0) => Wallpaper::Landscape,
-                (_, 1) => Wallpaper::Gradient,
-                (5..=9, 2) => Wallpaper::Meridian,
-                _ => return Err(FsError::InvalidPath),
-            };
+            if version < 5 && wall > 1 {
+                return Err(FsError::InvalidPath);
+            }
+            let wallpaper = Wallpaper::from_id(wall).ok_or(FsError::InvalidPath)?;
             let (version, tail, reduced_motion, preset) = match (version, tail) {
                 (5..=9, [previous @ .., reduced, preset]) if previous.len() == 6 => (
                     4,
@@ -395,7 +368,7 @@ impl Prefs {
                     6
                 },
                 self.accent,
-                self.wallpaper as u8,
+                self.wallpaper.id(),
                 wl,
                 wh,
                 hl,
@@ -424,7 +397,7 @@ impl Prefs {
                 8 => &record[..RECORD],
                 _ => &record[..],
             };
-            match fs.resolve(NAME) {
+            match fs.resolve_unique(NAME) {
                 Ok(id) if fs.read_range(id, 0, 2)? == b"ZP" => fs.write(id, bytes),
                 Ok(_) => Err(FsError::InvalidPath),
                 Err(FsError::FileNotFound) => fs.create_with_data(NAME, bytes).map(|_| ()),

@@ -1,7 +1,7 @@
-//! Allocation-free x86-64 ELF load-image preparation for a future user pager.
-//! Addresses are relative to the image's link base; this does not relocate,
-//! map or execute instructions.
+//! Allocation-free x86-64 ELF load-image and static PIE validation. The
+//! caller owns all address-space changes, including applying relocations.
 #![no_std]
+mod pie;
 
 /// x86-64 base page size.
 pub const PAGE: usize = 4096;

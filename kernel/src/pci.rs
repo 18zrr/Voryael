@@ -1,11 +1,16 @@
 //! PCI configuration-space enumeration (I/O ports 0xCF8/0xCFC).
 
 use crate::diagnostics;
+pub(crate) mod aperture;
+mod mmio;
 pub(crate) mod device;
 pub(crate) mod dma;
 mod dmar;
+mod ivrs;
 pub(crate) mod iommu;
 pub(crate) mod registry;
+pub(crate) mod hotplug;
+mod slot;
 use crate::io::{inl, inw, outl, outw};
 
 const CONFIG_ADDRESS: u16 = 0xCF8;
@@ -68,6 +73,11 @@ pub fn write16(bus: u8, slot: u8, function: u8, offset: u8, value: u16) {
 
 /// Visit present functions on PCI segment zero, including secondary buses.
 pub(crate) fn enumerate(mut visit: impl FnMut(u8, u8, u8, u32, u32)) {
+    if !registry::visit_boot(&mut visit) { enumerate_live(visit); }
+}
+
+/// Always use a fresh bus walk for IOMMU coverage and explicit rescans.
+fn enumerate_live(mut visit: impl FnMut(u8, u8, u8, u32, u32)) {
     for bus in 0..=255u8 {
         for slot in 0..32u8 {
             let first = read(bus, slot, 0, 0);
@@ -90,6 +100,12 @@ pub(crate) fn enumerate(mut visit: impl FnMut(u8, u8, u8, u32, u32)) {
 /// Record boot-time device ownership before drivers begin issuing commands.
 pub(crate) fn init() {
     inventory(true);
+    registry::set_bootstrap(true);
+}
+
+/// Once startup is complete, future probes must account for hotplug.
+pub(crate) fn end_discovery() {
+    registry::set_bootstrap(false);
 }
 
 /// A shell rescan reports all functions without reconfiguring active devices.
@@ -101,7 +117,7 @@ fn inventory(boot: bool) {
     let mut count = 0u32;
     let mut primary_ide = None;
     let mut ambiguous_ide = false;
-    enumerate(|bus, slot, function, ids, class_reg| {
+    enumerate_live(|bus, slot, function, ids, class_reg| {
         let dev = device::Function(bus, slot, function);
         registry::discover(dev, ids, class_reg);
         // IDE programming interface bit 0 selects native rather than

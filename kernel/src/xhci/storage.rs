@@ -1,7 +1,9 @@
-//! USB bulk-only transport. Filesystem adapters are read-only. Installer
-//! builds can write one preference sector on a separately marked 1 MiB LUN.
+//! USB bulk-only transport. Only the selected Live profile and installer
+//! preference record have bounded write paths. Optical media stay read-only.
+mod live;
 use super::{log_error, Host, Result, IOC};
-use voryael_fs::{disk::BlockDevice, FsError, BLOCK_SIZE};
+pub(crate) use live::live_volume;
+use voryael_storage::{BlockDevice, FsError, BLOCK_SIZE};
 
 /// Expose one read-only BOT LUN to block readers regardless of optical vs
 /// disk sector size. A borrow ends before another slot or transfer can run.
@@ -56,6 +58,14 @@ impl Host {
     }
 
     fn scsi(&mut self, s: usize, cdb: &[u8], len: usize, input: bool) -> Result<()> {
+        if !self.connected() {
+            return Err("xHCI offline");
+        }
+        let port = self.devices[s].as_ref().ok_or("USB device removed")?.port;
+        if !self.root_active(port) {
+            return Err("USB storage port changed");
+        }
+        self.check_parent(s)?;
         const CB: usize = 4032;
         if cdb.len() > 16 || len > CB {
             return Err("SCSI request too large");
@@ -159,35 +169,66 @@ impl Host {
 /// explicitly named LUN. No caller-supplied LBA or arbitrary log strings.
 #[cfg(feature = "installer-media")]
 pub(crate) fn preferences(id: &[u8], save: Option<(u8, u8)>) -> Result<(u8, u8)> {
-    if id.len() != 16 || !id.iter().all(u8::is_ascii_hexdigit) {return Err("Invalid USB profile ID");}
+    if id.len() != 16 || !id.iter().all(u8::is_ascii_hexdigit) {
+        return Err("Invalid USB profile ID");
+    }
     let mut guard = super::HOST.lock();
-    let host = guard.as_mut().filter(|h| h.live).ok_or("No xHCI controller")?;
+    let host = guard
+        .as_mut()
+        .filter(|h| h.engine.live())
+        .ok_or("No xHCI controller")?;
     let mut selected = None;
     for slot in 1..host.devices.len() {
-        if !host.devices[slot].as_ref().is_some_and(|d| d.sector==512 && d.blocks==2048 && !d.iso) {continue;}
-        let header=host.media_sector(slot,0)?;
-        if &header[..8]==b"VSETUSB1" && &header[8..24]==id && header[24..].iter().all(|v|*v==0) {
-            if selected.replace(slot).is_some() {return Err("Duplicate USB profile ID");}
+        if !host.devices[slot]
+            .as_ref()
+            .is_some_and(|d| d.sector == 512 && d.blocks == 2048 && !d.iso)
+        {
+            continue;
+        }
+        let header = host.media_sector(slot, 0)?;
+        if &header[..8] == b"VSETUSB1"
+            && &header[8..24] == id
+            && header[24..].iter().all(|v| *v == 0)
+        {
+            if selected.replace(slot).is_some() {
+                return Err("Duplicate USB profile ID");
+            }
         }
     }
-    let slot=selected.ok_or("Named USB profile not found")?;
-    if let Some((layout,event))=save {
-        if layout>3 || event>2 {return Err("Unsupported preference");}
+    let slot = selected.ok_or("Named USB profile not found")?;
+    if let Some((layout, event)) = save {
+        if layout > 3 || event > 2 {
+            return Err("Unsupported preference");
+        }
         // MODE SENSE(6): refuse an unknown or write-protected LUN.
-        host.scsi_read(slot,&[0x1a,0,0x3f,0,4,0],4)?;
-        let dev=host.devices[slot].as_ref().unwrap();
-        if unsafe{*dev.buf.ptr().add(2)} & 0x80!=0 {return Err("USB profile is read-only");}
-        let mut record=[0;512];
+        host.scsi_read(slot, &[0x1a, 0, 0x3f, 0, 4, 0], 4)?;
+        let dev = host.devices[slot].as_ref().unwrap();
+        if unsafe { *dev.buf.ptr().add(2) } & 0x80 != 0 {
+            return Err("USB profile is read-only");
+        }
+        let mut record = [0; 512];
         record[..8].copy_from_slice(b"VPREF001");
-        record[8..12].copy_from_slice(&[layout,event,!layout,!event]);
-        unsafe{dev.buf.ptr().copy_from_nonoverlapping(record.as_ptr(),512);}
-        host.scsi(slot,&[0x2a,0,0,0,0,1,0,0,1,0],512,false)?;
-        host.scsi(slot,&[0x35,0,0,0,0,0,0,0,0,0],0,false)?;
-        if host.media_sector(slot,1)?!=record {return Err("USB preference readback failed");}
+        record[8..12].copy_from_slice(&[layout, event, !layout, !event]);
+        unsafe {
+            dev.buf.ptr().copy_from_nonoverlapping(record.as_ptr(), 512);
+        }
+        host.scsi(slot, &[0x2a, 0, 0, 0, 0, 1, 0, 0, 1, 0], 512, false)?;
+        host.scsi(slot, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, false)?;
+        if host.media_sector(slot, 1)? != record {
+            return Err("USB preference readback failed");
+        }
     }
-    let data=host.media_sector(slot,1)?;
-    if &data[..8]!=b"VPREF001" || data[8]>3 || data[9]>2 || data[10]!=!data[8] || data[11]!=!data[9] || data[12..].iter().any(|v|*v!=0) {return Err("No valid preferences");}
-    Ok((data[8],data[9]))
+    let data = host.media_sector(slot, 1)?;
+    if &data[..8] != b"VPREF001"
+        || data[8] > 3
+        || data[9] > 2
+        || data[10] != !data[8]
+        || data[11] != !data[9]
+        || data[12..].iter().any(|v| *v != 0)
+    {
+        return Err("No valid preferences");
+    }
+    Ok((data[8], data[9]))
 }
 
 fn installer_iso(disk: &mut impl BlockDevice) -> Result<bool> {
@@ -240,28 +281,45 @@ fn installer_iso(disk: &mut impl BlockDevice) -> Result<bool> {
 #[cfg(feature = "installed-system")]
 pub(crate) fn update_bundle(system: bool) -> Result<alloc::vec::Vec<u8>> {
     let (blocks, magic, limit) = if system {
-        ((voryael_update::MAX_SYSTEM / 512 + 1) as u64, b"VUPSYS01", voryael_update::MAX_SYSTEM)
+        (
+            (voryael_update::MAX_SYSTEM / 512 + 1) as u64,
+            b"VUPSYS01",
+            voryael_update::MAX_SYSTEM,
+        )
     } else {
         (1024, b"VUPKUSB1", voryael_update::MAX_PACK)
     };
     let mut guard = super::HOST.lock();
-    let host = guard.as_mut().filter(|h| h.live).ok_or("No xHCI controller")?;
+    let host = guard
+        .as_mut()
+        .filter(|h| h.engine.live())
+        .ok_or("No xHCI controller")?;
     let mut found = None;
     for slot in 1..host.devices.len() {
-        let Some(device)=host.devices[slot].as_ref().filter(|d| d.sector == 512 &&
-            (d.blocks == blocks || (system && d.blocks == 32768))) else {
+        let Some(device) = host.devices[slot]
+            .as_ref()
+            .filter(|d| d.sector == 512 && (d.blocks == blocks || (system && d.blocks == 32768)))
+        else {
             continue;
         };
         let available = (device.blocks as usize - 1) * 512;
         let header = host.media_sector(slot, 0)?;
-        if &header[..8] != magic { continue; }
+        if &header[..8] != magic {
+            continue;
+        }
         let len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
-        if !(1..=limit.min(available)).contains(&len) { return Err("Invalid USB bundle size"); }
-        if found.replace((slot, len)).is_some() { return Err("Multiple update media"); }
+        if !(1..=limit.min(available)).contains(&len) {
+            return Err("Invalid USB bundle size");
+        }
+        if found.replace((slot, len)).is_some() {
+            return Err("Multiple update media");
+        }
     }
     let (slot, len) = found.ok_or("No matching update USB media")?;
     let mut bytes = alloc::vec::Vec::new();
-    bytes.try_reserve_exact(len).map_err(|_|"Not enough memory to verify this bundle")?;
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| "Not enough memory to verify this bundle")?;
     for lba in 1..=len.div_ceil(512) {
         let n = (len - bytes.len()).min(512);
         bytes.extend_from_slice(&host.media_sector(slot, lba as u64)?[..n]);

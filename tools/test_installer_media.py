@@ -1,5 +1,6 @@
 """Verify installer target protection, interruption and opt-in USB state."""
 import hashlib
+import re
 import shutil
 import subprocess
 import sys
@@ -27,7 +28,8 @@ def inspect_iso(source, work):
     iso = pycdlib.PyCdlib()
     iso.open(source)
     try:
-        for name in ("disk.img", "kernel.bin", "chromium-oobe.txt", "noctalia.txt", "installer-source.zip"):
+        for name in ("disk.img", "kernel.bin", "chromium-oobe.txt", "noctalia.txt",
+                     "wallpapers.txt", "installer-source.zip"):
             with (work / name).open("xb") as out:
                 iso.get_file_from_iso_fp(out, iso_path=f"/{name.upper()};1")
             print(name, digest(work / name).hex())
@@ -37,6 +39,8 @@ def inspect_iso(source, work):
     assert (work / "chromium-oobe.txt").read_bytes() == notice
     noctalia = (root / "LICENSES/Noctalia-MIT.txt").read_bytes()
     assert (work / "noctalia.txt").read_bytes() == noctalia
+    wallpapers = (root / "LICENSES/wallpapers.txt").read_bytes()
+    assert (work / "wallpapers.txt").read_bytes() == wallpapers
     with zipfile.ZipFile(work / "installer-source.zip") as archive:
         assert archive.testzip() is None
         files = set(archive.namelist())
@@ -54,13 +58,34 @@ def inspect_iso(source, work):
                   "kernel/src/scheduler.rs", "kernel/src/paging/buddy.rs", "kernel/src/paging/pool.rs",
                   "kernel/src/smp/work.rs",
                  "kernel/src/native/window.rs", "kernel/src/native/placement.rs", "kernel/src/crash/store.rs",
-                 "kernel/src/pci/iommu.rs", "kernel/tests/core.rs", "tools/test_kernel_platform.py",
+                  "kernel/src/pci/iommu.rs", "kernel/tests/core.rs", "tools/test_kernel_platform.py",
+                   "kernel/tests/allocation.rs", "kernel/src/xhci/hub.rs", "kernel/src/native/foreground_io.rs",
+                   "kernel/src/native/browser_io.rs", "kernel/src/fs/document.rs", "kernel/src/fs/lease.rs",
+                   "kernel/src/native/completion/tickets.rs", "kernel/src/native/inherit/backing.rs",
+                   "filesystem/storage/src/ext4/profile.rs", "kernel/src/wm/files/transfer.rs",
+                  "LICENSES/triomphe.txt", "LICENSES/arrayvec.txt", "tools/test_pulsar.py",
+                   "tools/make_installer_prefs.py", "tools/test_scene.py",
+                    "kernel/src/native/scene.rs", "gui/voryael-ui/src/scene.rs",
+                    "kernel/src/native/background.rs", "kernel/src/native/swap/index.rs",
+                    "kernel/src/native/service_loan.rs", "kernel/src/native/epoll.rs",
+                     "kernel/src/native/timerfd.rs", "tools/fixtures/kernel_blocking.c",
+                     "kernel/src/bytes.rs", "kernel/src/native/select.rs", "tools/fixtures/kernel_select.h",
+                      "tools/fixtures/kernel_compat.c", "tools/fixtures/kernel_sparse.c",
+                      "tools/fixtures/kernel_preempt.c", "tools/fixtures/kernel_swap.c",
+                      "tools/fixtures/kernel_timeout.c", "tools/fixtures/kernel_elf_timeout.c",
+                    "tools/fixtures/ipc_pair.c", "tools/qemu_cpu.py",
+                    "kernel/src/native/temporary.rs", "kernel/src/native/directories.rs",
+                    "kernel/src/native/shared_file.rs", "kernel/src/wait.rs",
+                   "tools/fixtures/kernel_epochs.h", "tools/fixtures/kernel_budget.c",
+                   "tools/fixtures/kernel_temporary.c", "kernel/src/block/nvme_window.rs",
                   "tools/check_kernel.py", "tools/bench_kernel.py", "tools/fixtures/kernel_messages.c",
-                  "tools/fixtures/kernel_timing.c",
+                   "tools/fixtures/kernel_timing.c", "tools/fixtures/kernel_deadline.c",
                  "update/src/lib.rs", "Cargo.lock"} <= files
         intel = {p for p in files if p.startswith("boot/firmware/iwlwifi-") and "-72." in p}
         assert len(intel)==5
         firmware = [archive.read(p) for p in intel]
+        artwork = [archive.read(p) for p in files if p.startswith("kernel/src/wm/wallpapers/") and p.endswith(".jpg")]
+        assert len(set(artwork)) == 6 and "LICENSES/wallpapers.txt" in files
         inputs = {str(p.relative_to(root)) for p in (root / "installer/slint/chromium").rglob("*")
                   if p.is_file()}
         assert inputs and inputs <= files
@@ -86,6 +111,7 @@ def inspect_iso(source, work):
     subprocess.run(["fsck.fat", "-n", esp], check=True)
     assert subprocess.check_output(["mtype", "-i", esp, "::chromium-oobe.txt"]) == notice
     assert subprocess.check_output(["mtype", "-i", esp, "::noctalia.txt"]) == noctalia
+    assert subprocess.check_output(["mtype", "-i", esp, "::wallpapers.txt"]) == wallpapers
     for name,src in (("rustos.txt","RustOS.md"),("GPL-3.0.txt","GPL-3.0.txt"),
                      ("RustOS-GPL-2.0.txt","RustOS-GPL-2.0.txt")):
         assert subprocess.check_output(["mtype","-i",esp,"::"+name])==(root/"LICENSES"/src).read_bytes()
@@ -93,15 +119,16 @@ def inspect_iso(source, work):
     for name in ("system.bin","kernel.bin"):
         image=(work/name).read_bytes()
         assert all(blob in image for blob in firmware), name
+        assert all(blob in image for blob in artwork), name
     print("system.bin", digest(work / "system.bin").hex())
 
 
-def confirm(vm, work):
+def confirm(vm, work, mode="erase"):
     select_target(vm, work)
     vm.keys("ret", "ret", "ret")
     wait(work, "Confirm installation")
     vm.shot().save(work / "confirm.png")
-    vm.keys(*(f"shift-{c}" for c in "erase"), "ret")
+    vm.keys(*(f"shift-{c}" for c in mode), "ret")
 
 
 def select_target(vm, work):
@@ -121,6 +148,7 @@ def enroll(work, args):
         wait(work, "Personalize")
         vm.keys("ret", "ret", "ret")
         wait(work, "voryael> ")
+        vm.keys("meta_l-ret")
         vm.enter("logout")
         wait(work,"Voryael Login")
         shutil.copyfile(work/"serial",work/"first-run.log")
@@ -161,13 +189,13 @@ def recovery(work, disk, args, pending):
     print("PASS: prepared and torn enrollment publication recover to login; unbound records refused")
 
 
-def retry_guards(iso, work):
+def retry_guards(iso, work, kvm=False):
     """Verify that a receipt cannot authorize a different plan or overwrite new data."""
     work.mkdir(parents=True)
     disk = work / "expanded.img"
     with disk.open("xb") as f:
         f.truncate(256 << 20)
-    args = ["-m", "1024", "-cpu", "max"]
+    args = ["-m", "1024", *(["-accel", "kvm", "-cpu", "host"] if kvm else ["-cpu", "max"])]
     with boot(iso, work, disk, args, prompt=b"Welcome to Voryael") as vm:
         confirm(vm, work)
         wait(work, "Copying offline payload")
@@ -178,6 +206,11 @@ def retry_guards(iso, work):
         assert f.read(8) == b"VCOPY001"
     shutil.copyfile(work / "serial", work / "cancel.log")
     before = digest(disk)
+    with boot(iso, work, disk, args, prompt=b"Welcome to Voryael") as vm:
+        confirm(vm, work, "fresh")
+        wait(work, "Use the same confirmation.")
+    assert digest(disk) == before
+    shutil.copyfile(work / "serial", work / "different-policy.log")
     with boot(iso, work, disk, args, prompt=b"Welcome to Voryael") as vm:
         select_target(vm, work)
         vm.keys("ret", "3", "ret", "ret")  # Change from one to two profiles.
@@ -198,14 +231,65 @@ def retry_guards(iso, work):
         confirm(vm, work)
         wait(work, "New data in profile space. Retry refused.")
     assert digest(disk) == before
-    print("PASS: cancelled copy, changed plan and new data in expanded profile space refused without writes")
+    print("PASS: cancelled copy, changed policy/plan and new data in expanded profile space refused without writes")
 
 
-def verify(iso, work):
+def fresh_guards(iso, work):
+    """All targets are new regular files. Verify checked and unchecked sectors."""
+    from bench_installer import check_install, counters, device_args
+    work.mkdir(parents=True)
+    disk = work / "guard.img"
+    args = device_args(disk, "nvme")
+    with disk.open("xb") as f:
+        f.truncate(1 << 30)
+        # A sparse-super backup at the start of profile group 3.
+        f.seek((2 + 3 * 128) << 20)
+        f.write(b"occupied")
+        f.seek(64 << 20)
+        f.write(b"outside")
+    for mode in ("fresh", "erase"):
+        with boot(iso, work, None, args, prompt=b"Welcome to Voryael") as vm:
+            confirm(vm, work, mode)
+            wait(work, "Disk contains data; nothing written", timeout=30)
+            assert counters(vm)["wr_bytes"] == 0
+        shutil.copyfile(work / "serial", work / f"{mode}-refused.log")
+    with disk.open("r+b") as f:
+        f.seek((2 + 3 * 128) << 20)
+        f.write(bytes(8))
+    with boot(iso, work, None, args, prompt=b"Welcome to Voryael") as vm:
+        confirm(vm, work, "fresh")
+        wait(work, "Copying offline payload", timeout=30)
+        vm.hmp("sendkey esc 35")
+        wait(work, "Installation cancelled", timeout=10)
+        vm.shot().save(work / "cancelled.png")
+    with disk.open("rb") as f:
+        f.seek(4032 * 512)
+        receipt = f.read(512)
+        assert receipt[:8] == b"VCOPY001" and receipt[72:] == b"\1" + bytes(439)
+    shutil.copyfile(work / "serial", work / "cancelled.log")
+    other = [s.replace("target01", "different") for s in args]
+    for mode, devices, label in (("erase", args, "policy"), ("fresh", other, "identity")):
+        with boot(iso, work, None, devices, prompt=b"Welcome to Voryael") as vm:
+            confirm(vm, work, mode)
+            wait(work, "Use the same confirmation.", timeout=30)
+            assert counters(vm)["wr_bytes"] == 0
+        shutil.copyfile(work / "serial", work / f"changed-{label}.log")
+    with boot(iso, work, None, args, prompt=b"Welcome to Voryael") as vm:
+        confirm(vm, work, "fresh")
+        wait(work, "Checking interrupted copy", timeout=30)
+        wait(work, "Installation complete", timeout=60)
+    check_install(disk, work)
+    with disk.open("rb") as f:
+        f.seek(64 << 20)
+        assert f.read(7) == b"outside"
+    print("PASS: backup-area refusal, full scan, cancellation, policy/identity rejection, retry, untouched free sector")
+
+
+def verify(iso, work, kvm=False):
     profile = work/"usb.img"
     identifier = subprocess.check_output([sys.executable, Path(__file__).with_name("make_installer_prefs.py"), profile], text=True).strip()
     initial = profile.read_bytes()
-    args = ["-m","1024","-cpu","max"]
+    args = ["-m", "1024", *(["-accel", "kvm", "-cpu", "host"] if kvm else ["-cpu", "max"])]
     usb = ["-device","qemu-xhci,id=x", "-drive",f"if=none,id=p,file={profile},format=raw",
            "-device","usb-storage,bus=x.0,drive=p"]
     for readonly in (False,True):
@@ -241,13 +325,19 @@ def verify(iso, work):
                   "-device","ide-hd,drive=d,bus=ide.0,unit=0,serial=target01",
                   "-drive",f"if=ide,index=1,file={other},format=raw"]
     no_entropy = devices.copy()
-    no_entropy[no_entropy.index("max")] = "max,-rdrand"
+    no_entropy[no_entropy.index("-cpu") + 1] += ",-rdrand,-rdseed"
     with boot(iso,work,None,no_entropy,prompt=b"Welcome to Voryael") as vm:
         confirm(vm, work)
         wait(work,"Installation stopped")
-        assert "Checking every sector" not in (work/"serial").read_text()
+        text = (work/"serial").read_text()
+        assert "[install] hardware entropy unavailable (RDSEED or RDRAND required)" in text, text[-1500:]
+        assert "Checking every sector" not in text
+        assert re.search(r"\[install\] read=\d+ written=0 barriers=0 ", text)
+        vm.shot().save(work / "no-entropy.png")
     assert digest(disk)==original==digest(other)
-    print("PASS: missing hardware entropy refused account creation before target writes")
+    shutil.copyfile(work / "serial", work / "no-entropy.log")
+    (work / "no-entropy.sha256").write_text(f"{original.hex()}  dest.img\n{original.hex()}  other.img\n")
+    print("PASS: missing hardware entropy refused volume creation before target writes", original.hex())
     with boot(iso,work,None,devices,prompt=b"Welcome to Voryael") as vm:
         confirm(vm,work)
         wait(work,"Installation stopped")
@@ -257,8 +347,14 @@ def verify(iso, work):
         file.write(b"\0")
     with boot(iso,work,None,devices,prompt=b"Welcome to Voryael") as vm:
         confirm(vm,work)
-        wait(work,"Verifying disk")
+        # A PIIX3 PIO copy under KVM can take over three minutes.
+        # Use the same budget as the retry, but stop at the phase boundary.
+        wait(work, "Verifying disk", timeout=600)
         vm.cmd("stop")
+        interrupted = (work / "serial").read_text()
+        assert "Preparing first ext4 profile" not in interrupted
+        assert "Installation complete" not in interrupted
+        shutil.copyfile(work / "serial", work / "interrupted.log")
     with boot(None,work,None,devices,boot_media=["-boot","c"],prompt=b"Installation incomplete"):
         assert "voryael> " not in (work/"serial").read_text()
     assert digest(other)==original
@@ -279,7 +375,7 @@ def verify(iso, work):
     assert system_update.layout(disk) and digest(other)==original
     print("PASS: same-media copy retry, interrupted enrollment, first session and cold login")
     recovery(work,disk,devices,pending)
-    retry_guards(iso, work / "retry-guards")
+    retry_guards(iso, work / "retry-guards", kvm)
 
 
 def corrupt_payload(source, work):
@@ -340,6 +436,7 @@ def last_group_restart(disk, work, kvm):
             vm.enter("tester")
             vm.enter("disposabletest")
             wait(work, "voryael> ")
+            vm.keys("meta_l-ret")
             if phase == "write":
                 vm.enter("touch upper")
                 vm.enter("put upper lastgroup")
@@ -366,9 +463,9 @@ def capacity(iso, work, size, kvm):
     with disk.open("xb") as f:
         f.truncate(size << 20)
     args = ["-m", "1024", *(["-accel", "kvm", "-cpu", "host"] if kvm else ["-cpu", "max"]),
-            "-drive", f"file={disk},format=raw,if=ide,index=0"]
+            "-drive", f"file={disk},id=dest,format=raw,if=ide,index=0"]
+    from bench_installer import counters
     if not system_update.SIZE <= size << 20 <= system_update.MAX_SIZE:
-        before = digest(disk)
         with boot(iso, work, None, args, prompt=b"Welcome to Voryael") as vm:
             select_target(vm, work)
             vm.shot().save(work / "refused.png")
@@ -380,29 +477,30 @@ def capacity(iso, work, size, kvm):
             wait(work, "NetworkScreen", 2, timeout=10)
             log = (work / "serial").read_text()
             assert "Storage layout" not in log and "Installation stopped" not in log
-        assert before == digest(disk)
+            assert counters(vm)["wr_bytes"] == 0
         print("PASS: disallowed size refused without writes", size)
         return
-    # Both the disk and profile blank checks read every sector using PIO.
+    # ERASE keeps a full disk preflight; provisioning reuses that check.
     scan_timeout = 900 + size // 8
     with disk.open("r+b") as f:
         f.seek(-1, 2)
         f.write(b"x")
-    before = digest(disk)
     with boot(iso, work, None, args, prompt=b"Welcome to Voryael") as vm:
         select_target(vm, work)
         vm.keys("ret")
         wait(work, "Choose a disk",2)
         assert "Copying offline payload" not in (work / "serial").read_text()
+        assert counters(vm)["wr_bytes"] == 0
         shutil.copyfile(work / "serial", work / "nonblank.log")
-    assert digest(disk) == before
     print("PASS: final byte nonzero, disk unchanged", size, flush=True)
     with disk.open("r+b") as f:
+        f.seek(-1, 2)
+        assert f.read(1) == b"x"
         f.seek(-1, 2)
         f.write(b"\0")
     with boot(iso, work, None, args, prompt=b"Welcome to Voryael") as vm:
         start = time.monotonic()
-        confirm(vm, work)
+        confirm(vm, work, "fresh" if size > 51200 else "erase")
         wait(work, "Preparing first ext4 profile", timeout=scan_timeout)
         vm.shot().save(work / "progress.png")
         wait(work, "Installation complete", timeout=scan_timeout)
@@ -410,11 +508,13 @@ def capacity(iso, work, size, kvm):
         print("Single-user setup including input, seconds:", round(time.monotonic()-start, 3), flush=True)
     subprocess.run(["sfdisk", "--verify", disk], check=True)
     enroll(work,args)
-    assert system_update.layout(disk)
+    if size <= 51200:
+        assert system_update.layout(disk)
     with boot(None, work, None, args, boot_media=["-boot", "c"], prompt=b"Voryael Login") as vm:
         vm.enter("tester")
         vm.enter("disposabletest")
         wait(work, "voryael> ")
+        vm.keys("meta_l-ret")
         vm.enter("fsinfo /")
         wait(work, f"{(size-176)*256} blocks x 4096 bytes")
         vm.enter("touch capacity")
@@ -427,13 +527,23 @@ def capacity(iso, work, size, kvm):
         vm.enter("tester")
         vm.enter("disposabletest")
         wait(work, "voryael> ", prompts + 1)
+        vm.keys("meta_l-ret")
         vm.enter("cat capacity")
         wait(work, "\npersisted\n")
         vm.enter("logout")
         wait(work, "Voryael Login", 3)
-    assert system_update.layout(disk)
+    if size <= 51200:
+        assert system_update.layout(disk)
+    else:
+        # Full update fingerprints deliberately read all bytes. Use sparse
+        # extraction instead for the capacity gate on very large disks.
+        from test_ext4_installer import inspect
+        with disk.open("rb") as f:
+            f.seek(2048 * 512)
+            record = system_update.read_root(f, f.read(512), work / "capacity-root.ext4")
+            inspect(f, work, record, 0, "capacity")
     print("PASS: single-user capacity, GPT, login, persistence, offline checks", size)
-    if disk.stat().st_size == system_update.MAX_SIZE:
+    if disk.stat().st_size == 50 << 30:
         last_group_restart(disk, work / "high", kvm)
 
 
@@ -446,12 +556,17 @@ if __name__=="__main__":
     parser.add_argument("--kvm", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--corrupt-payload", action="store_true")
+    mode.add_argument("--fresh-guards", action="store_true", help="KVM/NVMe quick-check and retry safety")
     mode.add_argument("--inspect", action="store_true", help="check the ISO against this checkout and extract paired inputs")
     args = parser.parse_args()
     if args.inspect:
         if not args.work or args.disk_mib is not None:
             parser.error("use --work NEW_DIRECTORY with --inspect")
         inspect_iso(args.iso.resolve(), args.work.resolve())
+    elif args.fresh_guards:
+        if not args.work or args.disk_mib is not None:
+            parser.error("use --work NEW_DIRECTORY with --fresh-guards")
+        fresh_guards(args.iso.resolve(), args.work.resolve())
     elif args.corrupt_payload:
         if not args.work or args.disk_mib is not None:
             parser.error("use --work NEW_DIRECTORY with --corrupt-payload")
@@ -464,7 +579,7 @@ if __name__=="__main__":
     elif args.work:
         work = args.work.resolve()
         work.mkdir(parents=True)
-        verify(args.iso.resolve(), work)
+        verify(args.iso.resolve(), work, args.kvm)
     else:
         with tempfile.TemporaryDirectory() as work:
-            verify(args.iso.resolve(), Path(work))
+            verify(args.iso.resolve(), Path(work), args.kvm)

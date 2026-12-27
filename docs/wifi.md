@@ -1,4 +1,4 @@
-# Native networking — Voryael v0.7.0 — Pulsar
+# Native networking — Voryael v0.7.1 — Pulsar
 
 **[DONE] Use VirtIO-Net, E1000 or E1000e for a QEMU VM.** A host connected
 over Wi-Fi can share that uplink through NAT. The guest sees an Ethernet
@@ -8,6 +8,15 @@ controller and needs no access to the host radio.
 target is the Dell Precision 5570 AX211. Station protocol tests and
 firmware parsing pass on the build host. No physical adapter has yet
 reported ALIVE, scanned, associated or transferred traffic under Voryael.
+
+The driver checks the PCI endpoint and DMA ownership before servicing
+commands or sending packets. A transport fault invalidates simultaneous
+replies. After a confirmed stop, the next scan starts the firmware again.
+If stop or PCI drain cannot be confirmed, backing stays reserved and the
+radio requires a restart. Automatic reconnect delays are 1, 2, 4, 8 and
+16 seconds; choosing a new station resets the budget. Turn Wi-Fi off
+before using `suspend`. The [host checks](overhaul-progress.md#foreground-and-wireless-allocation)
+exercise packet handling, memory refusal and profile format compatibility.
 
 ## Setup and desktop
 
@@ -64,8 +73,10 @@ was not used for this test.
 | VMware VMXNET3 `15ad:07b0` | [TODO] No RustOS implementation found. Its independent command and completion queues need another driver. QEMU verifies the unsupported-device diagnostic and absence of a false lease. Choose E1000e where offered. |
 | VM front ends | [PARTIAL] GNOME Boxes Flatpak's bundled QEMU 7.2.0/KVM backend passed VirtIO-Net. Boxes GUI, Virt-Manager, VirtualBox and VMware [UNTESTED]. For VirtualBox try Intel PRO/1000 MT Desktop. |
 
-`kernel/src/net.rs` discovers up to eight Ethernet functions and can
-register one wireless station. Each interface owns a smoltcp 0.12 stack,
+`kernel/src/net.rs` probes each supported Ethernet function and can
+register one wireless station. Driver storage, metadata and infrastructure
+buffers are reserved before enabling DMA. `net list` shows the admitted TCP
+and DNS limits and socket metadata bytes. Each interface owns a smoltcp 0.12 stack,
 DHCP, IPv4 route, DNS, IPv6 link-local address and counters. Longest
 directly connected prefix wins; among usable default routes the initial
 priorities are VirtIO 90, E1000e 80, E1000 70 and Wi-Fi 50. Ties use NIC
@@ -181,7 +192,7 @@ libsodium for the independent encrypted-transfer check.
 
 ```sh
 cargo test --locked -p wlan
-iso=voryael-v0.7.0-pulsar-x86_64-installer.iso
+iso=voryael-v0.7.1-pulsar-x86_64-installer.iso
 out=target/network/recheck
 python3 tools/test_network.py "$disk" "$out/nat"
 python3 tools/test_network.py "$disk" "$out/dual" --failover
@@ -197,7 +208,7 @@ python3 tools/test_network.py "$disk" "$out/pkg" --packages
 
 The bridge check uses unprivileged user/network namespaces, TAP, `ip`
 and `ping` on the test host. The policy check needs the two-account fixture
-(`alice`, `blair`), KVM and a working upstream DNS resolver. It checks a
+(`alice`, `blair`), KVM or `--tcg` and a working upstream DNS resolver. It checks a
 header-only packet capture at the login prompt, ordinary use by the second
 account, refusal of owner-only interface changes, and recovery after a DNS
 timeout and link loss during resolution. It runs on a snapshot.
@@ -206,9 +217,19 @@ networks, a loopback HTTP server and a packet capture on each NIC.
 It drops VirtIO during a request, verifies a new page over E1000e and
 checks that the next page uses VirtIO after its lease returns.
 
-Use a separate `native-run` **QA kernel**
-for `--transfer --kernel "$kernel"` (echo sockets are absent on account
-builds). For `--external` or `--tls` pass `--kernel "$kernel" --bundle
+Use a separate `native-run` **QA kernel** for
+`--transfer --kernel "$kernel" --transfer-mib 8 --bursts 24 --require-bursts`.
+The helper boots a private disk copy with `net-echo`. This flag enables
+the diagnostic listeners only on non-account builds. Ordinary boots omit
+the sockets and their buffers. `net list` shows the listener state when
+active, byte and drop counters, and batched RX/TX queue notifications.
+Each UDP echo queue holds up to 16 datagrams and 24,576 bytes. The
+test checks eight-datagram bursts and a deterministic TCP byte stream.
+VirtIO-Net MSI-X and E1000E MSI use vector 83 to request deferred service;
+E1000 and VirtIO-Net with `vectors=0` exercise the polling fallback.
+See the [QEMU transfer results](overhaul-progress.md#ethernet-transfers).
+
+For `--external` or `--tls` pass `--kernel "$kernel" --bundle
 "$(python3 tools/test_stylo_port.py --bundle-path)"`. Only the controlled
 certificate fixture receives its test CA. See the [measurements and
 verification record](overhaul-progress.md#stage-pulsar-native-networking).

@@ -33,14 +33,15 @@ modes such as 1366×768, which this kernel does not do.
 For 4K in QEMU, provide enough virtual video memory:
 
 ```sh
-qemu-system-x86_64 -m 512 -vga std -global VGA.vgamem_mb=64 \
-  -cdrom voryael.iso -boot d
+qemu-system-x86_64 -m 1024 -cpu max -vga std -global VGA.vgamem_mb=64 \
+  -cdrom voryael-v0.7.1-pulsar-x86_64-live.iso -boot d
 ```
 
-The kernel reserves a 128 MiB heap. Its three full-screen compositor surfaces
-are allocated once at 4K size (about 95 MiB total), so changing resolution
-does not allocate or leak memory. Higher resolutions increase CPU rendering
-cost. The optional firmware/VirtIO desktop has [per-output integer scale
+The compositor sizes three surfaces for the active viewport, keeping
+enough capacity to return to the firmware mode. Before changing hardware
+mode it checks that all three surfaces fit. A failed allocation leaves
+the previous desktop usable. At 4K the three surfaces total about 95 MiB.
+Higher resolutions increase CPU rendering cost. The optional firmware/VirtIO desktop has [per-output integer scale
 controls](../../INTERFACES.md#graphics-controls) in the terminal.
 
 ### Physical PCs
@@ -51,24 +52,26 @@ driver, EDID/mode validation and display-link programming. The Settings card
 reports `Firmware only`, and attempting a preset returns an error rather than
 pretending to switch.
 
-The boot menu offers three startup modes:
+The Live ISO offers four startup modes:
 
 | Entry | Requested framebuffer mode |
 | --- | --- |
 | Voryael | 1920×1080 (Full HD), or your configured custom default |
 | Safe graphics | 800×600 |
 | Text recovery console | 1024×768 |
+| [Live with persistence](Filesystems.md#live-profiles) | 1920×1080 |
 
 BIOS VBE or UEFI GOP must expose the requested mode; Limine may use a fallback
 when it is unavailable. Settings always shows the actual framebuffer
 dimensions. On supported adapters, the normal desktop restores a resolution
-previously saved in Settings after boot.
+previously saved to a persistent profile. Ordinary Live and Try sessions
+lose display changes on reboot.
 
 For a custom boot default, run on the build host:
 
 ```sh
 python3 tools/configure_display.py 1920x1080
-./build_iso.sh
+./build_iso.sh --live
 ```
 
 Use `./build_image.sh` or `./build_uefi_image.sh` instead if distributing a

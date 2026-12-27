@@ -15,23 +15,11 @@ pub(crate) fn configure(zone: u8, region: u8, clock: u8) {
 pub fn twelve_hour() -> bool {
     CLOCK.load(Relaxed) == 1
 }
-pub fn date(t: DateTime) -> alloc::string::String {
+pub fn write_date(out: &mut impl core::fmt::Write, t: DateTime) -> core::fmt::Result {
     match REGION.load(Relaxed) {
-        1 => alloc::format!("{:02}/{:02}/{:04}", t.month, t.day, t.year),
-        2 => alloc::format!("{:02}/{:02}/{:04}", t.day, t.month, t.year),
-        _ => alloc::format!("{:04}-{:02}-{:02}", t.year, t.month, t.day),
-    }
-}
-pub fn time(t: DateTime) -> alloc::string::String {
-    if twelve_hour() {
-        alloc::format!(
-            "{:02}:{:02} {}",
-            (t.hour + 11) % 12 + 1,
-            t.minute,
-            if t.hour < 12 { "AM" } else { "PM" }
-        )
-    } else {
-        alloc::format!("{:02}:{:02}", t.hour, t.minute)
+        1 => write!(out, "{:02}/{:02}/{:04}", t.month, t.day, t.year),
+        2 => write!(out, "{:02}/{:02}/{:04}", t.day, t.month, t.year),
+        _ => write!(out, "{:04}-{:02}-{:02}", t.year, t.month, t.day),
     }
 }
 pub(crate) fn month_days(year: u16, month: u8) -> u8 {

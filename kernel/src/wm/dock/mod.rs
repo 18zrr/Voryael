@@ -217,7 +217,7 @@ impl Wm {
     pub(super) fn dock_work(&self) -> Rect {
         self.dock_metrics().layout(self.bar.order, &[255; CAP]).work
     }
-    fn dock_groups(&self) -> [Group; CAP] {
+    pub(super) fn dock_groups(&self) -> [Group; CAP] {
         let mut groups = [Group::default(); CAP];
         let active = self.focused_client();
         for (i, w) in self.windows.iter().enumerate() {
@@ -247,6 +247,19 @@ impl Wm {
         }
         groups
     }
+    pub(super) fn launchers(&self, groups: &[Group; CAP]) -> scene::Launchers {
+        let cfg = self.prefs.dock;
+        let mut running = 0;
+        if cfg.running != 0 {
+            for (i, group) in groups.iter().enumerate() {
+                if group.running() { running |= 1 << i; }
+            }
+        }
+        scene::Launchers {
+            previous: self.bar.order, pins: cfg.pins,
+            available: start_menu::APP_COUNT, running,
+        }
+    }
     /// Drive a bounded dock instance from the compositor clock. No application
     /// lookups, preference writes or window mutations take place during paint.
     pub(super) fn advance_dock(&mut self, x: i32, y: i32, now: u64) {
@@ -262,12 +275,9 @@ impl Wm {
                 .position(|&s| s == notice.source)
                 .is_some_and(|i| self.prefs.shell.muted & (1 << i) != 0);
         let old_order = self.bar.order;
-        let empty = [Group::default(); CAP];
-        let order = old_order.snapshot(
-            pins,
-            start_menu::APP_COUNT,
-            if cfg.running == 0 { &empty } else { &groups },
-        );
+        let dock = self.launchers(&groups);
+        let order = self.plan().filter(|(request, _)| request.dock == dock)
+            .map_or_else(|| dock.order(), |(_, plan)| plan.order);
         let rest = m.layout(order, &[255; CAP]);
         let suppressed = !self.prefs.placement.dock
             || (self.fullscreen.is_some() && cfg.fullscreen != 0)
@@ -381,11 +391,7 @@ impl Wm {
         if let Some(press) = drag {
             let boundary = rest.boundary(pins, x, y);
             pins.insert(press.id, boundary);
-            display = order.snapshot(
-                pins,
-                start_menu::APP_COUNT,
-                if cfg.running == 0 { &empty } else { &groups },
-            );
+            display = scene::Launchers { previous: order, pins, ..dock }.order();
         }
         bar.sample_hover(&sample, can_hover && visible, drag, self.last_pointer);
         let mut next = m.layout(display, &weights);

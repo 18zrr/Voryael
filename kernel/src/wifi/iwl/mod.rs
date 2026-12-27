@@ -9,14 +9,15 @@
 //!
 //! One BSP owner drives the transport from the network poll loop.
 macro_rules! log {
-    ($($arg:tt)*) => { crate::diagnostics::serial_puts(&alloc::format!("{}\n",format_args!($($arg)*))) }
+    ($($arg:tt)*) => { crate::diagnostics::record(format_args!("{}\n",format_args!($($arg)*)), false) }
 }
 mod control;
+mod ownership;
 mod time;
 mod trans;
 use crate::{
     net,
-    pci::device::{Bar, Function},
+    pci::device::{Bar, Function, Identity},
     sync::SpinLock as Mutex,
 };
 use alloc::collections::VecDeque;
@@ -37,15 +38,14 @@ fn param(name: &str) -> Option<&'static str> {
         .split_ascii_whitespace()
         .find_map(|s| s.strip_prefix(name)?.strip_prefix('='))
 }
-use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU8, Ordering};
 use fw::Firmware;
 use mvm::*;
 use trans::{Packet, Trans, TxQueue};
+use triomphe::Arc;
 use wlan::ba::{self, Action, Reorder, Replay, Verdict};
 use wlan::caps::{self, Ac, Mode, Profile, Width};
 use wlan::chan::{self, Band};
@@ -183,15 +183,16 @@ struct Status {
     firmware: String,
     results: Vec<ScanEntry>,
     /// Negotiated mode ("802.11ax 80 MHz 2x2") and last TX rate.
-    link_info: String,
-    rate: String,
+    link_info: caps::Description,
+    rate: caps::Description,
     /// Regulatory domain from the firmware.
     country: String,
     /// Power save as applied ("on", "off"), with the reason.
-    power: String,
+    power: &'static str,
 }
 
 pub struct Iwl {
+    endpoint: Identity,
     mac: [u8; 6],
     mmio: u64,
     link: Mutex<Link>,
@@ -203,8 +204,8 @@ pub struct Iwl {
     power_mode: AtomicU8,
 }
 
-fn prepare(func: Function, bar: Bar, platform: fw::Platform) -> KResult<Driver> {
-    if !bar.contains(0, 0x280c) {
+fn prepare(endpoint: Identity, bar: Bar, platform: fw::Platform) -> KResult<Driver> {
+    if !endpoint.memory_enabled() || !bar.contains(0, 0x280c) {
         return Err(EINVAL);
     }
     let mmio = bar.base() as u64;
@@ -224,7 +225,8 @@ fn prepare(func: Function, bar: Bar, platform: fw::Platform) -> KResult<Driver> 
         t.hw_rev,
         t.hw_rf_id
     );
-    let iwl = Arc::new(Iwl {
+    let iwl = Arc::try_new(Iwl {
+        endpoint,
         mac,
         mmio,
         link: Mutex::new(Link {
@@ -255,19 +257,19 @@ fn prepare(func: Function, bar: Bar, platform: fw::Platform) -> KResult<Driver> 
             message: String::new(),
             firmware: String::new(),
             results: Vec::new(),
-            link_info: String::new(),
-            rate: String::new(),
+            link_info: caps::Description::new(),
+            rate: caps::Description::new(),
             country: String::new(),
-            power: String::new(),
+            power: "",
         }),
         power_mode: AtomicU8::new(PS_OFF),
-    });
+    })
+    .map_err(|_| ENOMEM)?;
     Ok(Driver {
-        func,
+        dma: ownership::Ownership::Stopped,
         enabled: false,
         retry_at: 0,
-        reconnect_at: 0,
-        retries: 0,
+        reconnect: ownership::Reconnect::default(),
         registered: false,
         dev: iwl,
         trans: t,
@@ -308,24 +310,39 @@ fn prepare(func: Function, bar: Bar, platform: fw::Platform) -> KResult<Driver> 
     })
 }
 
-fn mac_str(m: &[u8; 6]) -> String {
-    format!(
-        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        m[0], m[1], m[2], m[3], m[4], m[5]
-    )
+struct Mac<'a>(&'a [u8; 6]);
+impl core::fmt::Display for Mac<'_> {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let m = self.0;
+        write!(
+            out,
+            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            m[0], m[1], m[2], m[3], m[4], m[5]
+        )
+    }
+}
+
+struct Ssid<'a>(&'a [u8]);
+impl core::fmt::Display for Ssid<'_> {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // utf8_chunks has the same replacement boundaries as from_utf8_lossy
+        // without allocating an intermediate string for malformed beacons.
+        for chunk in self.0.utf8_chunks() {
+            for c in chunk.valid().chars() {
+                let hide =
+                    c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}');
+                out.write_char(if hide { '�' } else { c })?;
+            }
+            if !chunk.invalid().is_empty() {
+                out.write_char('�')?;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn ssid_str(s: &[u8]) -> String {
-    String::from_utf8_lossy(s)
-        .chars()
-        .map(|c| {
-            if c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}') {
-                '�'
-            } else {
-                c
-            }
-        })
-        .collect()
+    crate::allocator::try_format(format_args!("{}", Ssid(s))).unwrap_or_default()
 }
 
 impl Iwl {
@@ -335,7 +352,10 @@ impl Iwl {
             return;
         }
         s.phase = p;
-        s.message = msg.into();
+        s.message.clear();
+        if s.message.try_reserve(msg.len()).is_ok() {
+            s.message.push_str(msg);
+        }
         control::changed();
         match p {
             Phase::Connected => crate::notifications::post("Settings", "Wi-Fi associated"),
@@ -344,50 +364,58 @@ impl Iwl {
         }
     }
 
-    fn scan_results_text(&self) -> String {
+    fn scan_results_text(&self, out: &mut dyn core::fmt::Write) -> core::fmt::Result {
         let s = self.status.lock();
-        let mut out = String::new();
-        let mut v: Vec<_> = s.results.iter().collect();
-        v.sort_by_key(|e| -(e.signal as i32));
-        for e in v {
+        for e in ordered(&s.results).ok_or(core::fmt::Error)? {
             let sec = ie::security(e.bss.capability, &e.bss.ies);
-            let _ = writeln!(
+            writeln!(
                 out,
                 "{}\t{}\t{}\t{}\t{}",
-                mac_str(&e.bss.bssid),
+                Mac(&e.bss.bssid),
                 chan_str(e.bss.band, e.bss.channel.unwrap_or(0)),
                 e.signal,
                 sec.name(),
-                ssid_str(&e.bss.ssid)
-            );
+                Ssid(&e.bss.ssid)
+            )?;
         }
-        out
+        Ok(())
     }
 }
 
+fn ordered(entries: &[ScanEntry]) -> Option<impl Iterator<Item = &ScanEntry>> {
+    let mut order = Vec::new();
+    order.try_reserve_exact(entries.len()).ok()?;
+    order.extend(0..entries.len());
+    order.sort_unstable_by_key(|&i| (core::cmp::Reverse(entries[i].signal), i));
+    Some(order.into_iter().map(|i| &entries[i]))
+}
+
 /// Channel for display: "36", or "37/6G" on 6 GHz.
-fn chan_str(band: Band, ch: u8) -> String {
-    if band == Band::B6G {
-        format!("{}/6G", ch)
-    } else {
-        format!("{}", ch)
+fn chan_str(band: Band, ch: u8) -> impl core::fmt::Display {
+    struct Channel(u8, bool);
+    impl core::fmt::Display for Channel {
+        fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            write!(out, "{}{}", self.0, if self.1 { "/6G" } else { "" })
+        }
     }
+    Channel(ch, band == Band::B6G)
 }
 
 impl Iwl {
     fn transmit(&self, eth: &[u8]) -> KResult<()> {
         let mut l = self.link.lock();
-        if !l.connected {
+        if !l.connected || !self.endpoint.memory_mastering() {
             return Err(ENETDOWN);
         }
         let Some((frame, ac)) = l.data_frame(eth) else {
             return Err(EINVAL);
         };
         let encrypt = l.ptk;
-        let (cmd, tb1) = tx_command(&frame, hdr_len(&frame), None, encrypt, false);
+        let (mut cmd, tb1) =
+            tx_command(&frame, hdr_len(&frame), None, encrypt, false).ok_or(ENOMEM)?;
         let mmio = self.mmio;
         let q = l.txq[ac].as_mut().ok_or(ENETDOWN)?;
-        match Trans::tx(q, mmio, &cmd, tb1, frame.len() as u16) {
+        match Trans::tx(q, mmio, &mut cmd, tb1, frame.len() as u16) {
             Ok(()) => Ok(()),
             Err(e) => {
                 l.tx_errors += 1;
@@ -396,58 +424,56 @@ impl Iwl {
         }
     }
 
-    fn status(&self) -> String {
+    fn status(&self, out: &mut dyn core::fmt::Write) -> core::fmt::Result {
         let s = self.status.lock();
-        let mut out = format!("state={}", s.phase.name());
+        write!(out, "state={}", s.phase.name())?;
         if matches!(s.phase, Phase::Connecting | Phase::Connected) {
-            let _ = write!(
+            write!(
                 out,
                 " ssid=\"{}\" bssid={} channel={} signal={}dBm security={}",
-                ssid_str(&s.ssid),
-                mac_str(&s.bssid),
+                Ssid(&s.ssid),
+                Mac(&s.bssid),
                 chan_str(s.band, s.channel),
                 s.signal,
                 s.security
-            );
+            )?;
         }
         if s.phase == Phase::Connected && !s.link_info.is_empty() {
-            let _ = write!(out, " mode=\"{}\"", s.link_info);
+            write!(out, " mode=\"{}\"", s.link_info)?;
             if !s.rate.is_empty() {
-                let _ = write!(out, " rate=\"{}\"", s.rate);
+                write!(out, " rate=\"{}\"", s.rate)?;
             }
         }
         if !s.country.is_empty() {
-            let _ = write!(out, " country={}", s.country);
+            write!(out, " country={}", s.country)?;
         }
         if !s.firmware.is_empty() {
-            let _ = write!(out, " firmware={}", s.firmware);
+            write!(out, " firmware={}", s.firmware)?;
         }
         if !s.power.is_empty() {
-            let _ = write!(out, " power=\"{}\"", s.power);
+            write!(out, " power=\"{}\"", s.power)?;
         }
         if !s.message.is_empty() {
-            let _ = write!(out, " msg=\"{}\"", s.message);
+            write!(out, " msg=\"{}\"", s.message)?;
         }
-        let _ = write!(
+        write!(
             out,
             " irq={} tx_errors={}",
             crate::interrupt::DEVICE_IRQS[2].load(Ordering::Relaxed),
             self.link.lock().tx_errors
-        );
-        out
+        )
     }
 }
 
 struct Driver {
     dev: Arc<Iwl>,
     trans: Trans,
-    fw: Option<Firmware>,
-    family: String,
-    func: Function,
+    fw: Option<Firmware<'static>>,
+    family: &'static str,
+    dma: ownership::Ownership<TxQueue>,
     enabled: bool,
     retry_at: u64,
-    reconnect_at: u64,
-    retries: u8,
+    reconnect: ownership::Reconnect,
     registered: bool,
     sta: Option<Station>,
     channel: u8,
@@ -479,7 +505,7 @@ struct Driver {
     /// Replay counters per TID, independently for each installed key.
     replay: Replay,
     group_replay: [Replay; 4],
-    group_keys: [Option<Zeroizing<Vec<u8>>>; 4],
+    group_keys: [Option<wlan::eapol::Key>; 4],
     /// Regulatory channel flags from MCC_UPDATE (empty: unknown).
     channels: Vec<(Band, u8, u32)>,
     /// STA_HE_CTXT_CMD version (0: HE unsupported by the driver).
@@ -534,7 +560,20 @@ fn now() -> u64 {
 }
 
 impl Driver {
+    /// Once the transport has faulted only the checked retirement path
+    /// may touch the device. Boot commands precede publication of `fw`.
+    fn check_transport(&self) -> KResult<()> {
+        if self.trans.fault {
+            return Err(EIO);
+        }
+        if !self.dma.active() || !self.dev.endpoint.memory_mastering() {
+            return Err(ENETDOWN);
+        }
+        Ok(())
+    }
+
     fn cmd(&mut self, group: u8, id: u8, data: &[u8]) -> KResult<Vec<u8>> {
+        self.check_transport()?;
         let reply = self.trans.send_cmd(group, id, data, 2000)?;
         if group == LEGACY
             && matches!(id, ADD_STA | ADD_STA_KEY)
@@ -548,7 +587,7 @@ impl Driver {
 
     fn boot(&mut self) -> KResult<()> {
         self.dev.set_phase(Phase::Starting, "");
-        let data = fw::runtime(&self.family).ok_or(EINVAL)?;
+        let data = fw::runtime(self.family).ok_or(EINVAL)?;
         let fw = Firmware::parse(data).map_err(|why| {
             log!("[iwlwifi] {why}");
             EINVAL
@@ -584,12 +623,21 @@ impl Driver {
                 0
             }
         };
-        self.dev.status.lock().firmware = format!("{}-72", self.family);
-        if self.trans.rfkill() {
+        self.dev.status.lock().firmware =
+            crate::allocator::try_format(format_args!("{}-72", self.family)).map_err(|_| ENOMEM)?;
+        let endpoint = self.dev.endpoint;
+        if !endpoint.memory_enabled() || self.trans.rfkill() {
             log!("[iwlwifi] RF-kill active");
             return Err(ENETDOWN);
         }
 
+        if !self.trans.prepare_card_hw() || !endpoint.memory_enabled() || !self.dma.start() {
+            log!("[iwlwifi] cannot claim device");
+            return Err(EIO);
+        }
+        endpoint.start().map_err(|_| EIO)?;
+        let mode = endpoint.function.msi(82).unwrap_or("poll");
+        log!("[iwlwifi] {mode}");
         self.trans.start_fw(&fw)?;
         let alive = self
             .trans
@@ -619,9 +667,10 @@ impl Driver {
             }
             self.load_pnvm(sku)?;
         }
-        self.trans.fw_alive();
+        self.trans.fw_alive()?;
 
         // Unified init: NVM access window, then INIT_COMPLETE.
+        self.trans.expect_new(LEGACY, INIT_COMPLETE)?;
         self.cmd(SYSTEM, INIT_EXTENDED_CFG, &2u32.to_le_bytes())?;
         self.cmd(REGULATORY_NVM, NVM_ACCESS_COMPLETE, &0u32.to_le_bytes())?;
         self.trans
@@ -632,8 +681,8 @@ impl Driver {
 
         // The module's own antennas (Linux iwl_get_nvm): a laptop module
         // may have fewer than the firmware allows.
-        match self.cmd(REGULATORY_NVM, NVM_GET_INFO, &0u32.to_le_bytes()) {
-            Ok(r) if r.len() == 28 + 4 * 110 => {
+        match self.cmd(REGULATORY_NVM, NVM_GET_INFO, &0u32.to_le_bytes())? {
+            r if r.len() == 28 + 4 * 110 => {
                 let le = |o: usize| u32::from_le_bytes(r[o..o + 4].try_into().unwrap());
                 self.nvm_sku = le(8);
                 if le(0) & 1 != 0
@@ -659,11 +708,7 @@ impl Driver {
         // Firmware debug assertions off, as Linux does once the firmware
         // runs (iwl_fw_disable_dbg_asserts): otherwise some builds stop on
         // conditions that are not errors.
-        let _ = self.cmd(
-            LONG,
-            LDBG_CONFIG,
-            Cmd::new().u32(0x2B).u32(0x0001_0001).0.as_slice(),
-        );
+        self.cmd(LONG, LDBG_CONFIG, &[0x2b, 0, 0, 0, 1, 0, 1, 0])?;
 
         let (tx_ant, rx_ant) = self.antennas;
         if tx_ant == 0 || rx_ant == 0 {
@@ -683,61 +728,48 @@ impl Driver {
         )?;
         self.cmd(LEGACY, POWER_TABLE, &device_power(false))?;
         if fw.has_capa(1) {
-            let mcc = Cmd::new()
-                .u16(0x5A5A)
-                .u8(0x10)
-                .u8(0)
-                .u32(0)
-                .zeros(20)
-                .done();
-            match self.cmd(LEGACY, MCC_UPDATE, &mcc) {
-                Ok(r) => {
-                    match parse_mcc_response(&r, fw.notif_version(LONG, MCC_UPDATE).ok_or(EINVAL)?)
-                    {
-                        Some((mcc, chans, he)) => {
-                            if !he {
-                                self.nvm_sku &= !16
+            let mut mcc = [0; 28];
+            mcc[..3].copy_from_slice(&[0x5a, 0x5a, 0x10]);
+            let r = self.cmd(LEGACY, MCC_UPDATE, &mcc)?;
+            match parse_mcc_response(&r, fw.notif_version(LONG, MCC_UPDATE).ok_or(EINVAL)?) {
+                Some((mcc, mut valid, he)) => {
+                    if !he {
+                        self.nvm_sku &= !16
+                    }
+                    valid.retain(|&(b, _, f)| {
+                        f & NVM_CHANNEL_VALID != 0
+                            && match b {
+                                Band::B2G => self.nvm_sku & 1 != 0,
+                                Band::B5G => self.nvm_sku & 2 != 0,
+                                Band::B6G => {
+                                    self.nvm_sku & 0x12 == 0x12 && self.family != "so-a0-hr-b0"
+                                }
                             }
-                            let valid: Vec<(Band, u8, u32)> = chans
-                                .into_iter()
-                                .filter(|&(b, _, f)| {
-                                    f & NVM_CHANNEL_VALID != 0
-                                        && match b {
-                                            Band::B2G => self.nvm_sku & 1 != 0,
-                                            Band::B5G => self.nvm_sku & 2 != 0,
-                                            Band::B6G => {
-                                                self.nvm_sku & 0x12 == 0x12
-                                                    && self.family != "so-a0-hr-b0"
-                                            }
-                                        }
-                                })
-                                .collect();
-                            let country = String::from_utf8_lossy(&mcc).into_owned();
-                            log!(
-                                "[iwlwifi] regulatory domain {}: {} channels ({} passive-only)",
-                                country,
-                                valid.len(),
-                                valid
-                                    .iter()
-                                    .filter(|(_, _, f)| f & NVM_CHANNEL_ACTIVE == 0)
-                                    .count()
-                            );
-                            let n6 = valid.iter().filter(|c| c.0 == Band::B6G).count();
-                            if n6 > 0 {
-                                log!("[iwlwifi] 6 GHz: {} channels allowed", n6);
-                            }
-                            self.dev.status.lock().country = country;
-                            if !valid.is_empty() {
-                                self.channels = valid;
-                            }
-                        }
-                        None => log!(
-                            "[iwlwifi] unrecognised MCC_UPDATE response ({} bytes)",
-                            r.len()
-                        ),
+                    });
+                    let country = crate::allocator::try_format(format_args!("{}", Ssid(&mcc)))
+                        .map_err(|_| ENOMEM)?;
+                    log!(
+                        "[iwlwifi] regulatory domain {}: {} channels ({} passive-only)",
+                        country,
+                        valid.len(),
+                        valid
+                            .iter()
+                            .filter(|(_, _, f)| f & NVM_CHANNEL_ACTIVE == 0)
+                            .count()
+                    );
+                    let n6 = valid.iter().filter(|c| c.0 == Band::B6G).count();
+                    if n6 > 0 {
+                        log!("[iwlwifi] 6 GHz: {} channels allowed", n6);
+                    }
+                    self.dev.status.lock().country = country;
+                    if !valid.is_empty() {
+                        self.channels = valid;
                     }
                 }
-                Err(_) => return Err(EIO),
+                None => log!(
+                    "[iwlwifi] unrecognised MCC_UPDATE response ({} bytes)",
+                    r.len()
+                ),
             }
         }
         let Some(&(band, channel, _)) = self
@@ -768,13 +800,14 @@ impl Driver {
     }
 
     fn load_pnvm(&mut self, sku: [u32; 3]) -> KResult<()> {
-        let data = fw::pnvm(&self.family).ok_or(EINVAL)?;
+        let data = fw::pnvm(self.family).ok_or(EINVAL)?;
         let mac_type = ((self.trans.hw_rev & 0xFFF0) >> 4) as u16;
         let rf = ((self.trans.hw_rf_id & 0x0FF_F000) >> 12) as u16;
         let Some((ver, payload)) = fw::pnvm_payload(&data, sku, mac_type, rf) else {
             log!("[iwlwifi] no PNVM for SKU");
             return Err(EINVAL);
         };
+        self.trans.expect_new(REGULATORY_NVM, PNVM_INIT_COMPLETE)?;
         self.trans.load_pnvm(&payload)?;
         let response = self
             .trans
@@ -792,7 +825,7 @@ impl Driver {
         bssid: [u8; 6],
         assoc: Option<(u16, u16, u8)>,
         qos: bool,
-    ) -> Vec<u8> {
+    ) -> Command {
         let (short_slot, short_pre) = self
             .sta
             .as_ref()
@@ -864,6 +897,7 @@ impl Driver {
 
     /// One round of work: interrupts, received packets, requests, timers.
     fn service(&mut self) -> KResult<()> {
+        self.check_transport()?;
         {
             let ints = self.trans.ack_interrupts();
             if ints & (trans::INT_SW_ERR | trans::INT_HW_ERR) != 0 {
@@ -887,50 +921,54 @@ impl Driver {
         if self.trans.fault {
             return Err(EIO);
         }
+        // A pending user operation takes precedence over completions from
+        // the previous association. RX transport errors were checked above.
+        let Requests {
+            scan,
+            connect,
+            disconnect,
+            power,
+        } = core::mem::take(&mut *self.dev.req.lock());
+        if disconnect {
+            self.want = None;
+            self.reconnect = Default::default();
+            self.scan_for_connect = false;
+            if self.scanning {
+                if !self.halt() {
+                    return Err(EIO);
+                }
+                self.dev.set_phase(Phase::Idle, "disconnected by user");
+                return Ok(());
+            }
+            self.disconnect("disconnected by user")?;
+            self.dev.set_phase(Phase::Idle, "disconnected by user");
+            return Ok(());
+        }
+        if let Some(w) = connect {
+            // Replace the intent first. Recovery must never reconnect to
+            // the old network after an explicit switch, including on error.
+            self.want = Some(w);
+            self.reconnect.explicit(now());
+            self.disconnect("switching networks")?;
+            if self.fw.is_none() {
+                // A bound station was retired. Reboot before scanning; an
+                // explicit request does not consume an automatic retry.
+                self.dev.set_phase(Phase::Starting, "");
+                return Ok(());
+            }
+        }
         self.drain()?;
         if self.fw.is_none() {
             return Ok(());
         }
-
-        let (scan, connect, disconnect, power) = {
-            let mut r = self.dev.req.lock();
-            (
-                core::mem::take(&mut r.scan),
-                r.connect.take(),
-                core::mem::take(&mut r.disconnect),
-                core::mem::take(&mut r.power),
-            )
-        };
         if power {
             self.power_tick()?;
         }
-        if disconnect {
-            self.want = None;
-            self.reconnect_at = 0;
-            self.scan_for_connect = false;
-            if self.scanning {
-                self.halt();
-                return Ok(());
-            }
-            self.disconnect("disconnected by user");
-            self.dev.set_phase(Phase::Idle, "disconnected by user");
-        }
-        if let Some(w) = connect {
-            self.disconnect("switching networks");
-            self.want = Some(w);
-            self.retries = 0;
-            self.reconnect_at = 0;
-            self.start_scan(true)?;
-        }
-        if scan && !self.scanning {
-            self.start_scan(false)?;
-        }
-
         let t = now();
-        if !self.scanning && self.reconnect_at != 0 && t >= self.reconnect_at && self.want.is_some()
-        {
-            self.reconnect_at = 0;
+        if !self.scanning && self.want.is_some() && self.reconnect.take_due(t) {
             self.start_scan(true)?;
+        } else if scan && !self.scanning {
+            self.start_scan(false)?;
         }
         if t.saturating_sub(self.last_tick) >= 100 {
             self.last_tick = t;
@@ -939,20 +977,19 @@ impl Driver {
                 return Err(ETIMEDOUT);
             }
             self.power_tick()?;
-            if self.scanning && t - self.scan_started > SCAN_TIMEOUT_MS {
+            if self.scanning && t.saturating_sub(self.scan_started) > SCAN_TIMEOUT_MS {
                 log!("[iwlwifi] scan timed out");
-                let _ = self.cmd(
-                    LEGACY,
-                    SCAN_ABORT_UMAC,
-                    Cmd::new().u32(0).u32(0).0.as_slice(),
-                );
+                self.cmd(LEGACY, SCAN_ABORT_UMAC, &[0; 8])?;
                 return Err(ETIMEDOUT);
             }
             if let Some(s) = self.sta.as_mut() {
                 let out = s.tick(t);
                 self.outputs(out)?;
             }
-            self.tx_ba_tick(t);
+            if self.fw.is_none() {
+                return Ok(());
+            }
+            self.tx_ba_tick(t)?;
             self.expire_results();
         }
         Ok(())
@@ -964,13 +1001,16 @@ impl Driver {
                 break;
             };
             self.packet(p)?;
+            if self.fw.is_none() {
+                break;
+            }
         }
         Ok(())
     }
 
     fn packet(&mut self, p: Packet) -> KResult<()> {
         match (p.group, p.cmd) {
-            (0 | 1, RX_MPDU) => self.rx_mpdu(&p.data)?,
+            (0 | 1, RX_MPDU) => self.rx_mpdu(p.data)?,
             (0 | 1, TX_CMD) => self.tx_status(&p),
             (0 | 1, BA_NOTIF) => self.ba_notif(&p.data),
             (0 | 1, FRAME_RELEASE) if p.data.len() >= 4 => {
@@ -1002,14 +1042,10 @@ impl Driver {
                     .get(8..12)
                     .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
                 if missed >= 16 && self.sta.is_some() {
-                    self.disconnect("lost the access point (missed beacons)");
+                    self.disconnect("lost the access point (missed beacons)")?;
                     self.dev.set_phase(Phase::Failed, "Access point lost");
                     self.reconnect_later();
                 }
-            }
-            (0, REPLY_ERROR) => {
-                log!("[iwlwifi] firmware reported a command error");
-                return Err(EIO);
             }
             _ => {}
         }
@@ -1066,7 +1102,7 @@ impl Driver {
         }
     }
 
-    fn rx_mpdu(&mut self, d: &[u8]) -> KResult<()> {
+    fn rx_mpdu(&mut self, mut d: Vec<u8>) -> KResult<()> {
         // iwl_rx_mpdu_desc (v3, 64 bytes): mpdu_len 0, mac_flags1 2,
         // mac_flags2 3, amsdu_info 4, status 12, reorder_data 16,
         // energy 40/41, channel 42.
@@ -1089,7 +1125,7 @@ impl Driver {
             .filter(|&e| e != 0)
             .min()
             .map_or(-100, |e| -(e as i32));
-        let Some((band, channel)) = rx_channel(d) else {
+        let Some((band, channel)) = rx_channel(&d) else {
             return Ok(());
         };
         if !self
@@ -1102,7 +1138,11 @@ impl Driver {
         if mpdu_len < 24 || mpdu_len > d.len() - DESC {
             return Ok(());
         }
-        let mut f = d[DESC..DESC + mpdu_len].to_vec();
+        // The transport already owns this copy. Keep its allocation for
+        // reordering and delivery instead of allocating a second packet.
+        d.copy_within(DESC..DESC + mpdu_len, 0);
+        d.truncate(mpdu_len);
+        let mut f = d;
         let mut len = f.len();
         let hdrlen = hdr_len(&f);
         let sec = status & (7 << 8);
@@ -1215,6 +1255,9 @@ impl Driver {
                         Verdict::Held(v) => {
                             for fr in v {
                                 self.deliver(fr)?;
+                                if self.sta.is_none() {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1234,6 +1277,9 @@ impl Driver {
         };
         for fr in b.reorder.release(nssn) {
             self.deliver(fr)?;
+            if self.sta.is_none() {
+                break;
+            }
         }
         Ok(())
     }
@@ -1296,11 +1342,15 @@ impl Driver {
                         e.signal = signal;
                         e.seen = t;
                     }
-                    None if !full => st.results.push(ScanEntry {
-                        bss,
-                        signal,
-                        seen: t,
-                    }),
+                    None if !full => {
+                        if st.results.try_reserve(1).is_ok() {
+                            st.results.push(ScanEntry {
+                                bss,
+                                signal,
+                                seen: t,
+                            });
+                        }
+                    }
                     None => {}
                 }
             }
@@ -1320,12 +1370,12 @@ impl Driver {
         };
         let bssid = sta.bss.bssid;
         let secured = sta.security == Security::Open || was_protected;
-        let frames = if wlan::frame::is_amsdu(f) {
-            wlan::frame::amsdu_to_ethernet(f)
+        let (frames, single) = if wlan::frame::is_amsdu(f) {
+            (wlan::frame::amsdu_to_ethernet(f), None)
         } else {
-            wlan::frame::ethernet_from_data(f).into_iter().collect()
+            (Vec::new(), wlan::frame::ethernet_from_data(f))
         };
-        for eth in frames {
+        for eth in frames.into_iter().chain(single) {
             if eth.len() < 14 || (eth[0] & 1 == 0 && eth[..6] != self.dev.mac) {
                 continue;
             }
@@ -1338,12 +1388,18 @@ impl Driver {
                 if let Some(s) = self.sta.as_mut() {
                     let out = s.rx_eapol(&eth[14..], now());
                     self.outputs(out)?;
+                    if self.sta.is_none() {
+                        break;
+                    }
                 }
                 continue;
             }
             if self.dev.link.lock().connected && secured {
                 let mut queue = self.dev.rxq.lock();
-                if queue.len() < 128 && (14..=1514).contains(&eth.len()) {
+                if queue.len() < 128
+                    && (14..=1514).contains(&eth.len())
+                    && queue.try_reserve(1).is_ok()
+                {
                     queue.push_back(eth)
                 }
             }
@@ -1365,6 +1421,9 @@ impl Driver {
                 }
                 let tid = params.tid;
                 self.stop_rx_ba(tid)?;
+                if self.sta.is_none() {
+                    return Ok(());
+                }
                 // Bound host reordering memory across all eight TIDs, even
                 // when a peer negotiates HE with maximum-length MPDUs.
                 let max = 64;
@@ -1378,23 +1437,21 @@ impl Driver {
                     && self.link.as_ref().is_some_and(|l| l.mode >= Mode::Ht);
                 let mut status = ba::STATUS_DECLINED;
                 if usable {
+                    self.rx_ba.try_reserve(1).map_err(|_| ENOMEM)?;
+                    let reorder = Reorder::try_new(ssn, win).ok_or(ENOMEM)?;
                     let (got, st) = self.alloc_rx_ba(tid, ssn, win)?;
                     match got {
                         Some(baid) => {
                             if baid == INVALID_BAID || self.rx_ba.iter().any(|b| b.baid == baid) {
                                 return Err(EIO);
                             }
-                            self.rx_ba.push(RxBa {
-                                tid,
-                                baid,
-                                reorder: Reorder::new(ssn, win),
-                            });
+                            self.rx_ba.push(RxBa { tid, baid, reorder });
                             status = ba::STATUS_SUCCESS;
                         }
                         None => {
                             log!("[iwlwifi] RX block ack for TID {} refused ({:#x})", tid, st);
                             if self.baid_ver == 0 && st & 0xFF == 1 {
-                                let _ = self.cmd(LEGACY, ADD_STA, &add_sta_rx_ba(false, tid, 0, 0));
+                                self.cmd(LEGACY, ADD_STA, &add_sta_rx_ba(false, tid, 0, 0))?;
                             }
                         }
                     }
@@ -1413,7 +1470,7 @@ impl Driver {
                         },
                     },
                     timeout,
-                });
+                })?;
             }
             Action::AddbaResponse {
                 token,
@@ -1438,7 +1495,7 @@ impl Driver {
                             tid: tid as u8,
                             initiator: true,
                             reason: ba::REASON_END_BA,
-                        });
+                        })?;
                     }
                     self.tx_ba[tid] = TxBa::Refused {
                         until: now() + 60_000,
@@ -1484,43 +1541,32 @@ impl Driver {
         let mut b = self.rx_ba.remove(i);
         for fr in b.reorder.flush() {
             self.deliver(fr)?;
+            if self.sta.is_none() {
+                return Ok(());
+            }
         }
         if self.sta_added {
             if self.baid_ver > 0 {
                 let c = rx_baid_remove(self.baid_ver, b.baid, tid);
-                let _ = self.cmd(DATA_PATH, RX_BAID_ALLOCATION_CONFIG, &c);
+                self.cmd(DATA_PATH, RX_BAID_ALLOCATION_CONFIG, &c)?;
             } else {
-                let _ = self.cmd(LEGACY, ADD_STA, &add_sta_rx_ba(false, tid, 0, 0));
+                self.cmd(LEGACY, ADD_STA, &add_sta_rx_ba(false, tid, 0, 0))?;
             }
         }
         Ok(())
     }
 
     /// Ask the firmware for a receive BA session: RX_BAID_ALLOCATION_CONFIG
-    /// when the firmware has it, ADD_STA otherwise (and as a fallback if
-    /// the new command is rejected). Returns the BAID and the raw status.
+    /// when the firmware has it, ADD_STA otherwise. Transport failure
+    /// leaves command ownership uncertain and requires a reset.
     fn alloc_rx_ba(&mut self, tid: u8, ssn: u16, win: u16) -> KResult<(Option<u8>, u32)> {
         if self.baid_ver > 0 {
-            match self.cmd(
+            let reply = self.cmd(
                 DATA_PATH,
                 RX_BAID_ALLOCATION_CONFIG,
                 &rx_baid_alloc(tid, ssn, win),
-            ) {
-                Ok(r) => {
-                    if let Some(b) = rx_baid_resp(&r) {
-                        return Ok((Some(b), 0));
-                    }
-                    log!("[iwlwifi] BAID allocation refused");
-                    return Ok((None, 0));
-                }
-                Err(e) => {
-                    log!(
-                        "[iwlwifi] RX_BAID_ALLOCATION_CONFIG failed ({:?}); using ADD_STA",
-                        e
-                    );
-                    self.baid_ver = 0;
-                }
-            }
+            )?;
+            return Ok((rx_baid_resp(&reply), 0));
         }
         let r = self.cmd(LEGACY, ADD_STA, &add_sta_rx_ba(true, tid, ssn, win))?;
         let st = r
@@ -1530,14 +1576,14 @@ impl Driver {
     }
 
     /// Start TX block-ack sessions on busy TIDs; expire stale requests.
-    fn tx_ba_tick(&mut self, t: u64) {
+    fn tx_ba_tick(&mut self, t: u64) -> KResult<()> {
         let (connected, qos, frames) = {
             let l = self.dev.link.lock();
             (l.connected, l.qos, l.tid_frames)
         };
         let ht = self.link.as_ref().is_some_and(|l| l.mode >= Mode::Ht);
         if !self.agg || !connected || !qos || !ht {
-            return;
+            return Ok(());
         }
         let he = self.link.as_ref().is_some_and(|l| l.mode == Mode::He);
         for ac in Ac::ALL {
@@ -1557,7 +1603,7 @@ impl Driver {
                         },
                         timeout: 0,
                         ssn,
-                    });
+                    })?;
                     self.tx_ba[tid] = TxBa::Pending { token, since: t };
                 }
                 TxBa::Pending { since, .. } if t - since > 1000 => {
@@ -1570,6 +1616,7 @@ impl Driver {
                 _ => {}
             }
         }
+        Ok(())
     }
 
     /// Forget the link parameters and block-ack sessions.
@@ -1587,20 +1634,20 @@ impl Driver {
     }
 
     fn start_scan(&mut self, for_connect: bool) -> KResult<()> {
-        if self.trans.rfkill() {
+        self.check_transport()?;
+        if self.fw.is_none() || self.trans.rfkill() {
             return Err(ENETDOWN);
         }
-        if self.fw.is_none() {
-            return Ok(());
-        }
         let connected = self.dev.status.lock().phase == Phase::Connected;
-        let mut chans: Vec<_> = self
-            .channels
-            .iter()
-            .filter(|(b, _, flags)| *b != Band::B6G && active_channel(*b, *flags))
-            .map(|&(b, c, _)| (b, c))
-            .take(67)
-            .collect();
+        let mut chans = Vec::new();
+        chans.try_reserve_exact(67).map_err(|_| ENOMEM)?;
+        chans.extend(
+            self.channels
+                .iter()
+                .filter(|(b, _, flags)| *b != Band::B6G && active_channel(*b, *flags))
+                .map(|&(b, c, _)| (b, c))
+                .take(67),
+        );
         // 6 GHz: the preferred scanning channels plus channels that
         // 2.4/5 GHz APs reported in Reduced Neighbor Reports, probing for
         // the reported BSSIDs and short SSIDs.
@@ -1611,14 +1658,19 @@ impl Driver {
             && self.channels.iter().any(|c| c.0 == Band::B6G)
             && !matches!(param("iwlwifi.6ghz").as_deref(), Some("0" | "off"));
         if six_ok {
-            let reported: Vec<chan::Neighbor> = {
+            bssids6.try_reserve_exact(16).map_err(|_| ENOMEM)?;
+            shorts6.try_reserve_exact(8).map_err(|_| ENOMEM)?;
+            let mut reported = Vec::new();
+            reported.try_reserve_exact(256).map_err(|_| ENOMEM)?;
+            {
                 let st = self.dev.status.lock();
-                st.results
-                    .iter()
-                    .flat_map(|e| chan::neighbors(&e.bss.ies))
-                    .take(256)
-                    .collect()
-            };
+                for e in &st.results {
+                    chan::append_neighbors(&e.bss.ies, &mut reported, 256);
+                    if reported.len() == 256 {
+                        break;
+                    }
+                }
+            }
             let allowed = |c: u8| {
                 self.channels
                     .iter()
@@ -1646,18 +1698,15 @@ impl Driver {
             return Err(EINVAL);
         }
         let ssid = if for_connect {
-            self.want
-                .as_ref()
-                .map(|w| w.ssid.clone())
-                .unwrap_or_default()
+            self.want.as_ref().ok_or(EINVAL)?.ssid.as_slice()
         } else {
-            Vec::new()
+            &[]
         };
         let caps6 = caps::probe_elements_6g(&p);
         let req = scan_request(
             self.dev.mac,
             &chans,
-            &ssid,
+            ssid,
             connected,
             &caps::probe_elements(&p, true),
             &caps::probe_elements(&p, false),
@@ -1666,7 +1715,9 @@ impl Driver {
                 short_ssids: &shorts6,
                 caps: if six_ok { &caps6 } else { &[] },
             },
-        );
+        )
+        .ok_or(ENOMEM)?;
+        self.trans.expect_new(LEGACY, SCAN_COMPLETE_UMAC)?;
         self.cmd(LEGACY, SCAN_REQ_UMAC, &req)?;
         self.scanning = true;
         self.dev.status.lock().results.clear();
@@ -1705,9 +1756,8 @@ impl Driver {
     }
 
     fn reconnect_later(&mut self) {
-        if self.want.is_some() && self.retries < 5 {
-            self.reconnect_at = now() + (1000 << self.retries);
-            self.retries += 1;
+        if self.want.is_some() {
+            self.reconnect.later(now());
         }
     }
 
@@ -1717,7 +1767,7 @@ impl Driver {
             ssid,
             pass,
             security: required,
-        }) = self.want.clone()
+        }) = self.want.as_ref()
         else {
             return Ok(());
         };
@@ -1726,15 +1776,15 @@ impl Driver {
             st.results
                 .iter()
                 .filter(|e| {
-                    e.bss.ssid == ssid
+                    &e.bss.ssid == ssid
                         && e.bss.channel.is_some_and(|ch| {
                             e.bss.band != Band::B6G
-                                || (required == Security::Wpa3Sae
+                                || (*required == Security::Wpa3Sae
                                     && self.profile.max_mode == Mode::He
                                     && caps::vlp_6ghz_ap(&e.bss.ies, ch))
                         })
                         && e.seen >= self.scan_started
-                        && ie::security(e.bss.capability, &e.bss.ies) == required
+                        && ie::security(e.bss.capability, &e.bss.ies) == *required
                 })
                 .max_by_key(|e| {
                     // Prefer the wider, less crowded bands a little.
@@ -1745,17 +1795,18 @@ impl Driver {
                             Band::B6G => 12,
                         }
                 })
-                .cloned()
+                .map(|e| e.bss.try_copy().map(|bss| (bss, e.signal)).ok_or(ENOMEM))
+                .transpose()?
         };
-        let Some(best) = best else {
+        let Some((bss, signal)) = best else {
             self.dev.set_phase(
                 Phase::Failed,
-                &format!("network \"{}\" not found", ssid_str(&ssid)),
+                &crate::allocator::try_format(format_args!("network \"{}\" not found", Ssid(ssid)))
+                    .map_err(|_| ENOMEM)?,
             );
             self.reconnect_later();
             return Ok(());
         };
-        let bss = best.bss.clone();
         let channel = bss.channel.unwrap_or(1);
         let band = bss.band;
         if !self
@@ -1765,10 +1816,11 @@ impl Driver {
         {
             self.dev.set_phase(
                 Phase::Failed,
-                &format!(
+                &crate::allocator::try_format(format_args!(
                     "channel {} is not allowed in this regulatory domain",
                     chan_str(band, channel)
-                ),
+                ))
+                .map_err(|_| ENOMEM)?,
             );
             return Ok(());
         }
@@ -1778,7 +1830,11 @@ impl Driver {
         {
             self.dev.set_phase(
                 Phase::Failed,
-                &format!("{} networks are not supported", security.name()),
+                &crate::allocator::try_format(format_args!(
+                    "{} networks are not supported",
+                    security.name()
+                ))
+                .map_err(|_| ENOMEM)?,
             );
             return Ok(());
         }
@@ -1786,21 +1842,24 @@ impl Driver {
             "[iwlwifi] joining channel {} ({}, {} dBm)",
             chan_str(band, channel),
             security.name(),
-            best.signal
+            signal
         );
         {
             let mut st = self.dev.status.lock();
             st.phase = Phase::Connecting;
-            st.ssid = ssid.clone();
+            st.ssid.clear();
+            st.ssid.try_reserve_exact(ssid.len()).map_err(|_| ENOMEM)?;
+            st.ssid.extend_from_slice(ssid);
             st.bssid = bss.bssid;
             st.channel = channel;
             st.band = band;
-            st.signal = best.signal;
+            st.signal = signal;
             st.security = security.name();
             st.message.clear();
         }
         let mut rng = random_stream()?;
-        let (sta, out) = match Station::connect(self.dev.mac, bss.clone(), &pass, now(), &mut rng) {
+        let bssid = bss.bssid;
+        let (sta, out) = match Station::connect(self.dev.mac, bss, pass, now(), &mut rng) {
             Ok(x) => x,
             Err(e) => {
                 self.dev.set_phase(Phase::Failed, e);
@@ -1810,7 +1869,7 @@ impl Driver {
         let mut sta = sta;
         self.pmf = sta.pmf();
         sta.profile = self.profile();
-        let mut link = caps::negotiate_band(&sta.profile, &bss.ies, band, channel);
+        let mut link = caps::negotiate_band(&sta.profile, &sta.bss.ies, band, channel);
         if !permitted_width(
             &self.channels,
             band,
@@ -1820,7 +1879,7 @@ impl Driver {
         ) {
             sta.profile.max_width = Width::W20;
             self.profile = sta.profile;
-            link = caps::negotiate_band(&sta.profile, &bss.ies, band, channel);
+            link = caps::negotiate_band(&sta.profile, &sta.bss.ies, band, channel);
         }
         if !permitted_width(
             &self.channels,
@@ -1858,7 +1917,6 @@ impl Driver {
         }
         self.sta = Some(sta);
         self.link = Some(link);
-        let bssid = bss.bssid;
         self.cmd(
             LEGACY,
             MAC_CONTEXT,
@@ -1874,6 +1932,7 @@ impl Driver {
             l.seq = [0; 9];
             l.tid_frames = [0; 8];
         }
+        self.trans.expect_new(MAC_CONF, SESSION_PROTECTION_NOTIF)?;
         self.cmd(
             MAC_CONF,
             SESSION_PROTECTION,
@@ -1890,6 +1949,10 @@ impl Driver {
     }
 
     fn add_station(&mut self, bssid: [u8; 6]) -> KResult<()> {
+        // Never overwrite an earlier station's live queues.
+        if self.dev.link.lock().queues().next().is_some() {
+            return Err(EIO);
+        }
         self.tid_disable = 0xFFFF;
         let legacy = sta_flags(&caps::negotiate(&Profile::LEGACY, &[], self.channel), 1);
         self.cmd(
@@ -1915,25 +1978,23 @@ impl Driver {
     }
 
     fn alloc_queue(&mut self, tid: u8, size: usize) -> KResult<TxQueue> {
-        let mut q = TxQueue::new(size, TX_SLOT).ok_or(ENOMEM)?;
-        let result = self.cmd(
-            LEGACY,
-            SCD_QUEUE_CFG,
-            &tx_queue_cfg(AP_STA_ID, tid, q.cb_size(), q.bc_phys(), q.tfd_phys()),
-        );
-        let Ok(r) = result else {
-            self.halt();
+        let q = TxQueue::new(size, TX_SLOT).ok_or(ENOMEM)?;
+        let cfg = tx_queue_cfg(AP_STA_ID, tid, q.cb_size(), q.bc_phys(), q.tfd_phys());
+        // Leave the queue with the owner on *every* error. The caller
+        // propagates to recover(), which fences the device exactly once.
+        if !self.dma.stage(q) {
             return Err(EIO);
-        };
+        }
+        let r = self.cmd(LEGACY, SCD_QUEUE_CFG, &cfg)?;
         if r.len() != 8 || r[2..4] != [0; 2] {
-            self.halt();
             return Err(EIO);
         }
-        q.id = u16::from_le_bytes([r[0], r[1]]);
-        if !(1..512).contains(&q.id) || self.dev.link.lock().queues().any(|old| old.id == q.id) {
-            self.halt();
+        let id = u16::from_le_bytes([r[0], r[1]]);
+        if !(1..512).contains(&id) || self.dev.link.lock().queues().any(|old| old.id == id) {
             return Err(EIO);
         }
+        let mut q = self.dma.accept().ok_or(EIO)?;
+        q.id = id;
         q.set_start(u16::from_le_bytes([r[4], r[5]]) as u32);
         Ok(q)
     }
@@ -1941,32 +2002,37 @@ impl Driver {
     /// Send a management frame through the AP station's management queue.
     /// `protect`: encrypt it (robust action frames with PMF).
     fn send_mgmt(&mut self, f: &[u8], protect: bool) -> KResult<()> {
+        self.check_transport()?;
+        if f.len() < 24 || f.len() > TX_SLOT - 32 {
+            return Err(EMSGSIZE);
+        }
         let mut l = self.dev.link.lock();
         let rate = basic_rate(l.band_5g, l.tx_ant, l.rate_v2);
-        let mut f = f.to_vec();
-        wlan::frame::set_seq(&mut f, l.mgmt_seq);
-        l.mgmt_seq = ba::sn_inc(l.mgmt_seq);
         let encrypt = protect && l.ptk;
+        let (mut cmd, tb1) = tx_command(f, 24, Some(rate), encrypt, true).ok_or(ENOMEM)?;
+        // The header ends at TB1 with no padding for a 24-byte management frame.
+        let header = &mut cmd[tb1 - 24..tb1];
+        wlan::frame::set_seq(header, l.mgmt_seq);
+        l.mgmt_seq = ba::sn_inc(l.mgmt_seq);
         if encrypt {
-            f[1] |= 0x40;
+            header[1] |= 0x40;
         }
-        let (cmd, tb1) = tx_command(&f, 24, Some(rate), encrypt, true);
         let q = l.mgmt_q.as_mut().ok_or(ENETDOWN)?;
-        Trans::tx(q, self.dev.mmio, &cmd, tb1, f.len() as u16)
+        Trans::tx(q, self.dev.mmio, &mut cmd, tb1, f.len() as u16)
     }
 
     /// Send a Block Ack action frame to the AP.
-    fn send_action(&mut self, a: Action) {
+    fn send_action(&mut self, a: Action) -> KResult<()> {
         let bssid = self.dev.link.lock().bssid;
         let f = a.frame(self.dev.mac, bssid);
-        if let Err(e) = self.send_mgmt(&f, self.pmf) {
-            log!("[iwlwifi] action frame TX failed: {}", e);
-        }
+        self.send_mgmt(&f, self.pmf)
     }
 
     fn send_eapol(&mut self, body: &[u8]) -> KResult<()> {
+        self.check_transport()?;
         let mut l = self.dev.link.lock();
-        let mut eth = Vec::with_capacity(14 + body.len());
+        let mut eth = Vec::new();
+        eth.try_reserve_exact(14 + body.len()).map_err(|_| ENOMEM)?;
         eth.extend_from_slice(&l.bssid);
         eth.extend_from_slice(&self.dev.mac);
         eth.extend_from_slice(&[0x88, 0x8E]);
@@ -1974,12 +2040,13 @@ impl Driver {
         let (frame, ac) = l.data_frame(&eth).ok_or(EINVAL)?;
         let rate = basic_rate(l.band_5g, l.tx_ant, l.rate_v2);
         let encrypt = l.ptk;
-        let (cmd, tb1) = tx_command(&frame, hdr_len(&frame), Some(rate), encrypt, true);
+        let (mut cmd, tb1) =
+            tx_command(&frame, hdr_len(&frame), Some(rate), encrypt, true).ok_or(ENOMEM)?;
         let q = l.txq[ac].as_mut().ok_or(ENETDOWN)?;
-        Trans::tx(q, self.dev.mmio, &cmd, tb1, frame.len() as u16)
+        Trans::tx(q, self.dev.mmio, &mut cmd, tb1, frame.len() as u16)
     }
 
-    fn outputs(&mut self, out: Vec<Output>) -> KResult<()> {
+    fn outputs(&mut self, out: wlan::sta::Outputs) -> KResult<()> {
         for o in out {
             match o {
                 Output::TxMgmt(f) => {
@@ -1990,7 +2057,6 @@ impl Driver {
                 }
                 Output::Associated { aid, qos, ies } => self.associated(aid, qos, &ies)?,
                 Output::InstallPairwise { cipher, key } => {
-                    let key = Zeroizing::new(key);
                     if key.len() != cipher.key_len() {
                         return Err(EINVAL);
                     }
@@ -2009,7 +2075,6 @@ impl Driver {
                     key,
                     rsc,
                 } => {
-                    let key = Zeroizing::new(key);
                     if idx > 3 || key.len() != cipher.key_len() {
                         return Err(EINVAL);
                     }
@@ -2044,7 +2109,6 @@ impl Driver {
                     self.group_replay[idx as usize] = Replay::new(start);
                 }
                 Output::InstallIgtk { idx, key, ipn } => {
-                    let key = Zeroizing::new(key);
                     if key.len() != 16 || !matches!(idx, 4 | 5) {
                         return Err(EINVAL);
                     }
@@ -2072,7 +2136,7 @@ impl Driver {
                         return Err(EIO);
                     }
                     self.fw_attempts = 0;
-                    self.retries = 0;
+                    self.reconnect = Default::default();
                     self.dev.link.lock().connected = true;
                     self.dev.set_phase(Phase::Connected, "");
                     if let Some(l) = &self.link {
@@ -2085,17 +2149,19 @@ impl Driver {
                 Output::Disconnected(why) => {
                     log!("[iwlwifi] {}", why);
                     let was_connected = self.dev.link.lock().connected;
-                    self.teardown();
+                    self.teardown()?;
                     self.dev.set_phase(Phase::Failed, why);
                     if was_connected {
                         self.reconnect_later();
                     } else {
                         self.want = None;
+                        self.reconnect = Default::default();
                         self.enabled = false;
                         if self.fw.is_some() {
                             self.halt();
                         }
                     }
+                    return Ok(());
                 }
             }
         }
@@ -2105,16 +2171,19 @@ impl Driver {
     fn associated(&mut self, aid: u16, qos: bool, resp_ies: &[u8]) -> KResult<()> {
         let (bssid, bi, beacon_ies) = {
             let s = self.sta.as_ref().ok_or(EIO)?;
-            (s.bss.bssid, s.bss.beacon_interval, s.bss.ies.clone())
+            (s.bss.bssid, s.bss.beacon_interval, s.bss.ies.as_slice())
         };
-        let dtim = ie::find(&beacon_ies, 5)
+        let dtim = ie::find(beacon_ies, 5)
             .and_then(|t| t.get(1).copied())
             .unwrap_or(1);
         self.bss_timing = (bi, dtim);
         // The association response carries the AP's capabilities for us;
         // the beacon fills in what it leaves out (e.g. WMM parameters).
-        let mut ies = resp_ies.to_vec();
-        ies.extend_from_slice(&beacon_ies);
+        let mut ies = Vec::new();
+        ies.try_reserve_exact(resp_ies.len() + beacon_ies.len())
+            .map_err(|_| ENOMEM)?;
+        ies.extend_from_slice(resp_ies);
+        ies.extend_from_slice(beacon_ies);
         if self.band == Band::B6G && !caps::vlp_6ghz_ap(&ies, self.channel) {
             return Err(EINVAL);
         }
@@ -2129,16 +2198,15 @@ impl Driver {
             return Err(EINVAL);
         }
         let qos = qos || link.qos;
-        log!(
-            "[iwlwifi] associated (aid {}): {}{}",
-            aid,
-            caps::describe(&link, self.band == Band::B2G),
-            if link.mode >= Mode::Ht {
-                format!(", A-MPDU up to {} KiB", 8u32 << link.ampdu_exp)
-            } else {
-                String::new()
-            }
-        );
+        let name = caps::describe(&link, self.band == Band::B2G);
+        if link.mode >= Mode::Ht {
+            log!(
+                "[iwlwifi] associated (aid {aid}): {name}, A-MPDU up to {} KiB",
+                8u32 << link.ampdu_exp
+            );
+        } else {
+            log!("[iwlwifi] associated (aid {aid}): {name}");
+        }
         let rx_ant = self.antennas.1;
         if self
             .link
@@ -2188,7 +2256,7 @@ impl Driver {
     }
 
     /// Leave the current network (sending deauthentication if associated).
-    fn disconnect(&mut self, why: &'static str) {
+    fn disconnect(&mut self, why: &'static str) -> KResult<()> {
         if let Some(mut s) = self.sta.take() {
             if matches!(
                 s.state,
@@ -2196,14 +2264,18 @@ impl Driver {
             ) {
                 for o in s.disconnect() {
                     if let Output::TxMgmt(f) = o {
-                        let _ = self.send_mgmt(&f, self.pmf);
-                        time::sleep_ms(20);
+                        match self.send_mgmt(&f, self.pmf) {
+                            Ok(()) => time::sleep_ms(20),
+                            // A full queue need not block an explicit disconnect.
+                            Err(EAGAIN) => log!("[iwlwifi] deauthentication queue full"),
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
             }
             log!("[iwlwifi] {}", why);
         }
-        self.teardown();
+        self.teardown()
     }
 
     /// Apply the power-save policy: device power save follows the policy;
@@ -2230,18 +2302,17 @@ impl Driver {
             self.cmd(LEGACY, BEACON_FILTER_CONFIG, &beacon_filter(ver, want))?;
         }
         self.ps_applied = Some((want, assoc));
-        self.dev.status.lock().power = if want { "on" } else { "off" }.into();
+        self.dev.status.lock().power = if want { "on" } else { "off" };
         crate::wm::invalidate();
         Ok(())
     }
 
-    fn teardown(&mut self) {
+    fn teardown(&mut self) -> KResult<()> {
         // Removing a station alone is not a DMA fence. Firmware may still
         // own its TFDs (including the deauthentication frame). Quiesce and
         // reset before freeing the queues; poll boots the next association.
         if self.sta_added || self.bound {
-            self.halt();
-            return;
+            return if self.halt() { Ok(()) } else { Err(EIO) };
         }
         self.igtk = false;
         self.dev.rxq.lock().clear();
@@ -2254,5 +2325,6 @@ impl Driver {
             l.ptk = false;
         }
         crate::wm::invalidate();
+        Ok(())
     }
 }

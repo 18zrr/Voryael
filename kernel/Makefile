@@ -20,6 +20,10 @@ LD := ld --build-id=sha1
 OBJS := $(BUILD_DIR)/startup.o $(BUILD_DIR)/interrupts.o $(BUILD_DIR)/syscalls.o
 LIMINE_OBJS := $(BUILD_DIR)/limine.o $(BUILD_DIR)/interrupts.o $(BUILD_DIR)/syscalls.o
 LIMINE_IMAGE := kernel-limine.bin
+# With a nonzero high-half link address GNU ld may mark -pie ET_EXEC.
+# Limine only slides ET_DYN. Bind every definition locally; no runtime linker.
+LIMINE_FLAGS := -shared -Bsymbolic --no-undefined --exclude-libs ALL \
+                --no-dynamic-linker -z text -z max-page-size=0x1000
 
 .PHONY: all clean build build-rust qemu image image-limine
 
@@ -42,7 +46,7 @@ APP_TAR := $(abspath ../target/apps-stage/apps.tar)
 APP_NOTICES := $(abspath ../target/apps-stage/app-licenses.zip)
 image-limine: export VORYAEL_APPS_ARCHIVE := $(APP_TAR)
 image-limine: $(APP_TAR) $(APP_NOTICES)
-$(APP_TAR) $(APP_NOTICES) &: $(shell find ../userland/apps -path '*/target' -prune -o -type f -print) ../tools/build_apps.py ../userland/examples/foreground.c ../userland/include/voryael.h ../userland/include/zenith.h
+$(APP_TAR) $(APP_NOTICES) &: $(shell find ../userland/apps ../gui/voryael-ui -path '*/target' -prune -o -type f -print) ../LICENSES/Noctalia-MIT.txt ../tools/build_apps.py ../userland/examples/foreground.c ../userland/include/voryael.h ../userland/include/zenith.h
 	python3 ../tools/build_apps.py
 endif
 image-limine:
@@ -51,7 +55,8 @@ image-limine:
 	$(AS) $(ASFLAGS) $(ARCH_DIR)/limine.s -o $(BUILD_DIR)/limine.o
 	$(AS) $(ASFLAGS) $(ARCH_DIR)/interrupts.s -o $(BUILD_DIR)/interrupts.o
 	$(AS) $(ASFLAGS) $(ARCH_DIR)/syscalls.s -o $(BUILD_DIR)/syscalls.o
-	$(LD) -n -T linker-limine.ld $(LIMINE_OBJS) $(HOST_TARGET)/libvoryael_kernel.a -o $(LIMINE_IMAGE)
+	$(LD) $(LIMINE_FLAGS) -T linker-limine.ld $(LIMINE_OBJS) $(HOST_TARGET)/libvoryael_kernel.a -o $(LIMINE_IMAGE)
+	python3 ../tools/check_limine.py $(LIMINE_IMAGE)
 	@echo "Limine kernel image ready: $(LIMINE_IMAGE)"
 
 $(BUILD_DIR)/%.o: $(ARCH_DIR)/%.s

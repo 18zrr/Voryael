@@ -10,11 +10,15 @@
 
 use core::mem;
 mod files;
+mod caret;
 mod prefs;
-mod nightfall;
+mod wallpaper;
+pub(crate) use wallpaper::Wallpaper;
 mod context;
 mod monitor;
 mod screenshot;
+#[cfg(feature = "installed-system")]
+pub(crate) mod surface;
 pub use screenshot::capture as capture_screenshot;
 pub use monitor::key as monitor_key;
 mod settings;
@@ -23,7 +27,7 @@ mod control;
 pub(crate) mod tiling;
 use settings::Page;
 pub use context::key as context_key;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use alloc::vec::Vec;
 
@@ -32,6 +36,9 @@ use crate::font::{blend, COL_PITCH, GLYPH_HEIGHT, ROW_PITCH};
 use crate::ui_art;
 use voryael_ui::Theme;
 use voryael_ui::geometry::Rect;
+use voryael_ui::scene::{self, Plan, Request};
+#[cfg(feature = "installed-system")]
+use crate::native::ipc::scene::Client;
 use voryael_ui::{design, motion::{Preset, Transition}};
 mod palette;
 mod overview;
@@ -50,11 +57,10 @@ use crate::keyboard::{Key, KeyEvent};
 use crate::logo;
 use crate::{diagnostics, net, limine, mouse, rtc, start_menu, timer};
 
-const MAX_WINDOWS: usize = 8;
+const MAX_WINDOWS: usize = scene::WINDOWS;
 const TITLEBAR_H: usize = 40;
-/// Preallocated compositor surface, large enough for 4K. All three full-screen
-/// buffers are allocated once so mode changes can reuse the same storage.
-const MAX_SURFACE_PIXELS: usize = 3840 * 2160;
+const MAX_SURFACE_PIXELS: usize = display::MAX_WIDTH * display::MAX_HEIGHT;
+static SURFACE_CAPACITY: AtomicUsize = AtomicUsize::new(0);
 const DISPLAY_CARD_H: usize = 214;
 const DISPLAY_PRESETS: [(usize, usize, &str); 4] = [
     (1280, 720, "720p"),
@@ -63,9 +69,6 @@ const DISPLAY_PRESETS: [(usize, usize, &str); 4] = [
     (3840, 2160, "4K"),
 ];
 const CUSTOM_CAPACITY: usize = 12;
-
-const WALL_TOP: u32 = Theme::DARK.wallpaper_top;
-const WALL_BOTTOM: u32 = Theme::DARK.wallpaper_bottom;
 
 const FG: u32 = Theme::DARK.text;
 const MUTED: u32 = Theme::DARK.muted;
@@ -76,12 +79,12 @@ pub(crate) const ACCENTS: [u32; 4] = [Theme::DARK.accent, 0x0085_DDD0, 0x008D_BD
 
 #[cfg(feature="installed-system")]
 pub(crate) fn setup_preferences(record:&[u8;512],slot:usize){
-    use prefs::{Prefs,Wallpaper};
-    use voryael_fs::FsError;
+    use prefs::Prefs;
+    use voryael_storage::FsError;
     if slot!=0 || !matches!(crate::fs::volume(|fs|fs.resolve("voryael.prefs")),Err(FsError::FileNotFound)){return;}
     let mut prefs=Prefs::DEFAULT;
     prefs.accent=record[290].min(3);
-    prefs.wallpaper=match record[291]{0=>Wallpaper::Landscape,1=>Wallpaper::Gradient,_=>Wallpaper::Meridian};
+    prefs.wallpaper = Wallpaper::from_id(record[291]).unwrap_or(Wallpaper::DEFAULT);
     prefs.reduced_motion=record[206]&4!=0;
     if record[206]&1!=0 {prefs.style.glass=0;}
     if prefs.save().is_err(){diagnostics::serial_puts("[oobe] could not seed desktop preferences\n");}
@@ -92,7 +95,6 @@ static DIRTY: AtomicBool = AtomicBool::new(false);
 static LOGGED_OUT: AtomicBool = AtomicBool::new(false);
 static SAFE_MODE: AtomicBool = AtomicBool::new(false);
 static NEXT_FRAME: AtomicU64 = AtomicU64::new(0);
-static LAST_CARET: AtomicBool = AtomicBool::new(false);
 static LAST_MINUTE: AtomicU64 = AtomicU64::new(u64::MAX);
 static NEXT_CLOCK_CHECK: AtomicU64 = AtomicU64::new(0);
 
@@ -266,6 +268,8 @@ struct Resize {
 }
 
 struct Wm {
+    #[cfg(feature = "installed-system")]
+    scene: Client,
     banner_until:u64,
     banner_start:u64,
     banner_id:u64,
@@ -278,7 +282,7 @@ struct Wm {
     glass_cache: [core::cell::RefCell<voryael_ui::paint::GlassCache>; 3],
     space_names: [[u8; 12]; MAX_WINDOWS+1],
     #[cfg(feature="installed-system")]
-    app_surface: Vec<u32>,
+    app_surface: surface::Surface,
     space: usize,
     empty: usize,
     fullscreen: Option<(usize, Rect)>,
@@ -292,6 +296,8 @@ struct Wm {
     tiling: bool,
     tile_gap: usize,
     last_pointer: (i32, i32),
+    caret: core::cell::RefCell<caret::Caret<GLYPH_HEIGHT>>,
+    blink_frames: u64,
     samples: [u16; 128],
     sampled: usize,
     frames: u64,
@@ -315,6 +321,8 @@ struct Wm {
     clock: Option<rtc::DateTime>,
     files: files::Files,
     prefs: prefs::Prefs,
+    pending_preferences: Option<prefs::Prefs>,
+    save_failed: bool,
     initialized: bool,
     width: usize,
     height: usize,
@@ -340,6 +348,8 @@ struct Wm {
 impl Wm {
     const fn new() -> Self {
         Wm {
+            #[cfg(feature = "installed-system")]
+            scene: Client::New,
             departure:None,
             control_cursor:None,
             search_history:None,
@@ -347,8 +357,10 @@ impl Wm {
             glass_cache: [const {core::cell::RefCell::new(voryael_ui::paint::GlassCache::new())};3],
             space_names: [[0;12];MAX_WINDOWS+1],
             #[cfg(feature="installed-system")]
-            app_surface:Vec::new(),
+            app_surface:surface::Surface::new(),
             last_pointer: (-1, -1),
+            caret: core::cell::RefCell::new(caret::Caret::new()),
+            blink_frames: 0,
             space: 0,
             empty: 0,
             fullscreen: None,
@@ -384,6 +396,8 @@ impl Wm {
             clock: None,
             files: files::Files::new(),
             prefs: prefs::Prefs::DEFAULT,
+            pending_preferences: None,
+            save_failed: false,
             initialized: false,
             width: 0,
             height: 0,
@@ -415,12 +429,59 @@ impl Wm {
 
 static WM: crate::sync::SpinLock<Wm> = crate::sync::SpinLock::new(Wm::new());
 
+impl Wm {
+    fn plan(&self) -> Option<&(Request, Plan)> {
+        #[cfg(feature = "installed-system")]
+        { self.scene.plan() }
+        #[cfg(not(feature = "installed-system"))]
+        { None }
+    }
+}
+
+/// Only the desktop task changes this state. Dispatch outside all locks;
+/// consumers also check that the corresponding layout inputs still match.
+#[cfg(feature = "installed-system")]
+fn refresh_layout(mut wm: crate::sync::SpinLockGuard<'static, Wm>) -> crate::sync::SpinLockGuard<'static, Wm> {
+    if !wm.initialized || matches!(wm.scene, Client::Offline) || crate::setup::session_uid() == 0 {
+        return wm;
+    }
+    let request = Request {
+        dock: wm.launchers(&wm.dock_groups()),
+        view: scene::View {
+            panel: wm.status_layout().map_or(scene::EMPTY, |(panel, _, _)| panel),
+            ..wm.overview_view()
+        },
+        strips: core::array::from_fn(|i| wm.strip(i).0),
+    };
+    if wm.plan().is_some_and(|(previous, _)| *previous == request) { return wm; }
+    let client = mem::take(&mut wm.scene);
+    drop(wm);
+    let client = if crate::cpu::pinned() || !crate::interrupt::interrupts_enabled() {
+        client
+    } else {
+        client.update(request)
+    };
+    let mut wm = WM.lock();
+    wm.scene = client;
+    wm
+}
+
+#[cfg(feature = "installed-system")]
+pub(crate) fn stop_layout() {
+    let old = mem::replace(&mut WM.lock().scene, Client::Offline);
+    drop(old);
+}
+
 /// Revoke transient interaction state before leaving the desktop.
 #[cfg(feature="installed-system")]
 pub(crate) fn suspend_session(){
+    flush_preferences();
+    let old = mem::take(&mut WM.lock().scene);
+    drop(old);
     let mut wm=WM.lock();
     wm.cancel_edit();
     wm.bar.clear();
+    wm.caret.get_mut().clear();
     wm.departure=None;
     wm.banner_until=0;
     wm.dragging=None;
@@ -460,7 +521,6 @@ pub fn welcome_key(event: KeyEvent) -> bool {
     if !LOGGED_OUT.load(Ordering::Acquire) { return false; }
     if event.pressed && event.key == Key::Enter {
         LOGGED_OUT.store(false, Ordering::Release);
-        WM.lock().open_window(WindowKind::Terminal);
         invalidate();
     }
     true
@@ -569,14 +629,14 @@ fn put(frame: &mut [u32], stride: usize, height: usize, x: i32, y: i32, color: u
     }
 }
 
-// Seven 32x32 RGBA tiles. XML and compressed pixels stay outside the kernel.
+// Seven 32x32 RGBA tiles. User-supplied icons must already be decoded.
 fn load_icons()->Vec<u8>{
     if safe_mode(){return Vec::new();}
     crate::fs::volume(|fs|{
         let id=fs.resolve("desktop.vicons")?;
         let bytes=fs.read_range(id,0,5+7*4096)?;
         if bytes.len()!=4+7*4096 || !bytes.starts_with(b"VI\x01\x07"){
-            return Err(voryael_fs::FsError::InvalidPath);
+            return Err(voryael_storage::FsError::InvalidPath);
         }
         Ok(bytes)
     }).unwrap_or_default()
@@ -684,7 +744,34 @@ struct TextBuffer {
     len: usize,
 }
 
+impl core::fmt::Write for TextBuffer {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let mut count = s.len().min(self.bytes.len() - self.len);
+        while !s.is_char_boundary(count) { count -= 1; }
+        self.push_str(&s[..count]);
+        if count == s.len() { Ok(()) } else { Err(core::fmt::Error) }
+    }
+}
+
 impl TextBuffer {
+    fn formatted(args: core::fmt::Arguments<'_>) -> Self {
+        let mut text = Self::new();
+        let _ = core::fmt::write(&mut text, args);
+        text
+    }
+
+    fn date(t: rtc::DateTime) -> Self {
+        let mut text = Self::new();
+        let _ = rtc::write_date(&mut text, t);
+        text
+    }
+
+    fn time(t: rtc::DateTime) -> Self {
+        let mut text = Self::new();
+        text.push_time(t.hour, t.minute);
+        text
+    }
+
     fn new() -> Self {
         TextBuffer {
             bytes: [0; 56],
@@ -785,55 +872,116 @@ pub fn invalidate() {
     DIRTY.store(true, Ordering::Release);
 }
 
-/// Allocate the compositor surfaces and open the initial terminal window.
+/// The desktop task is the sole mode setter. Prepare all three buffers
+/// before programming a mode; publishing them never acquires the GPU lock.
+/// A secondary scanout retains enough room for immediate firmware recovery.
+pub(crate) struct Viewport {
+    width: usize,
+    height: usize,
+    replacement: Option<[Vec<u32>; 3]>,
+}
+
+impl Viewport {
+    pub(crate) fn prepare(width: usize, height: usize, secondary: bool) -> Result<Self, &'static str> {
+        Self::reserve(width, height, secondary, None)
+    }
+
+    fn reserve(width: usize, height: usize, secondary: bool, initial: Option<Wallpaper>) -> Result<Self, &'static str> {
+        let firmware = if secondary {
+            let (w, h) = fb::dimensions();
+            w.saturating_mul(h)
+        } else { 0 };
+        let count = width.saturating_mul(height).max(firmware);
+        if width == 0 || height == 0 || count > MAX_SURFACE_PIXELS {
+            return Err("unsupported compositor size");
+        }
+        let current = SURFACE_CAPACITY.load(Ordering::Acquire);
+        let replacement = if count == current {
+            None
+        } else {
+            let mut wallpaper = Vec::new();
+            let mut frame = Vec::new();
+            let mut presented = Vec::new();
+            let reserved = wallpaper.try_reserve_exact(count).is_ok();
+            if let Some(artwork) = initial.filter(|_| reserved) {
+                // At startup the two other surfaces are still empty. Decode
+                // here so the large RGB scratch space can be returned before
+                // reserving them, outside WM and before programming the mode.
+                wallpaper.resize(width * height, 0);
+                fill_wallpaper(&mut wallpaper, width, height, artwork);
+                crate::allocator::reclaim();
+            }
+            if reserved && frame.try_reserve_exact(count).is_ok() && presented.try_reserve_exact(count).is_ok() {
+                Some([wallpaper, frame, presented])
+            } else if count <= current {
+                // Shrinking under pressure can always reuse the old buffers.
+                None
+            } else {
+                return Err("insufficient memory for compositor");
+            }
+        };
+        Ok(Self { width, height, replacement })
+    }
+
+    fn firmware(width: usize, height: usize, initial: Option<Wallpaper>) -> Result<Self, &'static str> {
+        display::validate(width, height)?;
+        let plan = Self::reserve(width, height, false, initial)?;
+        display::set_mode(width, height)?;
+        Ok(plan)
+    }
+
+    fn install(self, wm: &mut Wm) {
+        let mut rendered = false;
+        if let Some([wallpaper, frame, presented]) = self.replacement {
+            rendered = !wallpaper.is_empty();
+            wm.wallpaper = wallpaper;
+            wm.frame = frame;
+            wm.presented = presented;
+        }
+        let pixels = self.width * self.height;
+        let capacity = wm.wallpaper.capacity().min(wm.frame.capacity()).min(wm.presented.capacity());
+        assert!(capacity >= pixels);
+        SURFACE_CAPACITY.store(capacity, Ordering::Release);
+        wm.width = self.width;
+        wm.height = self.height;
+        wm.wallpaper.resize(pixels, 0);
+        wm.frame.resize(pixels, 0);
+        if !rendered {
+            fill_wallpaper(&mut wm.wallpaper, self.width, self.height, wm.prefs.wallpaper);
+        }
+        wm.frame.copy_from_slice(&wm.wallpaper);
+        wm.update_accent();
+        wm.presented.clear();
+        mouse::set_bounds(self.width, self.height);
+    }
+}
+
+/// Allocate the compositor surfaces and start with an empty desktop.
 pub fn init() {
+    if initialized() { return; }
     let prefs = prefs::Prefs::load();
-    if !safe_mode() && prefs.width != 0 {
-        let _ = display::set_mode(prefs.width as usize, prefs.height as usize);
-    }
+    let saved = (!safe_mode() && prefs.width != 0)
+        .then(|| Viewport::firmware(prefs.width as usize, prefs.height as usize, Some(prefs.wallpaper)).ok()).flatten();
     let (width, height) = fb::dimensions();
-    if width == 0 || height == 0 || width.saturating_mul(height) > MAX_SURFACE_PIXELS {
+    if width == 0 || height == 0 { return; }
+    let Some(plan) = saved.or_else(|| Viewport::reserve(width, height, false, Some(prefs.wallpaper)).ok()) else {
+        diagnostics::serial_puts("[wm] insufficient memory for compositor\n");
         return;
-    }
+    };
 
-    mouse::set_bounds(width, height);
-
+    let icons = load_icons();
     let mut wm = WM.lock();
-    if wm.initialized {
-        return;
-    }
-    wm.width = width;
-    wm.height = height;
     wm.prefs = prefs;
-    wm.icons=load_icons();
+    wm.icons = icons;
     wm.tiling = prefs.style.layout != 0;
     wm.tile_gap = prefs.style.gap as usize;
     wm.margin = prefs.style.margin as usize;
     wm.files.restore_view(prefs.explorer);
     wm.accent = ACCENTS[prefs.accent as usize];
-    // Reserve the largest supported mode before enabling live switching.
-    // On failure leave the serial shell usable without a partial compositor.
-    if wm.wallpaper.try_reserve_exact(MAX_SURFACE_PIXELS).is_err()
-        || wm.frame.try_reserve_exact(MAX_SURFACE_PIXELS).is_err()
-        || wm.presented.try_reserve_exact(MAX_SURFACE_PIXELS).is_err() {
-        wm.wallpaper = Vec::new();
-        wm.frame = Vec::new();
-        wm.presented = Vec::new();
-        diagnostics::serial_puts("[wm] insufficient memory for compositor\n");
-        return;
-    }
-    wm.wallpaper.resize(MAX_SURFACE_PIXELS, 0);
-    fill_wallpaper(&mut wm.wallpaper, width, height, prefs.wallpaper);
-    wm.frame.resize(MAX_SURFACE_PIXELS, 0);
-    let pixels = width.saturating_mul(height);
-    let wallpaper = mem::take(&mut wm.wallpaper);
-    wm.frame[..pixels].copy_from_slice(&wallpaper[..pixels]);
-    wm.wallpaper = wallpaper;
-    wm.update_accent();
+    plan.install(&mut wm);
     // Keep the capacity but start empty, so the first composite is a full
     // present; the damage path then compares only the active viewport.
     wm.initialized = true;
-    wm.open_window(WindowKind::Terminal);
     drop(wm);
 
     diagnostics::serial_puts("[wm] compositor ");
@@ -864,24 +1012,37 @@ pub(crate) fn take_selected_app()->Option<(&'static str,alloc::string::String)>{
     WM.lock().files.selected_app.take()
 }
 
-/// Copy a bounded userspace RGBA frame; an empty frame dismisses the modal.
-#[cfg(feature="installed-system")]
-pub(crate) fn show_app_surface(rgba:&[u8],app:Option<u8>){
-    let mut wm=WM.lock();
-    wm.bar.foreground = app.filter(|_| !rgba.is_empty());
-    wm.app_surface.clear();
-    wm.app_surface.extend(rgba.chunks_exact(4).map(|p|u32::from_be_bytes([0,p[0],p[1],p[2]])));
-    drop(wm);
-    invalidate();
-    render();
+/// Commit a complete broker copy. The desktop presents on its normal
+/// refresh deadline, including when the client is parked for keyboard input.
+#[cfg(feature = "installed-system")]
+pub(crate) fn show_app_surface(pid: u32, rgba: &mut Vec<u8>, app: Option<u8>) {
+    let mut wm = WM.lock();
+    if wm.app_surface.commit(pid, rgba) {
+        wm.bar.foreground = app;
+        invalidate();
+    }
+}
+
+#[cfg(feature = "installed-system")]
+pub(crate) fn owns_app_surface(pid: u32) -> bool {
+    WM.lock().app_surface.owned_by(pid)
+}
+
+#[cfg(feature = "installed-system")]
+pub(crate) fn dismiss_app_surface(pid: u32) {
+    let mut wm = WM.lock();
+    if wm.app_surface.dismiss(pid) {
+        wm.bar.foreground = None;
+        invalidate();
+    }
 }
 
 /// Apply a display mode requested from Settings. Runs outside the
 /// window-manager lock so the compositor can rebuild itself afterwards.
 pub fn apply_display(width: usize, height: usize) -> Result<(), &'static str> {
-    match display::set_mode(width, height) {
-        Ok(()) => {
-            on_display_change(width, height);
+    match Viewport::firmware(width, height, None) {
+        Ok(plan) => {
+            on_display_change(plan);
             let mut wm = WM.lock();
             if wm.initialized {
                 let mut text = TextBuffer::new();
@@ -895,6 +1056,7 @@ pub fn apply_display(width: usize, height: usize) -> Result<(), &'static str> {
                 wm.save_preferences();
             }
             drop(wm);
+            flush_preferences();
             invalidate();
             Ok(())
         }
@@ -911,30 +1073,13 @@ pub fn apply_display(width: usize, height: usize) -> Result<(), &'static str> {
 }
 
 /// Rebuild the cached wallpaper and clamp windows after a mode change.
-pub(crate) fn on_display_change(width: usize, height: usize) {
-    let pixels = width.saturating_mul(height);
-    if width == 0 || height == 0 || pixels > MAX_SURFACE_PIXELS {
-        return;
-    }
-
-    mouse::set_bounds(width, height);
-
+pub(crate) fn on_display_change(plan: Viewport) {
     let mut wm = WM.lock();
-    if !wm.initialized || wm.wallpaper.len() < pixels || wm.frame.len() < pixels {
-        return;
-    }
+    if !wm.initialized { return; }
     wm.cancel_edit();
     wm.leave_fullscreen();
     wm.bar.clear();
-    wm.width = width;
-    wm.height = height;
-    let artwork = wm.prefs.wallpaper;
-    fill_wallpaper(&mut wm.wallpaper, width, height, artwork);
-    let wallpaper = mem::take(&mut wm.wallpaper);
-    wm.frame[..pixels].copy_from_slice(&wallpaper[..pixels]);
-    wm.wallpaper = wallpaper;
-    wm.update_accent();
-    wm.presented.clear();
+    plan.install(&mut wm);
 
     wm.fit_panel();
     drop(wm);
@@ -1028,8 +1173,45 @@ fn parse_decimal(bytes: &[u8]) -> Option<usize> {
     Some(value)
 }
 
+/// Save one coherent snapshot without keeping the compositor pinned across
+/// a filesystem transaction. Also drain it before session/power transitions.
+pub(crate) fn flush_preferences() -> bool {
+    save_pending(true)
+}
+
+fn save_pending(retry: bool) -> bool {
+    let snapshot = {
+        let mut wm = WM.lock();
+        if wm.save_failed && !retry { return false; }
+        let Some(snapshot) = wm.pending_preferences.take() else { return true };
+        snapshot
+    };
+    let saved = snapshot.save().is_ok();
+    let message = if saved { "Preferences saved to disk" }
+        else { "Session only: preferences could not be saved" };
+    let mut wm = WM.lock();
+    wm.set_display_status(message);
+    // Retry an unsaved snapshot on the next explicit flush. Never retry
+    // a failing volume at compositor frequency or overwrite a newer edit.
+    if wm.pending_preferences.is_none() {
+        wm.save_failed = !saved;
+        if !saved { wm.pending_preferences = Some(snapshot); }
+    }
+    drop(wm);
+    if !saved {
+        diagnostics::serial_puts("[wm] preferences save failed\n");
+        crate::notifications::post("Settings", message);
+    }
+    invalidate();
+    saved
+}
+
 /// Called from the shell loop. Rates-limit redraws to roughly 100 Hz.
 pub fn tick() {
+    crate::allocator::reclaim();
+    #[cfg(feature = "native-run")]
+    crate::native::swap::reap();
+    save_pending(false);
     display::gpu::poll();
     if !initialized() {
         return;
@@ -1063,18 +1245,12 @@ pub fn tick() {
         if let Some(i) = wm.find(WindowKind::Browser) {
             let w = wm.windows[i].unwrap();
             let r = browser_window::viewport(&w);
-            native_browser::configure(r.w, r.h, wm.top_visible() == Some(i) && !w.minimized,
+            native_browser::configure(r.w, r.h, !wm.modal_surface() && wm.top_visible() == Some(i) && !w.minimized,
                                       wm.motion_duration() == 0);
             drop(wm);
             native_browser::tick();
         }
     }
-    let caret_phase = terminal_focused() && (now / 25) % 2 == 0;
-    if caret_phase != LAST_CARET.load(Ordering::Relaxed) {
-        LAST_CARET.store(caret_phase, Ordering::Relaxed);
-        invalidate();
-    }
-
     // Repaint when the wall-clock minute changes, even with no input events.
     if now >= NEXT_CLOCK_CHECK.load(Ordering::Relaxed) {
         NEXT_CLOCK_CHECK.store(now + 50, Ordering::Relaxed);
@@ -1090,7 +1266,12 @@ pub fn tick() {
     }
 
     let wm = WM.lock();
-    if !DIRTY.load(Ordering::Acquire) && !wm.motion_pending && !wm.bar.pending && !wm.bar.wake(now) && mouse::position() == wm.last_pointer { return; }
+    #[cfg(feature = "installed-system")]
+    let pending = wm.app_surface.pending();
+    #[cfg(not(feature = "installed-system"))]
+    let pending = false;
+    if !pending && !wm.caret.borrow().pending(now) && !DIRTY.load(Ordering::Acquire) && !wm.motion_pending && !wm.bar.pending
+        && !wm.bar.wake(now) && mouse::position() == wm.last_pointer { return; }
     // Fractional deadlines preserve a 60 Hz target on a 100 Hz clock.
     // Never queue missed frames: sample the current time on the next paint.
     let now_scaled = now * 60;
@@ -1326,7 +1507,6 @@ pub fn pump() -> Action {
             if event.kind == mouse::EVENT_BUTTON_DOWN && event.button == mouse::BUTTON_LEFT
                 && welcome_button(wm.width, wm.height).contains(event.x, event.y) {
                 LOGGED_OUT.store(false, Ordering::Release);
-                wm.open_window(WindowKind::Terminal);
             }
             invalidate();
             continue;
@@ -1461,6 +1641,11 @@ fn render() {
     if !wm.initialized {
         return;
     }
+    if dirty { wm.sync_spaces(); }
+    #[cfg(feature = "installed-system")]
+    if dirty || matches!(wm.scene, Client::New) {
+        wm = refresh_layout(wm);
+    }
     let mut frame = mem::take(&mut wm.frame);
     let stride = wm.width;
     let height = wm.height;
@@ -1480,16 +1665,45 @@ fn render() {
     let scene_motion=wm.motion_pending;
     let was_animating = scene_motion || wm.bar.pending || wm.bar.wake(started);
     if dirty {
-        wm.sync_spaces();
         wm.retile();
     }
     wm.advance_motion(mouse_x, mouse_y);
-    let scene = full || dirty || was_animating || wm.motion_pending || wm.bar.pending
+    let background = full || dirty || was_animating || wm.motion_pending || wm.bar.pending
         || wm.pointer_changes_scene(wm.last_pointer, (mouse_x, mouse_y));
+    #[cfg(feature = "installed-system")]
+    let updated = wm.app_surface.damage();
+    #[cfg(not(feature = "installed-system"))]
+    let updated = None::<core::ops::Range<usize>>;
+    let blink = wm.caret.get_mut().pending(started);
+    let scene = background || updated.is_some() || blink;
     let sent = if scene {
         let surface = &mut frame[..pixels];
-        let strip=if full || dirty || scene_motion || wm.motion_pending {None}
-            else{wm.redraw_dock(surface,mouse_x,mouse_y)};
+        let strip = if blink {
+            // The retained frame has no pointer; composite it once below
+            // even if the pointer has moved across the blinking character.
+            if !background && updated.is_none() {
+                let accent = wm.accent;
+                let changed = wm.caret.get_mut().update(surface, stride, started, accent);
+                if let Some(r) = changed {
+                    wm.invalidate_underlay(r);
+                    wm.blink_frames += 1;
+                }
+                changed
+            } else { None }
+        } else if wm.modal_surface() {
+            // Dock and window changes below a modal must preserve its pixels.
+            #[cfg(feature = "installed-system")]
+            if !background {
+                wm.app_surface.draw(surface, stride, height, updated)
+            } else { None }
+            #[cfg(not(feature = "installed-system"))]
+            None
+        } else if full || dirty || scene_motion || wm.motion_pending { None }
+        else {
+            let strip = wm.redraw_dock(surface, mouse_x, mouse_y);
+            if strip.is_some() { wm.caret.get_mut().revoke(); }
+            strip
+        };
         if strip.is_none() {
             wm.draw_scene(surface, mouse_x, mouse_y);
         }
@@ -1501,8 +1715,12 @@ fn render() {
             underlay[i*new.w..(i+1)*new.w].copy_from_slice(&surface[p..p+new.w]);
         }
         ui_art::draw_pointer(surface, stride, (mouse_x, mouse_y), false);
-        let rows=strip.map_or(0..height,|r| {
-            r.y.min(old.y).min(new.y) as usize..r.bottom().max(old.bottom()).max(new.bottom()) as usize
+        let rows = strip.map_or(0..height, |r| {
+            if wm.last_pointer == (mouse_x, mouse_y) {
+                r.y as usize..r.bottom() as usize
+            } else {
+                r.y.min(old.y).min(new.y) as usize..r.bottom().max(old.bottom()).max(new.bottom()) as usize
+            }
         });
         let sent = wm.present_scene(surface, full,rows);
         for (i,y) in (new.y..new.bottom()).enumerate() {
@@ -1549,9 +1767,9 @@ pub(crate) fn render_times() -> [usize; 4] {
 }
 
 /// Cumulative compositor work. Snapshot before printing into the terminal.
-pub fn frame_stats() -> (u64, u64, u64, u64) {
+pub fn frame_stats() -> (u64, u64, u64, u64, u64) {
     let wm = WM.lock();
-    (timer::ticks(), wm.frames, wm.cursor_frames, wm.pixels_sent)
+    (timer::ticks(), wm.frames, wm.cursor_frames, wm.pixels_sent, wm.blink_frames)
 }
 
 impl Wm {
@@ -1574,6 +1792,7 @@ impl Wm {
     }
 
     fn draw_scene(&self, frame: &mut [u32], mx: i32, my: i32) {
+        self.caret.borrow_mut().clear();
         let (w,h) = (self.width,self.height);
         // Overview draws its own tinted wallpaper across the entire scene.
         if !LOGGED_OUT.load(Ordering::Acquire) && (self.overview.is_some() || self.overview_light.value() != 0) {
@@ -1627,16 +1846,7 @@ impl Wm {
         self.draw_overlay(frame, mx, my);
         self.draw_editor(frame, mx, my);
         #[cfg(feature = "installed-system")]
-        if self.app_surface.len() == 320 * 200 && w >= 320 && h >= 200 {
-            let scale = if w >= 640 && h >= 400 { 2 } else { 1 };
-            let (left, top) = ((w - 320 * scale) / 2, (h - 200 * scale) / 2);
-            for y in 0..200 * scale {
-                let row = (top + y) * w + left;
-                for x in 0..320 * scale {
-                    frame[row + x] = self.app_surface[(y / scale) * 320 + x / scale];
-                }
-            }
-        }
+        self.app_surface.draw(frame, w, h, None);
     }
 
     fn present_scene(&mut self, frame: &[u32], full: bool, range:core::ops::Range<usize>) -> usize {
@@ -1720,7 +1930,7 @@ impl Wm {
 
     fn modal_surface(&self) -> bool {
         #[cfg(feature = "installed-system")]
-        return !self.app_surface.is_empty();
+        return self.app_surface.active();
         #[cfg(not(feature = "installed-system"))]
         false
     }
@@ -1732,8 +1942,7 @@ impl Wm {
     }
 
     fn motion_duration(&self) -> u64 {
-        // A synchronous program can wait for input after its first commit.
-        // Settle outgoing overlays and focus now: there may be no next tick.
+        // Settle overlays and focus when input passes to the modal.
         if self.modal_surface() { return 0; }
         let a=self.prefs.appearance;
         let standard=self.prefs.preset.duration(self.prefs.reduced_motion || safe_mode());
@@ -1788,13 +1997,8 @@ impl Wm {
     }
 
     fn save_preferences(&mut self) {
-        if self.prefs.save().is_ok() {
-            self.set_display_status("Preferences saved to disk");
-        } else {
-            let message = "Session only: preferences could not be saved";
-            self.set_display_status(message);
-            crate::notifications::post("Settings", message);
-        }
+        self.save_failed = false;
+        self.pending_preferences = Some(self.prefs);
     }
 
     fn session_action(&mut self, index: usize) -> Action {
@@ -2937,22 +3141,23 @@ impl Wm {
         let clip_h = (bottom - top) as usize;
         fb::draw_console_into(frame, stride, height, left, top, clip_w, clip_h, ink);
 
-        if active && fb::scroll_offset() == 0 && (timer::ticks() / 25) % 2 == 0 {
+        if active && fb::scroll_offset() == 0 && self.editor.is_none()
+            && self.search.is_none() && self.confirm_action.is_none() && !start_menu::is_open()
+        {
             let (column, row) = fb::console_cursor();
             if column < columns && row < rows {
                 let caret_x = left + (column * COL_PITCH) as i32;
                 let caret_y = top + (row * ROW_PITCH) as i32;
                 if caret_x + 2 <= right && caret_y + GLYPH_HEIGHT as i32 <= bottom {
-                    fill(
-                        frame,
-                        stride,
-                        height,
-                        caret_x,
-                        caret_y,
-                        2,
-                        GLYPH_HEIGHT,
-                        self.accent,
-                    );
+                    let now = timer::ticks();
+                    let r = Rect::new(caret_x, caret_y, 2, GLYPH_HEIGHT);
+                    let exposed = self.output_clip(*window).intersection(r) == Some(r)
+                        && !self.windows.iter().flatten().any(|w| w.pinned && self.visible(*w))
+                        && self.caret_exposed(r);
+                    self.caret.borrow_mut().capture(frame, stride, r, now, exposed);
+                    if caret::Caret::<GLYPH_HEIGHT>::visible(now) {
+                        fill(frame, stride, height, caret_x, caret_y, 2, GLYPH_HEIGHT, self.accent);
+                    }
                 }
             }
         }
@@ -3050,7 +3255,7 @@ impl Wm {
         let bar_w = card_w.saturating_sub(28);
         let bar_y = memory_y + 94;
         rounded_rect(frame, stride, height, label_x, bar_y, bar_w, 8, 4, 0x0025_3140);
-        let filled = (crate::allocator::used() * bar_w / crate::allocator::HEAP_SIZE).min(bar_w);
+        let filled = (crate::allocator::used() * bar_w / crate::allocator::committed()).min(bar_w);
         if filled > 0 {
             rounded_rect(frame, stride, height, label_x, bar_y, filled, 8, 4, self.accent);
         }
@@ -3061,7 +3266,7 @@ impl Wm {
             label_x,
             bar_y + 14,
             max_x,
-            &alloc::format!("Heap usage of the {} MiB pool",crate::allocator::HEAP_SIZE>>20),
+            &alloc::format!("Committed heap: {} MiB",crate::allocator::committed().div_ceil(1 << 20)),
             self.colors.muted,
         );
 
@@ -4088,50 +4293,8 @@ fn display_control_at(window: &Window, x: i32, y: i32) -> Option<Hit> {
 }
 
 // ---------------------------------------------------------------------------
-// Wallpaper and cursor
+// Settings controls and wallpaper
 // ---------------------------------------------------------------------------
-
-fn mix(a: u32, b: u32, t: usize, scale: usize) -> u32 {
-    let t = t.min(scale) as u64;
-    let scale = scale.max(1) as u64;
-    let channel = |left: u32, right: u32, shift: u32| -> u32 {
-        let l = ((left >> shift) & 0xFF) as u64;
-        let r = ((right >> shift) & 0xFF) as u64;
-        ((l * (scale - t) + r * t) / scale) as u32
-    };
-    (channel(a, b, 16) << 16) | (channel(a, b, 8) << 8) | channel(a, b, 0)
-}
-
-fn glow(
-    buffer: &mut [u32],
-    width: usize,
-    height: usize,
-    center_x: i64,
-    center_y: i64,
-    radius: i64,
-    color: u32,
-    strength: usize,
-) {
-    let radius_squared = radius * radius;
-    let x0 = (center_x - radius).max(0) as usize;
-    let x1 = ((center_x + radius) as usize).min(width);
-    let y0 = (center_y - radius).max(0) as usize;
-    let y1 = ((center_y + radius) as usize).min(height);
-    for y in y0..y1 {
-        let dy = y as i64 - center_y;
-        for x in x0..x1 {
-            let dx = x as i64 - center_x;
-            let distance = dx * dx + dy * dy;
-            if distance >= radius_squared {
-                continue;
-            }
-            let falloff = ((radius_squared - distance) as u64 * strength as u64
-                / radius_squared.max(1) as u64) as usize;
-            let index = y * width + x;
-            buffer[index] = mix(buffer[index], color, falloff, 100);
-        }
-    }
-}
 
 fn draw_button(
     frame: &mut [u32],
@@ -4171,88 +4334,12 @@ fn preferred_refresh_label() -> TextBuffer {
     label
 }
 
-fn fill_wallpaper(buffer: &mut [u32], width: usize, height: usize, artwork: prefs::Wallpaper) {
-    paint_artwork(buffer,width,height,artwork);
-}
-
-#[cfg(all(feature="installed-system",feature="ext4-qualification"))]
-pub(crate) fn setup_artwork(buffer:&mut [u32],w:usize,h:usize,index:u8){
-    paint_artwork(buffer,w,h,match index{
-        0=>prefs::Wallpaper::Landscape,1=>prefs::Wallpaper::Gradient,_=>prefs::Wallpaper::Meridian
-    });
-}
-
-fn paint_artwork(buffer: &mut [u32], width: usize, height: usize, artwork: prefs::Wallpaper) {
-    let pixels = width.saturating_mul(height);
-    if width == 0 || height == 0 || buffer.len() < pixels {
-        return;
-    }
-    let buffer = &mut buffer[..pixels];
-    for y in 0..height {
-        let bottom = if artwork == prefs::Wallpaper::Meridian { 0x182940 } else { WALL_BOTTOM };
-        let color = mix(WALL_TOP, bottom, y, height.max(1));
-        let row = &mut buffer[y * width..(y + 1) * width];
-        for pixel in row.iter_mut() {
-            *pixel = color;
-        }
-    }
-
-    if !safe_mode() {
-        match artwork {
-            prefs::Wallpaper::Landscape => nightfall::draw(buffer,width,height),
-            prefs::Wallpaper::Meridian => draw_meridian(buffer,width,height),
-            prefs::Wallpaper::Gradient => {}
-        }
-    }
-
-    dither(buffer, width, height);
-}
-
-// Two families of luminous orbital contours, scaled to the viewport.
-// Paint once per mode/artwork change; no wallpaper work on animation frames.
-fn draw_meridian(buffer: &mut [u32], w: usize, h: usize) {
-    glow(buffer,w,h,(w*3/4) as i64,(h/3) as i64,(h/2) as i64,0x765588,35);
-    for (center, base, tint) in [(240i32, 504i32, 0x77DCCF), (810, 312, 0xB49BE5)] {
-        for x in 0..w {
-            let dx = (x*1024/w) as i32 - center;
-            let y = base + dx*dx/1800 - dx/3;
-            for band in 0..7 {
-                let top = ((y + band*band*2) * h as i32 / 800).max(0) as usize;
-                let depth = (h / 32).max(2);
-                for py in top..(top+depth).min(h) {
-                    let a = if py == top { 144 } else { (depth-(py-top))*54/depth };
-                    let p = &mut buffer[py*w+x];
-                    *p = blend(*p,tint,(a / (1 + band as usize/3)) as u8);
-                }
-            }
-        }
-    }
-}
-
-/// Ordered 4x4 dithering: a ±1 LSB perturbation breaks up gradient banding
-/// without changing the overall palette.
-fn dither(buffer: &mut [u32], width: usize, height: usize) {
-    const BAYER: [[i32; 4]; 4] = [
-        [0, 8, 2, 10],
-        [12, 4, 14, 6],
-        [3, 11, 1, 9],
-        [15, 7, 13, 5],
-    ];
-    for y in 0..height {
-        let row = &mut buffer[y * width..(y + 1) * width];
-        for (x, pixel) in row.iter_mut().enumerate() {
-            let delta = (BAYER[y & 3][x & 3] - 8) / 8;
-            if delta == 0 {
-                continue;
-            }
-            let mut r = ((*pixel >> 16) & 0xFF) as i32 + delta;
-            let mut g = ((*pixel >> 8) & 0xFF) as i32 + delta;
-            let mut b = (*pixel & 0xFF) as i32 + delta;
-            r = r.clamp(0, 255);
-            g = g.clamp(0, 255);
-            b = b.clamp(0, 255);
-            *pixel = ((r as u32) << 16) | ((g as u32) << 8) | b as u32;
-        }
+/// Use the same artwork for first run, desktop and authentication.
+pub(crate) fn fill_wallpaper(buffer: &mut [u32], width: usize, height: usize, artwork: Wallpaper) {
+    if artwork.render(buffer, width, height).is_none() {
+        // Never leave stale presentation pixels behind a credential prompt.
+        buffer.fill(Theme::DARK.wallpaper_top);
+        diagnostics::serial_puts("[wm] could not render built-in wallpaper\n");
     }
 }
 
@@ -4275,7 +4362,7 @@ pub(crate) fn authentication_surface(title: &str, hint: &str, secret: bool,cance
     frame.resize(pixels, 0);
     // On lock take only appearance values. Never sample a desktop or app surface.
     let (wall,c)={let wm=WM.lock();(wm.prefs.wallpaper,wm.colors)};
-    paint_artwork(&mut frame, w, h, wall);
+    fill_wallpaper(&mut frame, w, h, wall);
     let card = Rect::new(cx - 196, cy - 160, 392, 320);
     voryael_ui::paint::panel(&mut frame, w, card, 24, c.line, c.bg);
     if c.light {rounded_rect(&mut frame,w,h,cx-174,cy-72,44,44,14,0x30274b);}
@@ -4324,13 +4411,13 @@ pub(crate) fn credential_clock(){
     if w<400 || h<340 {return;}
     if let Some(t)=rtc::local(){
         let c=WM.lock().colors;
-        let time=rtc::time(t);
-        let date=rtc::date(t);
+        let time=TextBuffer::time(t);
+        let date=TextBuffer::date(t);
         let x=w/2-172;
         let y=h/2-134;
         fb::fill_rect(x,y,344,48,c.bg);
-        fb::clock_text(x,y+4,&time,c.fg);
-        fb::text(w/2+172-ui_art::text_width(&date) as usize,y+12,&date,c.muted);
+        fb::clock_text(x,y+4,time.as_str(),c.fg);
+        fb::text(w/2+172-ui_art::text_width(date.as_str()) as usize,y+12,date.as_str(),c.muted);
     }
 }
 
@@ -4364,8 +4451,12 @@ pub(crate) fn disk_surface(report:&str,sectors:usize,entries:&[(usize,usize)])->
         if r>l {rounded_rect(f,w,h,x+l as i32,y+68,r-l,26,4,ACCENTS[i%4]);}
     }
     let mut part=0;
-    for (i,line) in report.lines().take(9).enumerate(){
-        let row=y+114+i as i32*27;
+    // Six GPT entries plus three lines each for the profile and system root.
+    // Keep both volume identities visible when cache statistics are present.
+    let rows = report.lines().count().clamp(1, 12);
+    let spacing = (244 / rows).min(27) as i32;
+    for (i,line) in report.lines().take(rows).enumerate(){
+        let row=y+108+i as i32*spacing;
         if line.starts_with("GPT ") {
             rounded_rect(f,w,h,x,row+4,11,11,4,ACCENTS[part%4]);
             part+=1;

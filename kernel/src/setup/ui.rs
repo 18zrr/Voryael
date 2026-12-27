@@ -33,7 +33,7 @@ pub(super) struct Ui {
     frame: Vec<u32>,
     scale: f32,
     cursor: (i32, i32),
-    touch: Option<crate::touch::Touch>,
+    pub(super) touch: Option<crate::touch::Touch>,
     step: Step,
     next_focus: usize,
     pub section: &'static str,
@@ -47,6 +47,12 @@ pub(super) struct Ui {
     phase: Option<super::deploy::Phase>,
     #[cfg(feature = "installer-media")]
     started: u64,
+    #[cfg(feature = "installer-media")]
+    last_poll: u64,
+    #[cfg(feature = "installer-media")]
+    max_gap: u64,
+    #[cfg(feature = "installer-media")]
+    counters: (u64, u64, u64),
 }
 
 pub(super) const BACK: usize = usize::MAX;
@@ -150,6 +156,12 @@ impl Ui {
             started: 0,
             #[cfg(feature = "installer-media")]
             last_progress: 0,
+            #[cfg(feature = "installer-media")]
+            last_poll: 0,
+            #[cfg(feature = "installer-media")]
+            max_gap: 0,
+            #[cfg(feature = "installer-media")]
+            counters: (0, 0, 0),
         }
     }
     // Keep the native BSP-only damage presenter. Interrupts only enqueue input.
@@ -248,10 +260,10 @@ impl Ui {
         };
         true
     }
-    #[cfg(all(feature = "installed-system", feature = "ext4-qualification"))]
-    pub fn preview(&self, accent: u8, wallpaper: u8) {
+    #[cfg(feature = "installed-system")]
+    pub fn preview(&self, accent: u8, wallpaper: crate::wm::Wallpaper) {
         let mut frame = vec![0; 640 * 320];
-        crate::wm::setup_artwork(&mut frame, 640, 320, wallpaper);
+        crate::wm::fill_wallpaper(&mut frame, 640, 320, wallpaper);
         let mut image = slint::SharedPixelBuffer::<Rgb8Pixel>::new(640, 320);
         for (dst, pixel) in image.make_mut_slice().iter_mut().zip(frame) {
             let [_, r, g, b] = pixel.to_be_bytes();
@@ -374,6 +386,9 @@ impl Ui {
                     let value = field.as_mut().unwrap();
                     match key {
                         Key::Backspace => {
+                            if let Some(last) = value.last_mut() {
+                                zeroize::Zeroize::zeroize(last);
+                            }
                             value.pop();
                         }
                         Key::Char(c @ 32..=126) if value.len() < 64 => value.push(c),
@@ -384,12 +399,13 @@ impl Ui {
                     focus = 0;
                     let tail = &value[value.len().saturating_sub(26)..];
                     self.view.set_field(if secret {
-                        "*".repeat(tail.len()).as_str().into()
+                        (&"**************************"[..tail.len()]).into()
                     } else {
                         core::str::from_utf8(tail).unwrap_or("").into()
                     });
                 }
-                _ => unsafe { core::arch::asm!("hlt") },
+                _ => crate::task::park(crate::smp::idle::Reason::Input,
+                    || keyboard::pending() || mouse::pending()),
             }
             self.view.set_focused(focus as i32);
         };
@@ -421,7 +437,8 @@ impl Ui {
         action: &str,
     ) -> Option<Zeroizing<Vec<u8>>> {
         self.show(step, title, hint, &[action, tr("Back", "Volver")], true);
-        let mut value = Zeroizing::new(Vec::with_capacity(64));
+        let mut value = Zeroizing::new(Vec::new());
+        value.try_reserve_exact(64).ok()?;
         let submitted = self.interact(2, Some(&mut value), secret, false) == 0;
         if secret {
             keyboard::flush()
@@ -465,13 +482,38 @@ impl Ui {
         self.paint();
     }
     #[cfg(feature = "installer-media")]
+    pub fn begin_install(&mut self) {
+        self.phase = None;
+        self.last_poll = timer::monotonic() / 1_000_000;
+        self.max_gap = 0;
+        let (r, w) = crate::block::sector_counts();
+        self.counters = (r, w, crate::block::barriers());
+    }
+
+    #[cfg(feature = "installer-media")]
+    pub fn end_install(&mut self) {
+        let (r, w) = crate::block::sector_counts();
+        let barriers = crate::block::barriers();
+        let gap = self
+            .max_gap
+            .max(timer::monotonic() / 1_000_000 - self.last_poll);
+        diagnostics::record(format_args!(
+            "[install] read={} written={} barriers={} max_poll_gap_ms={}\n",
+            r.saturating_sub(self.counters.0) * 512,
+            w.saturating_sub(self.counters.1) * 512,
+            barriers - self.counters.2,
+            gap
+        ), false);
+    }
+
+    #[cfg(feature = "installer-media")]
     pub fn progress(
         &mut self,
         phase: super::deploy::Phase,
         done: usize,
         total: usize,
     ) -> Result<(), &'static str> {
-        let now = timer::ticks();
+        let now = timer::monotonic() / 1_000_000;
         use super::deploy::Phase::*;
         let (en, es) = match phase {
             Media => ("Checking installation media", "Verificando el medio"),
@@ -480,6 +522,10 @@ impl Ui {
                 "Verificando la copia interrumpida",
             ),
             Scan => ("Checking every sector", "Comprobando todos los sectores"),
+            Areas => (
+                "Checking installation areas",
+                "Comprobando zonas de instalación",
+            ),
             Copy => ("Copying offline payload", "Copiando el sistema"),
             Verify => ("Verifying disk", "Verificando el disco"),
             First => (
@@ -493,9 +539,11 @@ impl Ui {
             Publish => ("Publishing first run", "Preparando el primer inicio"),
         };
         let title = tr(en, es);
-        if Some(phase) != self.phase || phase == Media {
+        let changed = Some(phase) != self.phase;
+        if changed {
             self.phase = Some(phase);
             self.started = now;
+            self.log.try_reserve(title.len() + 1).map_err(|_| "Insufficient memory for installation log")?;
             self.log.push_str(title);
             self.log.push('\n');
             self.section = tr("INSTALLATION", "INSTALACIÓN");
@@ -507,9 +555,24 @@ impl Ui {
                 if phase.cancellable() { &cancel } else { &[] },
                 false,
             );
-            diagnostics::serial_puts(&format!("{en}\n"));
+            diagnostics::record(format_args!("{en}\n"), false);
             self.view.set_help("".into());
-        } else if done < total && now - self.last_progress < 10 {
+        }
+        // Service input independently of the more expensive text layout.
+        if changed || now - self.last_poll >= 20 || done == total {
+            self.max_gap = self.max_gap.max(now - self.last_poll);
+            self.last_poll = now;
+            let key = self.events();
+            if phase.cancellable()
+                && (matches!(key, Some(Key::Escape | Key::Enter)) || self.reply.take() == Some(0))
+            {
+                return Err("Installation cancelled. Retry with the same disk, media, sizes and confirmation.");
+            }
+            if mouse::position() != self.cursor {
+                self.paint();
+            }
+        }
+        if !changed && now - self.last_progress < 100 && (done < total || total == 0) {
             return Ok(());
         }
         self.last_progress = now;
@@ -518,33 +581,39 @@ impl Ui {
             return Ok(());
         }
         let elapsed = now - self.started;
-        let eta = if elapsed >= 500 && done >= total / 20 && done != 0 {
+        let eta = if elapsed >= 300 && done > 0 && done < total {
+            let seconds = (elapsed as u128 * (total - done) as u128).div_ceil(done as u128 * 1000);
             format!(
-                "\n{}: ~{} s",
+                "\n{}: ~{}:{:02}",
                 tr("Time left in this step", "Tiempo restante de este paso"),
-                elapsed * (total - done) as u64 / done as u64 / 100
+                seconds / 60,
+                seconds % 60
             )
         } else {
             String::new()
         };
-        self.view.set_detail(
+        let (div, unit) = if total >= 2048 {
+            (2048, "MiB")
+        } else {
+            (2, "KiB")
+        };
+        let detail = if matches!(phase, First | Second) && done == total {
             format!(
-                "{title}\n{}%   /   {done} {} {total} {}{eta}",
-                100 * done / total,
-                tr("of", "de"),
-                tr("sectors", "sectores")
+                "{title}\n{}",
+                tr("Checking ext4 and journal", "Verificando ext4 y el diario")
             )
-            .as_str()
-            .into(),
-        );
+        } else {
+            format!(
+                "{title}\n{}%   /   {} {} {} {unit}{eta}",
+                100 * done / total,
+                done / div,
+                tr("of", "de"),
+                total.div_ceil(div)
+            )
+        };
+        self.view.set_detail(detail.as_str().into());
         self.view.set_progress(done as f32 / total as f32);
         self.paint();
-        let key = self.events();
-        if phase.cancellable()
-            && (matches!(key, Some(Key::Escape | Key::Enter)) || self.reply.take() == Some(0))
-        {
-            return Err("Installation cancelled. Retry an interrupted copy with the same media and partition sizes.");
-        }
         Ok(())
     }
 }
@@ -552,6 +621,6 @@ impl Drop for Ui {
     fn drop(&mut self) {
         let _ = self.view.hide();
         keyboard::flush();
-        mouse::flush_events();
+        mouse::isolate();
     }
 }

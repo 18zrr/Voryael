@@ -8,13 +8,13 @@ Follow all existing instructions in `DEVELOPMENT_RULES.md`, `INTERFACES.md`,
 Voryael is an independent operating system written primarily in Rust, with
 assembly for the boot entry points. It has its own custom monolithic x86_64
 kernel, its own graphical environment (**Voryael UI**, **Afterglow** theme) and
-its own native filesystem (**Voryael FS v5**). It is not a Linux distribution
+a native Rust **ext4/JBD2** implementation. It is not a Linux distribution
 and no native component may depend on a Linux compatibility layer.
 
 - Repository: https://github.com/18zrr/Voryael
 - Development branch: `overhaul/rebirth`
 - Published release: **Voryael v0.7.0 — Pulsar**
-- Current development identity: **Voryael v0.7.0 — Pulsar**
+- Current development identity: **Voryael v0.7.1 — Pulsar**
 
 Continue from the existing codebase. Do not restart the project from scratch.
 Preserve existing working functionality, component and application names,
@@ -23,7 +23,7 @@ branding, architecture and visual identity.
 ## Permanent release codename policy
 
 Official format: **Voryael v<version> — <codename>**.
-Current development identity: **Voryael v0.7.0 — Pulsar**.
+Current development identity: **Voryael v0.7.1 — Pulsar**.
 
 | Version series | Codename |
 |---|---|
@@ -60,7 +60,7 @@ Current development identity: **Voryael v0.7.0 — Pulsar**.
    and generated distribution filenames.
 6. GitHub titles use the official format. Obtain the title with
    `python3 tools/release_metadata.py title`. Artifact names use lowercase
-   codenames, e.g. `voryael-v0.7.0-pulsar-x86_64.iso`. Keep semantic-version
+   codenames, e.g. `voryael-v0.7.1-pulsar-x86_64.iso`. Keep semantic-version
    Git tags such as `v0.3.1`; never rename existing tags.
 7. ASCII-only framebuffer fonts may display `-` instead of the em dash.
    Preserve the canonical Unicode title in metadata and documentation.
@@ -119,7 +119,7 @@ Preserve the existing directory organization instead of introducing new ones:
 - `boot/` — bootloader configuration.
 - `kernel/` — custom kernel and architecture-specific code.
 - `drivers/` — hardware drivers.
-- `filesystem/voryael-fs/` — filesystem implementation.
+- `filesystem/storage/` — native ext4/JBD2, VFS and external filesystem drivers.
 - `gui/voryael-ui/` — graphical environment.
 - `installer/` — native graphical installer.
 - `userland/` — native applications and SDK.
@@ -228,15 +228,16 @@ Artifact naming uses the authorized version number and its lowercase codename:
 - `voryael-v<version>-<codename>-x86_64-uefi.img`
 - `voryael-v<version>-<codename>-SHA256SUMS`
 
-For the current series: `voryael-v0.7.0-pulsar-x86_64-installer.iso`,
-`voryael-v0.7.0-pulsar-x86_64-live.iso`.
+For the current series: `voryael-v0.7.1-pulsar-x86_64-installer.iso`,
+`voryael-v0.7.1-pulsar-x86_64-live.iso`.
 
 1. Always maintain a copy of every successfully generated ISO in both
    locations, and create the secondary archive directory if it is missing.
-2. Preserve all previous versioned ISO images. Never overwrite published
-   release artifacts, and never delete previous images without explicit
-   permission. If an unpublished versioned filename already exists and the new
-   build differs, keep the previous build separately.
+2. Never overwrite or delete published release artifacts. For unpublished
+   local development builds of the current version, replace the canonical
+   versioned ISO and aliases in place after building a verified staging copy;
+   do not accumulate hash-suffixed copies. Remove superseded development ISOs
+   only on explicit request.
 3. Update the latest `voryael.iso` alias in both directories and keep installer
    and Live images separately identifiable.
 4. Verify SHA256 checksums after copying and ensure both copies are identical.

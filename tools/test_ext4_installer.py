@@ -19,8 +19,9 @@ def inspect(file, work, record, slot, stage, *, apps=False):
     sb = system_update.copy_profile(file, start, size, image)
     assert sb[104:120] == uuid and system_update.valid_header(sb, size)
     with image.with_suffix(".log").open("wb") as log:
-        for cmd in (["e2fsck", "-fn"], ["dumpe2fs", "-h"]):
-            subprocess.run([*cmd, image], check=True, stdout=log, stderr=subprocess.STDOUT)
+        log.write(system_update.check_ext4(image))
+        log.flush()
+        subprocess.run(["dumpe2fs", "-h", image], check=True, stdout=log, stderr=subprocess.STDOUT)
         def debug(cmd):
             return subprocess.check_output(["debugfs", "-R", cmd, image], text=True, stderr=log)
         stat = debug("stat /profile")
@@ -104,6 +105,45 @@ def wrong_uuid(work):
     print("PASS: substituted root UUID refused before login and staging, disk unchanged")
 
 
+def repair_copy(work):
+    """Damage a counter only in a copy of the clean 192 MiB QA installation."""
+    import repair_ext4
+    src = work / "blank.img"
+    assert src.is_file() and not src.is_symlink() and src.stat().st_size == system_update.SIZE
+    case = work / "repair"
+    case.mkdir(mode=0o700)
+    damaged, output, tree = (case / n for n in ("damaged.img", "recovered.img", "owner.ext4"))
+    original = system_update.digest(src)
+    shutil.copyfile(src, damaged)
+    with damaged.open("r+b") as disk:
+        system_update.copy_profile(disk, 2 << 20, 16 << 20, tree)
+        subprocess.run(["debugfs", "-w", "-R", "ssv free_blocks_count 1111", tree], check=True)
+        disk.seek(2 << 20)
+        disk.write(tree.read_bytes())
+    fingerprint = system_update.digest(damaged)
+    assert fingerprint != original
+    try:
+        system_update.layout(damaged)
+    except (ValueError, subprocess.CalledProcessError):
+        pass
+    else:
+        raise AssertionError("updater accepted an inconsistent allocation counter")
+    repair_ext4.repair(damaged, output)
+    assert system_update.digest(damaged) == fingerprint and system_update.digest(src) == original
+    with output.open("rb") as disk:
+        system_update.copy_profile(disk, 2 << 20, 16 << 20, tree)
+    assert subprocess.check_output(["debugfs", "-R", "cat /profile/private", tree]) == b"protected"
+    recovered = system_update.digest(output)
+    try:
+        repair_ext4.repair(damaged, output)
+    except FileExistsError:
+        pass
+    else:
+        raise AssertionError("existing repair destination replaced")
+    assert system_update.digest(output) == recovered
+    print("PASS: inconsistent counters refused, checked repair on a new copy, source and data preserved")
+
+
 if __name__ == "__main__":
     import test_installer
     parser = argparse.ArgumentParser(description=__doc__)
@@ -119,3 +159,4 @@ if __name__ == "__main__":
     print("Installed kernel SHA256:", hashlib.sha256(actual).hexdigest())
     if not args.uefi:
         wrong_uuid(args.work)
+        repair_copy(args.work)

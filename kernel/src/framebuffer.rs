@@ -7,12 +7,6 @@ use crate::diagnostics;
 use crate::font::{blend, COL_PITCH, FONT, GLYPH_HEIGHT, GLYPH_WIDTH, ROW_PITCH};
 use crate::sync::SpinLock;
 
-extern "C" {
-    static mb2_info_ptr: u64;
-    static mb2_magic: u64;
-    static mb2_valid: u32;
-}
-
 #[repr(C)]
 struct Mb2FramebufferTag {
     tag_type: u32,
@@ -167,14 +161,6 @@ fn mapped(fb: &Framebuffer, x: usize, y: usize) -> (usize, usize) {
     )
 }
 
-/// ACPI RSDP pointer reported by the Multiboot2 ACPI tag (type 14).
-static mut MB2_RSDP: u64 = 0;
-
-/// Return the RSDP pointer supplied by the bootloader, if any.
-pub fn mb2_rsdp() -> u64 {
-    unsafe { MB2_RSDP }
-}
-
 /// Parse Multiboot2 tags and initialise the framebuffer if one was provided.
 pub fn init() {
     if let Some(fb) = crate::limine::framebuffer() {
@@ -191,64 +177,22 @@ pub fn init() {
         }
     }
 
-    // `mb2_magic` is kept for diagnostics; the validity flag is set in asm.
-    let _ = unsafe { mb2_magic };
-    if unsafe { mb2_valid } == 0 {
-        return;
-    }
-
-    let base = unsafe { mb2_info_ptr } as usize;
-    if base == 0 {
-        return;
-    }
-
-    let total_size = unsafe { read_unaligned(base as *const u32) } as usize;
-    if total_size < 16 || total_size > 1024 * 1024 {
-        return;
-    }
-
-    let mut offset = 8usize;
-    while offset + 8 <= total_size {
-        let tag_type = unsafe { read_unaligned((base + offset) as *const u32) };
-        if tag_type == 0 {
-            break;
-        }
-        let tag_size = unsafe { read_unaligned((base + offset + 4) as *const u32) } as usize;
-        if tag_size < 8 || offset + tag_size > total_size {
-            break;
-        }
-
-        if tag_type == 14 && tag_size >= 16 {
-            // ACPI tag: on BIOS the RSDP structure is embedded inline; on EFI
-            // it is a pointer to the structure.
-            let data = base + offset + 8;
-            let signature = unsafe { core::slice::from_raw_parts(data as *const u8, 8) };
-            if signature == b"RSD PTR " {
-                unsafe { MB2_RSDP = data as u64 };
-            } else {
-                unsafe {
-                    MB2_RSDP = read_unaligned(data as *const u64);
-                }
-            }
-        }
-
-        if tag_type == 8 && tag_size >= core::mem::size_of::<Mb2FramebufferTag>() {
-            let tag = unsafe { &*((base + offset) as *const Mb2FramebufferTag) };
-            if tag.bpp == 32 && tag.framebuffer_type == 1 {
-                *FRAMEBUFFER.lock() = Some(Framebuffer {
-                    address: tag.address as usize,
-                    pitch: tag.pitch as usize,
-                    width: tag.width as usize,
-                    height: tag.height as usize,
-                    bytes_per_pixel: (tag.bpp / 8) as usize,
-                });
-            }
-        }
-
-        offset += (tag_size + 7) & !7;
-    }
-
-    if FRAMEBUFFER.lock().is_some() {
+    let Some(bytes) = crate::legacy::tag(8) else { return };
+    if bytes.len() < core::mem::size_of::<Mb2FramebufferTag>() { return; }
+    // SAFETY: the complete integer-only tag is inside the boot data.
+    let tag = unsafe { read_unaligned(bytes.as_ptr().cast::<Mb2FramebufferTag>()) };
+    let bytes = u64::from(tag.pitch) * u64::from(tag.height);
+    if tag.bpp == 32 && tag.framebuffer_type == 1 && tag.width != 0 && tag.height != 0
+        && tag.width <= tag.pitch / 4 && tag.address >= 4096
+        && tag.address.checked_add(bytes).is_some_and(|end| end <= 1 << 32)
+    {
+        *FRAMEBUFFER.lock() = Some(Framebuffer {
+            address: tag.address as usize,
+            pitch: tag.pitch as usize,
+            width: tag.width as usize,
+            height: tag.height as usize,
+            bytes_per_pixel: 4,
+        });
         diagnostics::debug("framebuffer detected");
     }
 }
@@ -949,13 +893,12 @@ pub fn recovery_repaint() {
     }
 }
 
-fn recovery_scroll_locked(fb: &Framebuffer, console: &mut RecoveryConsole) {
+fn recovery_scroll_locked(console: &mut RecoveryConsole) {
     for row in 0..console.rows.saturating_sub(1) {
         console.lines[row] = console.lines[row + 1];
     }
     console.lines[console.rows.saturating_sub(1)] = [0; RECOVERY_MAX_COLS];
     console.row = console.rows.saturating_sub(1);
-    recovery_repaint_locked(fb, console);
 }
 
 fn recovery_erase_cursor(fb: &Framebuffer, console: &RecoveryConsole) {
@@ -980,6 +923,14 @@ fn recovery_draw_cursor(fb: &Framebuffer, console: &RecoveryConsole) {
 
 /// Write one byte to the recovery console.
 pub fn recovery_putc(byte: u8) {
+    recovery_write(&[byte]);
+}
+
+/// Keep scrolling independent of the screen resolution. Compare the
+/// fixed text cells once per chunk and paint only the final differences.
+/// The console must work even when no further heap growth is possible.
+#[inline(never)]
+fn recovery_write(bytes: &[u8]) {
     let mut console = RECOVERY.lock();
     if !console.active {
         return;
@@ -989,59 +940,58 @@ pub fn recovery_putc(byte: u8) {
         return;
     };
     recovery_erase_cursor(fb, &console);
-
-    match byte {
-        b'\n' => {
-            console.col = 0;
-            console.row += 1;
-        }
-        b'\r' => console.col = 0,
-        0x08 => {
-            if console.col > 0 {
-                let row = console.row;
-                let col = console.col - 1;
-                console.col = col;
+    let before = console.lines;
+    for &byte in bytes {
+        match byte {
+            b'\n' => {
+                console.col = 0;
+                console.row += 1;
+            }
+            b'\r' => console.col = 0,
+            0x08 if console.col > 0 => {
+                console.col -= 1;
+                let (row, col) = (console.row, console.col);
                 console.lines[row][col] = b' ';
-                let (x, y) = recovery_cell(console.cols, console.rows, fb, row, col);
-                fill_rect_locked(fb, x, y, COL_PITCH, ROW_PITCH, RECOVERY_BG);
             }
-        }
-        b'\t' => {
-            for _ in 0..4 {
-                recovery_putc_locked(fb, &mut console, b' ');
+            b'\t' => {
+                for _ in 0..4 { recovery_putc_locked(&mut console, b' '); }
             }
+            0x20..=0x7e => recovery_putc_locked(&mut console, byte),
+            _ => {}
         }
-        byte if (0x20..=0x7E).contains(&byte) => {
-            recovery_putc_locked(fb, &mut console, byte);
+        if console.row >= console.rows {
+            recovery_scroll_locked(&mut console);
         }
-        _ => {}
     }
 
-    if console.row >= console.rows {
-        recovery_scroll_locked(fb, &mut console);
+    for (row, old) in before.iter().enumerate().take(console.rows) {
+        if *old == console.lines[row] { continue; }
+        for (col, &previous) in old.iter().enumerate().take(console.cols) {
+            let byte = console.lines[row][col];
+            if byte == previous { continue; }
+            let (x, y) = recovery_cell(console.cols, console.rows, fb, row, col);
+            fill_rect_locked(fb, x, y, COL_PITCH, ROW_PITCH, RECOVERY_BG);
+            if byte != 0 { draw_byte(fb, x, y, byte, RECOVERY_FG); }
+        }
     }
     recovery_draw_cursor(fb, &console);
 }
 
-fn recovery_putc_locked(fb: &Framebuffer, console: &mut RecoveryConsole, byte: u8) {
+fn recovery_putc_locked(console: &mut RecoveryConsole, byte: u8) {
     console.lines[console.row][console.col] = byte;
-    let (x, y) = recovery_cell(console.cols, console.rows, fb, console.row, console.col);
-    draw_byte(fb, x, y, byte, RECOVERY_FG);
     console.col += 1;
     if console.col >= console.cols {
         console.col = 0;
         console.row += 1;
         if console.row >= console.rows {
-            recovery_scroll_locked(fb, console);
+            recovery_scroll_locked(console);
         }
     }
 }
 
 /// Write a string to the recovery console.
 pub fn recovery_puts(message: &str) {
-    for &byte in message.as_bytes() {
-        recovery_putc(byte);
-    }
+    for bytes in message.as_bytes().chunks(8192) { recovery_write(bytes); }
 }
 
 /// Start the text recovery console on the graphical framebuffer.

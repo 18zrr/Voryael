@@ -129,7 +129,10 @@ export component Installer inherits Window {
                     height: root.compact ? 86px : 136px;
                     border-radius: 16px;
                     clip: true;
-                    Image { source: root.artwork; image-fit: cover; }
+                    Image {
+                        width: parent.width; height: parent.height;
+                        source: root.artwork; image-fit: cover;
+                    }
                     Rectangle { x: parent.width * 0.25; y: parent.height * 0.75; width: 50%; height: 16%; border-radius: 8px;
                         background: #18152c;
                         Rectangle { x: 8px; y: 4px; width: 20%; height: parent.height - 8px; border-radius: 4px; background: root.accent; }

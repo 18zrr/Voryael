@@ -59,6 +59,20 @@ pub fn serial_puts(message: &str) {
     serial_write(message, false);
 }
 
+/// Format a short diagnostic without a heap allocation. Pin the whole
+/// record so preemption cannot interleave its individual arguments.
+pub(crate) fn record(args: core::fmt::Arguments<'_>, console: bool) {
+    struct Writer(bool);
+    impl core::fmt::Write for Writer {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            if self.0 { puts(text); } else { serial_puts(text); }
+            Ok(())
+        }
+    }
+    let _pin = crate::cpu::Pin::new();
+    let _ = core::fmt::write(&mut Writer(console), args);
+}
+
 /// Print a u64 in decimal to COM1 only.
 pub fn serial_put_dec(mut value: u64) {
     if value == 0 {

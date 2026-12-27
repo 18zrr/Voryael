@@ -6,6 +6,7 @@ use super::{
     ui::Ui, Record, Relaxed, Result, ACCOUNT_LBA, MAGIC, PENDING, PENDING_ROOT, ROOT_MAGIC,
     SPANISH,
 };
+use crate::wm::Wallpaper;
 use alloc::format;
 use voryael_install_ui::Message;
 use voryael_install_ui::{
@@ -114,7 +115,10 @@ pub(super) fn start() -> Result<bool> {
     drop(ui);
     activate(&ready, 0)?;
     if let Some(profile) = transfer {
-        if let Err(e) = super::profiles::save(profile.clone()) {
+        if let Err(e) = profile.try_copy()
+            .ok_or("Insufficient memory to save Wi-Fi profile")
+            .and_then(super::profiles::save)
+        {
             crate::notifications::post("Settings", e);
         }
         if let Err(e) = crate::wifi::connect(profile) {
@@ -217,17 +221,14 @@ fn account(ui: &mut Ui, r: &mut Record, slot: usize) -> Result<bool> {
 
 fn appearance(ui: &mut Ui, r: &mut Record) -> bool {
     loop {
-        ui.preview(r[290], r[291]);
+        let selected = Wallpaper::from_id(r[291]).unwrap_or(Wallpaper::DEFAULT);
+        ui.preview(r[290], selected);
         let accent = format!(
             "{}: {}",
             tr("Accent", "Acento"),
             crate::wm::ACCENT_NAMES[r[290] as usize]
         );
-        let wallpaper = format!(
-            "{}: {}",
-            tr("Wallpaper", "Fondo"),
-            ["Landscape", "Gradient", "Meridian"][r[291] as usize]
-        );
+        let wallpaper = format!("{}: {}", tr("Wallpaper", "Fondo"), selected.label());
         match ui.pick(
             Screen::ThemeSelection.initial(),
             text(Message::ThemeSelectionScreenTitle),
@@ -242,7 +243,7 @@ fn appearance(ui: &mut Ui, r: &mut Record) -> bool {
         ) {
             0 if ui.signal("onNextClicked_") == [Act("next")] => return true,
             1 => r[290] = (r[290] + 1) % 4,
-            2 => r[291] = (r[291] + 1) % 3,
+            2 => r[291] = selected.next().id(),
             3 => ui.access(),
             _ if ui.signal("onReturnClicked_") == [Act("return")] => return false,
             _ => {}
@@ -253,7 +254,7 @@ fn wizard(ui: &mut Ui, pending: &Record) -> Result<Record> {
     let mut ready = Zeroizing::new(*pending);
     ready[..8].copy_from_slice(MAGIC);
     ready[308..].fill(0);
-    ready[291] = 2;
+    ready[291] = Wallpaper::DEFAULT.id();
     // A disconnected installation must also work when a cable appears later.
     ready[289] = 1;
     ui.section = tr("VORYAEL  /  FIRST RUN", "VORYAEL  /  PRIMER INICIO");
@@ -275,7 +276,7 @@ fn wizard(ui: &mut Ui, pending: &Record) -> Result<Record> {
             ) {
                 0 => stage = 1,
                 1 => ui.access(),
-                2 => crate::acpi::shutdown(),
+                2 => crate::acpi::shutdown(ui.touch.take()),
                 _ => {}
             },
             1 | 2 => {

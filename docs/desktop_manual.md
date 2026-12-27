@@ -1,4 +1,4 @@
-# Voryael v0.7.0 — Pulsar desktop guide
+# Voryael v0.7.1 — Pulsar desktop guide
 
 **Start menu (Launchpad):** tap either **Windows key** (Super) to open the
 menu. Type an app name and press Enter to launch it. Tap the key again or
@@ -49,9 +49,11 @@ also clear it. In Control Center use Tab or arrows, Enter to activate, Esc to cl
 **Voryael Settings:** choose a page in the sidebar (tabs on narrow windows), or
 use Tab/Shift+Tab. On System, click the interval button or press Enter to
 cycle Monitor's sampling interval. Settings persist in the writable user profile.
-Display changes require a supported guest adapter. On **Style**, **Restore
-defaults** asks before restoring the lilac accent, Meridian wallpaper,
-Balanced preset and standard motion.
+Display changes require a supported guest adapter. On **Style**, click the
+wallpaper name beside the four color swatches to cycle through **Lone Pine**,
+**Dunes**, **Frost**, **City Rain**, **Peaks** and **Onyx**. The desktop
+updates immediately. **Restore defaults** asks before restoring the lilac
+accent, Lone Pine wallpaper, Balanced preset and standard motion.
 Choose **Restore** (Enter) or **Cancel** (Esc). Resolution and Monitor
 preferences are unaffected. A failed save is reported as session-only.
 On **About**, **Copy system information** copies the OS release, kernel
@@ -102,7 +104,8 @@ Click to open, focus, minimize or restore. Middle-click Explorer for another
 window. Click its grouped icon to cycle. Right-click for window actions or
 choose a window in the hover card. **F6** focuses apps, arrows move,
 Ctrl+arrows reorder pins, Enter activates, Space opens actions, Esc cancels.
-The dock's Terminal opens the interactive system shell. Launchpad Terminal,
+New sessions start with no windows open. Press **Super+Enter** or click
+**Terminal** in the dock to open the interactive system shell. Launchpad Terminal,
 Code and Photos use the installed foreground app interface. Photos starts
 with file selection; Disks is modal. Only a visible Browser can supply a
 live thumbnail. Other cards show window placement, space and status.
@@ -226,7 +229,7 @@ Scroll for storage, boot and
 input details. Use `tasks` in Terminal for the raw task counters.
 Press **S** to switch between CPU share (highest first) and ID (lowest first).
 Press **D** to reverse the current order. Column and direction are saved on
-writable Voryael FS. Missing or unsupported sort settings use ascending ID.
+writable ext4 profile. Missing or unsupported sort settings use ascending ID.
 Ctrl+F filters names; Enter keeps
 the filter and Esc clears it. Disk counters are successful 512-byte PIO
 sector transfers since boot, including metadata I/O.
@@ -245,7 +248,7 @@ Volume control is unavailable. Logout clears both
 notification history and the clipboard.
 
 **Screenshot:** press **F10** to save the desktop, including the pointer, to
-the root of the mounted Voryael FS volume. Press **F3** for the notification
+the root of the current ext4 profile. Press **F3** for the notification
 with its filename (for example, `/Screenshot-0001.qoi`) or a save error.
 Captures use lossless QOI at the guest resolution and never replace an
 existing file. Explorer's **F5** refreshes the listing.
@@ -289,8 +292,15 @@ show a Locations sidebar with the volume root, subfolders from the listing, and
 recent folders from the active tab. Ctrl+F filters the current folder by name on Enter;
 Esc or the highlighted **Clear** button clears the filter. Click **Name** or **Kind** to sort; click the active
 header again to reverse direction. Grid/List or Ctrl+G changes the view.
-The active tab's view, sort column, and direction are remembered on writable
-Voryael FS, including after reboot.
+The active tab's view, sort column, and direction survive reboot on
+installed and [persistent Live profiles](wiki/Filesystems.md#live-profiles).
+Ordinary Live and Try sessions are temporary. Check **Settings → Storage →
+ext4 profile** before saving. `USB (persistent)` confirms a successful
+mount. `RAM (temporary)` means changes disappear on reboot, including
+when the requested USB volume was unavailable. Explorer copies large
+files in chunks and publishes them after flushing. If a copy is interrupted,
+check for a private `.copy-*.part` before retrying. Keep the source until
+you have verified the finished copy.
 
 Click **Path** in the breadcrumb bar or press **Ctrl+L** to enter a folder path: `/` starts at the volume root, while a
 relative path starts in the current tab's folder. `.` and `..` are supported.
@@ -313,9 +323,10 @@ Click the checkbox on a row or card, or press **Space**, to mark or unmark it
 for transfer. The accent outline indicates the current entry; checkmarks stay
 visible when you move to another entry. Ctrl+C copies the marked files
 (or the current file); Ctrl+X prepares files or directories for moving.
-Navigate to another directory and press Ctrl+V. Copy accepts files up to
-256 KiB; moving preserves the inode, including directory contents. Each item
-commits atomically. A collision stops the batch without overwriting; the
+Navigate to another directory and press Ctrl+V. Copy skips sparse holes and
+creates a private file (mode `0600`). Move preserves the inode, including
+directory contents. Each item appears under its final name atomically.
+A collision stops the batch without overwriting; the
 status reports the completed count and remaining items can be retried.
 Delete and the Rename toolbar button act on the **current** row only.
 
@@ -362,6 +373,10 @@ the current command line; Ctrl+V inserts the first line without executing it.
 
 Ctrl+S saves and keeps editing. Ctrl+Shift+S opens Save As: enter a new name
 in the current folder, then Enter. Esc returns to the editor.
+If another writer changes the file, deletes it or replaces it with a new
+file, Explorer refuses the save and keeps the draft open. Use Save As with
+an unused name to recover it. The original folder must still exist on the
+same account volume. Reopen the other file to inspect its latest contents.
 
 Esc or the window close control asks before losing unsaved changes:
 **S** saves and closes, **D** discards, **Esc** cancels. A failed save retains
@@ -369,7 +384,7 @@ the draft. Desktop session actions also stop for an unsaved draft; resolve it
 then retry the session action.
 
 Documents are limited to 4 KiB of printable ASCII and LF newlines. There is no
-Unicode editor or undo history. File copy is limited to 256 KiB.
+Unicode editor or undo history. This editing limit does not apply to Explorer copies.
 
 ## Network and Internet
 

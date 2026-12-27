@@ -8,10 +8,20 @@ double fault. The active gates include:
 
 - vectors 0–31: CPU exceptions
 - vectors 32–47: legacy IRQ vectors (IOAPIC routes or remapped 8259A PIC)
-- vectors 80–82: PCI device messages, with 82 reserved for Intel Gen3
-  MSI. The handler increments the counter and issues an APIC EOI. Firmware
-  processing runs on the boot processor outside the ISR.
-- vectors 240–242: wake, TLB flush and local quantum; 255: spurious (no EOI)
+- vectors 80–83: NVMe, xHCI, Intel Gen3 and Ethernet device messages.
+  NVMe and xHCI signal armed waiters and can forward a wake to an AP.
+  Ethernet sets a pending flag; the network stack runs outside the ISR.
+- vectors 240–243: wake, TLB flush, local quantum and reschedule;
+  244: generation-checked CPU sampling for `cpustat`;
+  255: spurious (no EOI). Concurrent invalidation senders use distinct
+   ranges and pending bits, so a coalesced interrupt can acknowledge each.
+
+The BSP keeps the boot table. After validating a prospective AP against
+the MADT and Limine lists, the BSP reserves one page above the allocator
+reserve, copies all 256 gates and retains the page until reset. Only then
+does it publish the AP entry point. The AP loads its IDTR through the
+supervisor-only NX direct map after installing its own GDT. If allocation
+fails, startup stops adding processors and uses the already admitted set.
 
 ## Routing and time
 
@@ -19,7 +29,9 @@ The PIC starts at 0x20 (master) and 0x28 (slave). When supported, MADT
 overrides route PIT, keyboard and PS/2 mouse through the IOAPIC to the
 BSP. The PIC remains a fallback (`noioapic` on development boots). The
 active controller receives EOI. PIT channel 0 uses mode 2, divisor 11932,
-for ABI v1's approximately 100 Hz tick. The APIC quantum does not advance
+for ABI v1's approximately 100 Hz tick. During S0 suspend the PIT runs
+at 20 Hz and advances five ABI ticks per interrupt. The first interrupt
+after a halt closes the processor's idle interval. The APIC quantum does not advance
 that counter. Monotonic time prefers an invariant TSC with a CPUID.15H
 frequency in the range 1 MHz–20 GHz, then 64-bit HPET, then the PIT.
 The invariant bit alone is insufficient. RTC supplies the wall-clock
@@ -37,8 +49,9 @@ operator-provisioned QEMU journal.
 
 ## Page faults
 
-CPL3 faults capture CR2 on the executing CPU. The BSP handles valid
-anonymous and private copy-on-write faults after the user slice stops.
+CPL3 faults capture CR2 on the executing CPU. A sole BSP lane can
+resolve bounded memory faults locally. Concurrent slices join before
+the broker changes PTEs, reclaims caches or performs disk I/O.
 Invalid access terminates the offending process. The PVH test page is
 separate from [native memory management](Memory-Management.md).
 
@@ -49,8 +62,9 @@ keyboard IRQ stores translated characters in a buffer and raw scancodes in a
 separate 16-entry ring used by the F12 orientation toggle.
 
 The mouse IRQ assembles three-byte PS/2 packets and pushes movement and button
-events into a 128-entry queue. USB HID reports are polled from the shell loop
-and appended to the same queue. The shell loop drains the queue and feeds the
+events into a 128-entry queue. The xHCI driver keeps up to 16 disjoint
+input buffers armed per keyboard or mouse and matches each completion by TRB.
+The shell loop drains reports and feeds the
 window manager, so neither the interrupt handler nor USB polling draws.
 
 See [Scheduling](Scheduling.md) and [Graphics](Graphics.md).

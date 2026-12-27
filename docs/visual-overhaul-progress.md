@@ -1,5 +1,673 @@
 # Voryael desktop engineering log
 
+## Pulsar kernel media checks
+
+### Release screenshots for v0.7.1
+
+[DONE] `docs/screenshots/pulsar/v0.7.1/` adds 17 full-resolution QEMU
+captures referenced by `README.md`: the Lone Pine default desktop, Dunes,
+Frost, City Rain, Peaks and Onyx wallpapers, Terminal, Browser, tiled
+windows, workspace overview, dock pins, shell tabs, installer welcome,
+storage layout, first run and sign-in. These captures came from the `k4j`
+media; the subsequent `k4k` source changes cover scheduling and thread
+snapshots rather than these scenes. `final-startup` and `final-wallpapers`
+re-verified graphical startup, terminal closure and all six wallpapers on
+the released Live ISO. The earlier v0.7.0 gallery remains in
+`docs/screenshots/pulsar/` and in the collapsed section of `README.md`.
+
+### Login and memory on k4j
+
+[DONE] `j-check-admission` verified five original NVMe login trials,
+14 private boots and 12 boots from the new installed link. The private
+and production installed binaries differ: the generated Slint source
+path includes the build directory. Both embed the same `apps.tar`.
+The production NVMe/xHCI guests started with 5,459–5,473 buddy pages
+and retained 2,757–2,771 free frames after login. Three boots under
+each accelerator admitted login at 159 MiB. ATA PS/2 KVM and ATA UHCI
+TCG also admitted login. The 157 MiB controls refused both attempts on
+each configuration. Tests checked the source disk digest, desktop before
+the explicit Terminal shortcut, command response and shutdown. The
+password implementation and allocator reserves match `k4i` byte for byte.
+
+[DONE] `j-verify-forced` verified two private eight-vCPU NVMe guests
+under KVM and TCG. The PIT crossed after five remote loans. All seven
+APs received work, both sessions handled 26 job groups and the measured
+service ratios were 2.000 and 2.029. Adjusted frame counts remained
+489,190 and 489,189 respectively. The production binary contains neither
+test marker.
+
+[DONE] The full `j-session-original` audit checked 24 transcripts, 162
+screenshots, three lock tests, 12 grant checks and 22 S0 wake cycles.
+The four 159 MiB login and four 157 MiB refusal cases all passed. The
+sleeping BSP used 0.075–0.201% of one host CPU. This measures execution
+time in QEMU; physical power consumption and S3/S4 remain unverified.
+
+[DONE] `j-verified-layout-r2` checked 17 logs and 92 screenshots covering
+the normal layout worker, missing worker, exit, timeout, stale response,
+memory pressure, multi-output movement, Explorer retry and display modes
+through 3840×2160. The earlier audit ran before the interaction receipt
+existed. The `j-scene.png` review sheet uses the older `w-` labels for
+paths resolved by `ui_audit.py` to `j-` captures. `j-verified-ui-menus`
+checked 43 PNGs including the six wallpapers. Startup left Terminal closed.
+
+[DONE] Seven installed job sessions covered 20–26 groups each, with
+observed service ratios 1.9972–2.0349. In the 1,024-pipeline endurance
+test one syscall moved from the BSP to an AP at sample 9. The original
+fixed-placement assertion failed. `loop-j-reconcile` verified the total
+and each CPU's counts at all 17 samples: 4,096 launches, 22,534 calls,
+13,313 remote loans, zero stalls and 489,454 adjusted frames throughout
+299.166 seconds. Foreground testing measured cancellation in 0.1511 s
+and median typing latency of 9.085 ms.
+
+[DONE] `j-apps-reviewed` verified 48 owner launches, a reboot, 48 layout
+cycles with 102 replies, rendered Browser pages and HTTP routing across
+link changes. Each network model returned 2,048 UDP replies and verified
+a 128 MiB TCP stream with no transmit drops. `j-update-traces` verified
+interrupted downloads, replay refusal, key rotation, account isolation,
+failed boot and authorized rollback. The signing tests use temporary
+trust roots. The stopped guest contained the packaged system after rollback.
+
+### Installed desktop and Live: k4i
+
+[BUG] The four-vCPU NVMe/xHCI fixture failed to admit a valid login
+at 159 MiB on both KVM and TCG. The kernel reported insufficient memory
+for credential hashing and returned to the login screen. The initial
+buddy page counts were 5,416 and 5,414. `i-repeat-admission-k` succeeded
+with 5,420; `i-repeat-admission-t` again failed with 5,414. The ATA
+PS/2 and UHCI fixtures admitted login at 159 MiB. All four 157 MiB
+fixtures refused twice and kept the source image unchanged. These
+results are specific to the boot layout and attached devices.
+
+[DONE] The isolated eight-vCPU timer-crossing build passed KVM and TCG
+with seven remote jobs on mask `0xfe`, eight foreground resumptions each
+without intervening idle service and adjusted frame recovery. The
+measured service ratios were 2.0000 and 2.0221. See `i-verify-forced`
+under `target/p071/k4/`.
+
+[DONE] Reviewed `i-gallery.png`, `i-boots.png`, `i-scene.png` and
+`i-sessions.png`. Nine menus, all six wallpapers, graphical startup
+without Terminal, display changes, installed layout and fallback passed.
+`i-verified-ui-foreground` measured 150.70 ms cancellation and 7.718 ms
+median typing latency. Seven installed job sessions measured ratios of
+1.9777–2.0374. `loop-i-reconcile` verified 1,024 pipelines, 4,096 launches,
+22,534 syscalls, 13,312 remote loans, no stalls and the same adjusted
+frame count (489,440) over 296.800 s. The separate `i-session-original`
+audit failed its required count of four successful logins.
+`i-session-subset` kept both NVMe failures separate from retries. It
+verified 22 original transcripts, 158 screenshots, 22 S0 cycles, 12
+DMA grant checks, three locks, four low-memory cases and two ATA logins.
+
+### Installed desktop and Live: k4g
+
+[DONE] Reviewed `g-boots.png`, `g-gallery.png`, `g-scene.png` and
+`g-sessions.png` under `target/p071/k4/`. Nine menu cases and all six
+wallpapers passed, including returning to Lone Pine. Normal startup
+leaves Terminal closed. The session audit covered 22 software S0 cycles,
+12 grants, four low-memory refusals and four logins. Foreground checks at
+1/2/4/8/16/32 vCPUs recovered frames, cancellation took 151.56 ms and
+median typing latency was 11.395 ms. Seven installed job sessions measured
+service ratios from 1.9732 to 2.0359. The private timer-crossing sessions
+used seven remote CPUs with mask `0xfe` and observed no idle task service
+between runnable turns.
+
+[BUG] Two original layout boots missed login with empty serial logs.
+The repeats passed all ten normal and fallback scenarios under KVM and
+TCG with unchanged deadlines. `g-verified-ui-scenes-r2` checked 17 logs
+and 92 screenshots. The separate memory-pressure test required the
+matching extracted source tree. The first Browser run passed rendering,
+input, Explorer handoff, download and bookmark persistence, then missed
+the prompt on a subsequent boot. `g-servo-replay` passed all five checks
+including bookmark reopening and reduced motion. The original boot
+misses lack enough evidence to assign a cause.
+
+[DONE] The four-vCPU endurance guest ran 1,024 pipelines, 4,096 launches
+and 16 protected-file checks in 299.521 s. All 17 samples had zero stalls
+and 489,412 adjusted frames. The original `g-verified-ui-loop` failed its
+fixed CPU assignment assumption at batch nine. `loop-g-reconcile` and
+`loop-e-reconcile` independently checked every stage, output, per-CPU
+syscall count and remote loan against both raw transcripts. Both recorded
+six startup calls and exactly 22 calls per pipeline. From batch nine on,
+`k4g` had one fewer BSP call and one additional AP call (13,313 remote
+loans versus 13,312 on `k4e`). Total calls remained 22,534. The counters
+locate the placement change to a batch of 64 pipelines.
+
+### Installed desktop and Live: k4e
+
+[DONE] `target/p071/k4/e-verified-ui-menus.log` records 11 serial logs,
+43 screenshots and 13 artwork comparisons. BIOS and UEFI reached Try at
+1280×720, safe graphics at 800×600 and text recovery at 1024×768. Normal
+UEFI opened the graphical desktop at 1920×1080 with Terminal closed.
+The visual review included `e-boots.png`, `e-gallery.png`, `e-scene.png`
+and `e-sessions.png`. The wallpaper sequence started at Lone Pine, visited
+Dunes, Frost, City Rain, Peaks and Onyx, and returned to Lone Pine.
+
+[DONE] `e-verified-ui-scenes` covered 17 serial logs and 92 PNGs. Both
+accelerators exercised the installed layout client and fallback after a
+missing executable, early exit, timeout or stale reply. Display checks
+included 4K, crossing the output seam, fullscreen restore, moving and
+resizing windows, geometry after restart and retrying an incomplete
+Explorer transfer. Layout is isolated; input, surfaces, compositor and
+dock rendering still belong to the desktop broker.
+
+[DONE] `e-session-review` checked 24 logs, 162 images, 22 software S0
+cycles, 12 grants and three lock configurations. Four 157 MiB guests
+refused admission and four 159 MiB guests reached login. The boot vCPU
+used 0.077–0.236% of one logical host CPU in the measured sleep intervals.
+The separate [USB comparison](overhaul-progress.md#software-standby-and-usb-wake)
+uses its own placements and baseline.
+
+[DONE] `e-verified-ui-foreground` covered 47 launches at each of
+1/2/4/8/16/32 vCPUs, with exact frame recovery. Cancellation took
+151.168 ms. Median typing response was 12.306 ms. Across six KVM
+background sessions and one two-vCPU TCG session, weighted service ratios
+were 1.9858–2.0617. The eight-stage run reached seven simultaneous loans
+at eight CPUs and eight at 16/32. The four-vCPU endurance run completed
+1,024 pipelines, 4,096 launches and 13,312 remote dispatches in 297.555 s.
+All 17 samples showed 489,427 adjusted frames and zero stalls.
+
+[DONE] `e-verified-software` covered 48 launches as owner, reboot,
+Browser capture and rendering, hotplug policy and 48 layout cycles with
+102 replies. Update tests used temporary trust roots. `e-update-traces`
+checked interrupted HTTPS download, offline staging, approval, replay
+refusal, two accounts, key rotation, interrupted writes and authorized
+rollback. The stopped system matched the packaged binary after restoration.
+
+#### Desktop measurements on k4e
+
+[DONE] `e-checked-desktop` and `desktop-reconcile-original` checked the
+seven alternating installed KVM pairs at four vCPUs. Each gesture has
+77 timings per kernel; Settings has seven. Times are median / p95 in
+milliseconds, from the original installed post-ext4 system to `k4e`.
+
+| Interaction | Reference | k4e |
+|---|---:|---:|
+| Move | 12.8 / 19.8 | 12.7 / 19.4 |
+| Resize | 12.8 / 17.6 | 12.8 / 17.9 |
+| Workspace switch | 42.4 / 50.8 | 42.2 / 48.6 |
+| Overview, opening and closing | 39.0 / 52.1 | 40.5 / 46.7 |
+| Settings | 13.5 / 13.7 | 13.3 / 27.2 |
+
+Opening overview took 42.35 → 42.0 ms median; closing it took
+18.4 → 21.4 ms. The final Settings sample coincided with compilation
+on CPUs 0/2. With seven observations p95 is the maximum. Keep that
+sample and the original input hashes in `e-placed/verified.json`.
+
+The live heap fell from 101,286,208 to 11,173,987 bytes and committed
+capacity from 167,772,160 to 15,130,624 bytes in all seven pairs.
+Desktop task service fell from 1,684,165,208 to 1,326,048,518 median TSC.
+Over three seconds of desktop idle, median vCPU execution increased from
+6.1 to 6.8 ms. Pointer service increased from 20.6 to 22.7 ms. Only
+the BSP accumulated vCPU time during those intervals. These samples
+measure different activity from the shell idle and software standby tests.
+
+[DONE] `placed-again` repeated the seven pairs on hosts 0/2/4/6/8/10
+without competing builds. The verifier checked 187 files across both
+series. Median / p95 milliseconds:
+
+| Interaction | Reference | k4e |
+|---|---:|---:|
+| Move | 12.7 / 17.4 | 12.7 / 24.7 |
+| Resize | 12.7 / 21.6 | 12.7 / 13.1 |
+| Workspace switch | 42.9 / 59.2 | 42.2 / 43.1 |
+| Overview | 41.6 / 55.5 | 41.3 / 55.0 |
+| Settings | 13.5 / 13.7 | 13.3 / 17.0 |
+
+Desktop task service improved in all seven pairs (1,679,694,186 →
+1,308,201,374 median TSC). Host vCPU execution for idle and pointer
+activity increased from 5.9 to 6.3 ms and 20.9 to 21.5 ms. The higher
+move and Settings tails remain visible in this repeat.
+
+#### Dock restart on k4e
+
+[BUG] The first TCG dock test logged the scene's retirement after 11
+replies and `Restarting Voryael.` but failed to observe a second login
+within 30 s. The unchanged retry passed. `e-compare-dock-volumes` verified
+both stopped filesystems and the same 237-byte ZP9 preferences in both
+cases, including the unpin. SHA-256:
+`20ade2543eca9053b9cab9e4fcc4c173d734ee198e66445d615144a6664a69e8`.
+
+Three additional single-vCPU TCG runs on the original host CPUs 10/11
+reached the second login in 9.908, 10.508 and 10.208 s. The observer
+saved the verdict before querying the monitor. The traced restart repeated
+the first 229,958 IDE reads in order (117,804,032 bytes). None of the three
+reported failed reads or a sustained pending event with a stationary
+emulator main thread. `e-restart-audit-r3` verified 175 files. The first
+audit incorrectly required new reads at every sample; the second parsed
+the line separator incorrectly. The trace has two real pauses after
+sector 334847, lasting at least 1.954 and 0.451 s. The original failed
+run has no corresponding I/O or host samples. Its cause remains unknown.
+
+### Installed desktop and Live: k4b
+
+[DONE] `target/p071/k4/b-gallery-proof.log` verifies nine menu cases,
+13 comparisons against the wallpaper artwork and 11 serial transcripts.
+The rendered review of `b-gallery.png` and `b-boots.png` includes
+installation, login, graphical startup without Terminal, all six supplied
+wallpapers and the return to Lone Pine. `b-layout-proof` checked 92 PNGs
+including the isolated scene, missing and faulty clients, local fallback,
+4K and multiple outputs. Three earlier boots produced empty serials.
+The successful KVM scene run used the process-local epoll control.
+
+[DONE] `b-sessions.png` shows the 157 MiB memory refusal, 159 MiB
+desktop, black S0 frame, owner lock, resumed desktop, foreground
+windows and application output. `b-foreground-proof-r2` confirmed
+47 consecutive launches per 1/2/4/8/16/32-vCPU case with restored
+free frames, 152 ms cancellation and 8.791 ms median response for
+the seven typing samples. `b-job-loop-audit` checked 1,024 pipelines,
+4,096 launches and 13,312 remote dispatches in 299.103 s without
+stalls or adjusted frame loss. The separate eight-vCPU background
+failure and its [timer regression](overhaul-progress.md#installed-pipelines-and-timer-interrupts)
+are retained.
+
+[PARTIAL] `b-session-review` passed the functional checks on 24 serial
+logs, 162 screenshots, 22 S0 cycles and 12 grants. Six KVM samples
+exceeded the historical 0.46% host CPU ceiling: Intel and AMD Q35 with
+xHCI and i440FX with UHCI. The first run remains a performance failure.
+Measured BSP occupancy ranged from 0.095% to 0.838% of a host CPU.
+This measures host execution during software sleep, not electrical power.
+
+### Installed desktop and Live: k3z
+
+[DONE] The earlier `k3z` images
+passed the nine menu and memory cases. `target/p071/k3/z-checked-menus.log`
+indexes 67 files and 43 PNGs. The real BIOS and UEFI menus reached Try at
+1280×720, safe mode at 800×600 and text recovery at 1024×768. Normal
+UEFI reached 1920×1080 with Terminal closed. Keyboard input before launch
+had no effect. Opening Terminal from the dock worked. Live showed Lone
+Pine, Dunes, Frost, City Rain, Peaks, Onyx and the return to Lone Pine.
+The BIOS memory checks covered the recovery console and retention of
+the current desktop after a rejected 4K resize. The rendered review
+included `z-gallery.png`, `z-boots.png`, `z-sessions.png` and individual
+desktop, Settings and stale-reply frames.
+
+[DONE] On an enrolled snapshot the normal resize sequence reached
+3840×2160. After lock and owner recovery, the heap used 101,186,459 of
+105,074,688 committed bytes. The two-output checks included cross-seam
+snapping and secondary fullscreen restoration. Geometry survived restart.
+Explorer completed a retry after partial transfer. `z-checked-scenes.log`
+covers 17 serials, 92 PNGs and 139 files in total. The installed layout
+process ran on KVM and TCG. The broker kept controls usable when the
+client was missing, exited, spun or sent a stale response. The separate
+eight-frame admission experiment returned the partial client's frames
+and completed three local layout cycles on each accelerator. These
+admission limits and malformed programs appear only in the QA fixtures.
+
+[DONE] `z-checked-sessions.log` reconciles 24 transcripts, 162 images,
+22 suspend cycles and 12 grants. Tests include owner, secondary account,
+already-locked and Live sessions on PS/2, UHCI and xHCI. Four installed
+157 MiB guests refused admission and four 159 MiB guests reached login.
+Across the observed S0 intervals the BSP used 0.063–0.334% of one host
+logical CPU, with zero measured AP execution. Firmware sleep remains open.
+
+[DONE] `z-checked-foreground.log` records frame recovery at 1, 2, 4,
+8, 16 and 32 vCPUs. Cancellation took 151 ms; the median end-of-input
+to visible-output interval was 13.917 ms. Seven background-job guests
+including two-vCPU TCG measured weighted service ratios of 1.9321–2.0144
+and stable adjusted frame balances. In `z-loop` one four-vCPU KVM
+session ran 1,024 four-stage pipelines in 297.325 s. All 4,096 PIDs
+were consecutive. The three APs took 4,440, 4,435 and 4,437 dispatches.
+The guest recorded zero stalls, 485,780 free frames and 14,979,072
+committed heap bytes throughout. Live heap rose by 4,423 bytes to
+10,978,706 and then held steady. See [the paired comparison](overhaul-progress.md#performance-on-k3z)
+for startup, launch and frame timings.
+
+[DONE] The application audit `z-shipping-apps.log` includes 48 owner
+launches, a reboot and account isolation, 48 layout cycles with 102
+responses, routed Browser requests and rendered pages, hotplug and
+Servo checks. Signed-update tests used separate trust roots. Scripts
+that relinked the installed kernel are distinct from direct tests of the
+packaged system. [PARTIAL] The installed client plans layout. Window
+ownership, compositor, panel and dock rendering, input routing and the
+administrative console remain privileged.
+
+### Previous desktop checks: k3w
+
+[DONE] The [k3w media](filesystem-overhaul-progress.md#previous-images-k3w)
+passed nine menu and memory tests in `target/p071/k2/tests/k3w-*`.
+Try reached 1280×720 on BIOS and UEFI. Safe graphics stayed at 800×600
+on the firmware output with VirtIO present. Recovery used a 1024×768
+console on both firmware paths. Normal UEFI reached 1920×1080 with
+Terminal closed. At 128 MiB the BIOS guest used the recovery console;
+at 176 MiB it kept the desktop and Terminal after refusing 3840×2160.
+Both guests then accepted 1024×768. These memory points use a 64 MiB
+QEMU VGA aperture and the packaged payloads.
+
+[DONE] `target/p071/k3/w-scene{,-t}` exercised the isolated layout client
+on KVM and TCG, including missing ELF, unexpected exit, timeout and stale
+reply on disposable snapshots. Both accelerators checked dock launch,
+tiling and restoration, overview, process accounting and retirement.
+`w-pressure-ui` used a separate QA link built from the source bundle.
+With only eight physical frames left for startup, the partial client
+released every frame. The broker used local layout and completed three
+tile/restore cycles with a stable frame balance. The pressure code exists
+only in the disposable source copy.
+
+[DONE] In the direct NVMe tests `w-stream{,-t}`, the initial wallpaper
+was decoded before reserving both remaining compositor buffers. Intel
+remapping at 48 MiB and AMD remapping at 50 MiB rendered Lone Pine.
+AMD at 48 MiB displayed the recovery console. These direct tests use a
+smaller payload than a packaged ISO. The remapper's device table and the
+size of the supplied boot modules affect available memory.
+
+### Previous desktop checks: s0z
+
+[DONE] The [previous media](filesystem-overhaul-progress.md#previous-images-s0z)
+were exercised in QEMU using the real boot menus. Evidence below is in
+`target/p071/k2/tests/`. I inspected the 36 frames assembled in
+`s0z-gallery.png`, `s0z-boots.png` and `s0z-sessions.png` alongside
+the automated image checks. `s0z-check-ui.log` records 284 distinct
+files, including 172 PNGs. The installed images used for application
+tests are enrolled fixtures with the `s0z` system payload. The installer
+frames come from separate installations on blank virtual disks.
+
+- `s0z-startup` and `s0z-wallpapers` verified a closed Terminal, ignored
+  pre-launch input, launch from the dock, Lone Pine, Dunes, Frost, City
+  Rain, Peaks, Onyx and the return to Lone Pine.
+- `s0z-try-{bios,uefi}` verified the 1280×720 Try desktop in RAM.
+  `s0z-3-safe-{bios,uefi}` checked 800×600 firmware-only graphics with
+  VirtIO GPU present. `s0z-2-text-{bios,uefi}` checked the 1024×768
+  recovery console. All accepted `version` after the appropriate launch.
+  Earlier checks incorrectly expected AP startup and the normal dock
+  tile fill in safe mode. The menu test now checks the single-CPU path
+  and the running indicator in the safe layout.
+- `s0z-normal-uefi` reached the 1920×1080 desktop. With a 64 MiB QEMU
+  VGA aperture, `s0z-low-bios` entered recovery at 128 MiB of guest
+  RAM. `s0z-rollback-bios` retained the 1920×1080 desktop and Terminal
+  at 176 MiB after a refused 4K resize. Both accepted 1024×768.
+  `s0z-graph` and `s0z-hotplug` covered EDID, dual scanouts, mixed DPI,
+  fenced blits, head insertion/removal and firmware restoration.
+  `s0z-modes` switched the installed desktop from 1024×768 through
+  1280×720, 1920×1080, 2560×1440 and 3840×2160. It locked and resumed
+  at 4K with 101,182,811 live and 105,074,688 committed heap bytes.
+  `s0z-additional.png` shows these frames, first-run personalization,
+  Browser, authentication and two installer refusals.
+- `s0z-interactions3` passed saved geometry, draft/history retention,
+  corner drag and a cancelled Explorer transfer followed by retry.
+  Two earlier runs timed out after the logout restart message. The
+  successful run used host CPUs 10–11 with the original 30 s bound.
+  `s0z-storage` checked stale saves, same-byte replacement, Save As
+  collision and recovery. `s0z-servo2` passed four 512 MiB four-vCPU
+  TCG boots, guest HTTP, DOM input, tabs, reload, maximize, download,
+  persistent bookmarks, diskless browsing, Search and reduced motion.
+  The first attempt timed out at startup before launching Browser.
+- `s0z-foreground` verified mixed raw and graphical requests, 16 prompts,
+  151 ms cancellation, session locking and equal free plus committed
+  frames before and after the job. The seven commands in `s0z-typing`
+  had a median 13.79 ms from end of input to visible output on four
+  KVM CPUs. `s0z-pipe{1,2,4,8,16,32}` verified 47 distinct launches per
+  CPU count, work on every AP, no remaining lease and exact frame recovery.
+
+### Repeated foreground launches
+
+[DONE] `target/p071/k2/tests/s0z-deskloop2` ran 1,024 four-stage
+pipelines in one authenticated Terminal on a four-vCPU KVM NVMe
+snapshot. The test entered 16 distinct commands and repeatedly used
+Up and Enter. `s0z-launches-verified.log` checked 4,096 consecutive
+PIDs, every result, 16 private file reads and 17 `kstats` samples.
+There were no remaining processes or recorded stalls at those samples.
+All three APs participated in 13,312 remote dispatches. Free frames
+stayed at 486,075 and committed heap at 14,979,072 bytes. Live heap
+increased by 4,103 bytes after the first private read and held steady
+at 10,974,738 bytes from batch two onwards.
+
+The measured loop took 297.34 seconds. The session then reported its
+version and shut down, with the NVMe flush and DMA retirement visible
+on serial. The original disk hash was unchanged. The earlier `s0z-deskloop`
+test counted the prompt redrawn by Up as a second return. The corrected
+check requires one prompt after the first launch marker and all four
+stage names in order. See [paired desktop and launch timings](overhaul-progress.md#installed-desktop-and-applications).
+
+## Desktop under memory pressure
+
+[DONE] `target/p071/k2/tests/s0w-rollback` used four KVM CPUs, 176 MiB
+of RAM and a 64 MiB QEMU VGA aperture. The 1920×1080 desktop refused a
+3840×2160 resize, retained the open Terminal and dock, then switched to
+1024×768 and answered `version`. `s0w-lowres` used 128 MiB and reached
+the initial framebuffer recovery console instead. It accepted a smaller
+mode and `version`. `s0x-preview.png` shows the three compositor frames
+and the installer hardware-entropy refusal.
+
+[DONE] `s0w-graphics2` verified dual scanouts, fenced commands, EDID,
+tiling, mixed-scale pointer placement and restoration of the firmware
+display. `s0w-hotplug` checked adding and removing a second head.
+`s0w-switch` checked switching up to 4K, locking and reauthentication.
+The first scaling capture preceded the GPU command's completion.
+The test now waits for each specific completion message.
+
+[DONE] `s0w-interactions` ran on the `s0v` installed ATA snapshot.
+It checked Terminal tab histories and drafts, a partial Explorer batch
+and retry, corner resize and saved window bounds `(171,106,760,500)`.
+The original restart capture sampled the eight-pixel opening offset.
+`s0w-motion` reached an identical title by 0.548 s. The test checks all
+four saved coordinates and requires exact title and focus pixels within
+five seconds. `s0w-storage` checked saving, copying, reopening after
+restart and leaving an unknown disk alone. `s0w-conflict-k` and
+`s0w-conflict-t` checked stale documents, inode replacement and recovery
+of a rejected draft by Save As. `s0w-pictures.jpg` includes the six
+wallpapers and wraparound, Terminal, conflict dialogs and recovery.
+
+## Foreground presentation
+
+[DONE] Installed call 65 retains a complete private image. The compositor
+merges changed scanlines across submissions, preserves pointer underlay
+and redraws the scene for focus or background changes. The owner PID
+controls dismissal. The host test compares retained and complete frames
+at 1× and 2×, including odd viewport sizes and owner changes.
+
+[DONE] Under `target/p071/k2/tests/`, `modal-control{1,4}` and
+`modal1-type{1,4}` typed seven commands per boot using explicit down/up
+events. Each sample checks exact glyphs on both the input and nested
+output lines. Median end-of-input to visible output changed from
+418.764 to 81.649 ms on one TCG CPU (ATA) and from 8.935 to 10.070 ms
+on four KVM CPUs (NVMe). These include QMP capture latency and are single
+boots, with different accelerators and disk controllers. A prior fixed
+200 ms screenshot captured an unfinished command. The full application
+test now checks exact rendered glyphs until a bounded deadline.
+
+`modal1-apps` passed the two-account application suite including colored
+UTF-8, nested input, private documents and reboot. `modal1-fg{1,4}` passed
+modal cancellation, child windows, prompt ownership and session lock, with
+no process-frame loss. Browser failover and authentication policy passed on
+KVM and TCG. The compositor and shell still execute in kernel space.
+
+## Desktop wallpapers
+
+[DONE] Voryael v0.7.1 — Pulsar replaces Meridian, Landscape and Gradient
+with six built-in JPEGs (960,221 bytes total, unchanged from the supplied
+files). First run, Settings → Style, the desktop and authentication use
+`kernel/src/wm/wallpaper.rs`. The default is Lone Pine. The gallery order
+and saved IDs are documented in the [profile contract](desktop-style.md).
+The desktop decodes only on a cache rebuild. Authentication draws its own
+surface. Limine retains `boot/wallpaper.png`.
+
+[DONE] The Slint preview previously clipped the center of the 640×320
+source at its natural size. `installer/slint/ui/app.slint` sets both
+dimensions of the image to the preview bounds. At 1024×768 the visible
+preview is 333×136. `tools/test_installer.py` compares the exposed image
+area with centered reference crops for Lone Pine and Dunes. This check
+rejected the initial, over-zoomed preview (`target/p071/paper-control.log`).
+
+[DONE] `target/p071/paper-preview-{build,all,tests,bare}.log` and
+`paper-final-{fat,bare-installer,bare-live}.log` cover the locked build,
+all-target check, 172 passing tests, separate FAT recovery test and
+`x86_64-unknown-none` builds for installed, installer and Live kernels.
+The host tests exercise all six JPEGs, ID validation, both crop axes,
+interpolation and output bounds. Existing compiler warnings remain.
+See the [media verification record](filesystem-overhaul-progress.md#pulsar-kernel-media)
+for current ISO checksums. Superseded `v0.7.1` development ISOs were later
+removed at the owner's request; historical hashes and evidence remain there.
+
+[DONE] QEMU evidence under `target/p071/wallpaper/final/`:
+
+- `gallery/`, `desktop-gallery.png`: `python3 tools/test_pulsar.py
+  <live.iso> <output-directory> --wallpapers` compared the 1920×1080
+  desktop with all six source images and checked wraparound. With the
+  dock excluded, the largest per-channel mean absolute error was under
+  0.17 on a 0–255 scale. The old Live image failed the first comparison.
+- `startup/`, `uefi/`, `try/`, `safe/`, `4k/`: Live startup and manual
+  Terminal launch, OVMF at 1920×1080, Try at 1280×720, safe graphics
+  at 800×600 and a live mode switch to 3840×2160 on standard VGA.
+  `recovery/text.png` shows the direct console's `version` response.
+- `installed/`, `previews.png`: SeaBIOS installation on a disposable
+  256 MiB NVMe image with `FRESH`, full preview cycle and wraparound,
+  disk-only boot, two accounts, lock and logout. All six previews matched
+  their references within 4.12 mean levels per channel on the sampled
+  area. The first owner's desktop matched Dunes, and offline ext4
+  inspection confirmed ZP5, Mint and wallpaper ID 0.
+- `ovmf-install/`, `ovmf-pinned/`: the first-run previews and the
+  selected Dunes desktop passed on both ATA and NVMe under OVMF. At
+  1024×768 the desktop error was below 0.45 per channel on each disk
+  (`target/p071/paper-final-uefi-frames.log`). The 192 MiB ATA run also
+  passed both account tests, system and profile `fscheck`, SDK, Code,
+  Browser and safe graphics with readback of the saved text
+  (`target/p071/paper-final-uefi-install.log`). See the
+  [firmware caveat](filesystem-overhaul-progress.md#current-verification)
+  for the initial NVMe boot.
+- `ovmf-safe-gallery/`: the installed NVMe safe entry kept firmware
+  scanout with a VirtIO GPU present. A separate snapshot boot at 800×600
+  showed Lone Pine before login and the owner's Dunes desktop afterward.
+  The image comparison excluded the credential panel and dock.
+- `save/`: on a private copy of that installed disk, Settings selected
+  Onyx. The desktop, lock screen, unlocked session and next cold boot
+  matched the same JPEG. Confirming Restore defaults brought back Lone
+  Pine immediately and after a third boot. `e2fsck -fn` passed for all
+  three exported profiles, and `debugfs` read back IDs 5, 2 and 2.
+- `lock4k-empty/`: lock and owner unlock at 3840×2160 matched Dunes on
+  an empty workspace. The first comparison (`lock4k/inspection.png`)
+  included the Terminal used to switch modes. The repeat moved to an
+  empty workspace before locking. The source disk hash was unchanged.
+- `usb/`: the Live persistence menu mounted a disposable 32 MiB USB
+  image on QEMU xHCI. City Rain (ID 3) survived a cold restart. Both
+  `fscheck /` runs reported zero errors and warnings.
+- `rebuild/`: both 128 MiB developer disks were built offline from the
+  extracted source archive with the additional disk-building scripts
+  from the checkout. Both contain the same kernel, the six images and
+  `WALLPAPR.TXT`. The SeaBIOS snapshot passed desktop and ext4 checks.
+  The OVMF ATA snapshot exceeded 150 seconds under KVM before any kernel
+  serial output. The same UEFI developer image booted under TCG in
+  11.62 seconds and passed desktop, write/read and ext4 checks
+  (`developer-uefi-tcg/`). With KVM restricted to host CPUs 12–19 the
+  same disk reached the desktop in 12.32 seconds and passed `fscheck /`
+  (`developer-uefi-pinned/`). The initial timeout remains unexplained.
+
+[UNTESTED] Physical displays and GPUs. Verify public redistribution rights
+for the [supplied artwork](../LICENSES/wallpapers.txt) before release.
+
+## Desktop startup
+
+[DONE] Voryael v0.7.1 — Pulsar opens a new graphical session with no
+windows. `kernel/src/wm.rs` no longer creates Terminal during compositor
+initialization or when entering a new workspace from the Live welcome
+screen. The shell still processes desktop events. The COM1 prompt can
+appear before the user opens a window. QEMU command tests open the system
+console with Super+Enter; `boot(..., open_terminal=False)` leaves the
+initial Live desktop untouched.
+
+Run `python3 tools/test_pulsar.py <live.iso> <output-directory> --startup`
+to check the dock indicator, input after Alt+Tab and a manual launch
+from the dock. The test detected the previous image's open Terminal and
+passed on the [rebuilt Live ISO](filesystem-overhaul-progress.md#previous-desktop-builds).
+
+[DONE] QEMU results and captures under `target/p071/desktop-start/`:
+
+- `live/`, `uefi/`, `try/` and `safe/`: inspected the desktop and manual
+  launch at 1920×1080 (BIOS and OVMF), 1280×720 and 800×600. Typing
+  `version` on the desktop produced no shell response. The command worked
+  after launch. `sessions.png` shows both keyboard and mouse re-entry after
+  Live logout. `recovery/console.png` shows the direct text prompt and reply.
+- `installed/` and `login/`: installed to a private 256 MiB QEMU NVMe
+  image, checked first run, both accounts, lock/unlock, logout and safe
+  graphics. Both accounts opened with Terminal closed. Super+Enter and
+  the dock opened the system console. Start → Terminal ran `echo hello`
+  in the separate userspace app (`login/app.png`).
+
+`target/p071/clean-start-*.log` records the locked build, all-target
+check, 170 passing tests, separate FAT recovery test, image checks and
+QEMU runs. [UNTESTED] Physical hardware and the full set of application
+and network scenarios that use the updated command helpers.
+
+## Voryael v0.7.1 — Pulsar: installer progress
+
+[DONE] The existing Afterglow confirmation field now names both blank
+checks, the target identity and the risk of missing other data with
+`FRESH`. The existing progress view reports work for the current phase,
+including the checked ranges, a percentage, MiB or KiB, and a time estimate
+after 300 ms of measurable progress. It switches to a journal check message
+after writing the ext4 tables. The polling interval target is 20 ms, with
+progress redraws generally limited to one every 100 ms. Blocking device
+work can extend either interval. Cancel remains available through readback.
+
+Inspected the rendered 1280×720 QEMU captures under `target/p071/opt/`:
+`large/4-2000000000000/{confirm,complete}.png` shows the 1,907,348 MiB
+NVMe target, both policies and the restart actions. `screens/estimate.png`
+shows 285 of 61,036 MiB and a 3:12 full-scan estimate. `screens/cancel.png`
+and `fresh-guards/cancelled.png` capture scan and copy cancellation.
+`refuse-2097153/refused.png` shows the new upper bound. In 800×600 safe
+graphics, Spanish with large text and high contrast, the whole warning,
+field and both buttons fit (`spanish/warning.png`). `spanish/progress.png`
+shows 50 of 212 MiB for a 2 TB quick check, along with the step ETA.
+`spanish/wrong-case.png` and `spanish/cancel.png` show refusal of lowercase
+input with zero writes and cancellation during readback. The latter left
+the retry record in place and the first-run locator empty. Checked both
+progress frames and the service log in `visual/`, read-only diagnostics in
+`diag/`, automatic ATA/AHCI and manual NVMe partition previews, and the
+Live/USB storage labels. `max-ata/progress.png` shows ext4 table progress
+at 2 TiB. The byte counts round down to whole units, so the percentage can
+advance while the displayed count is still zero. See the
+[timings and input polling measurements](filesystem-overhaul-progress.md#installer-performance).
+
+## Voryael v0.7.1 — Pulsar: profile storage
+
+[DONE] The Live desktop uses ext4 in RAM or on one selected prepared USB
+disk. Explorer now streams large files and preserves holes. `target/p071/`
+contains `final-live-desktop.log` for editing, saving, switching windows,
+rebooting, copying and preserving an unrecognized disk. `final-servo.log`
+covers downloads, Explorer opening HTML, bookmarks, history and reboot.
+See the [storage record](filesystem-overhaul-progress.md).
+
+[DONE] Inspected the rendered v0.7.1 captures in `target/p071/final/`.
+`display/disks.png` shows six GPT rows, both ext4 UUIDs, journal and cache
+details, usage and the Return action at 1024×768. `display/version.png`
+and `display/about.png` show kernel 0.7.1 and Pulsar. In Settings → Storage
+the `ext4 profile` field reflects the mounted volume:
+
+| Capture (`storage.png` in each directory) | Visible label |
+|---|---|
+| `display/` | Installed disk |
+| `dev-bios/`, `dev-uefi-kvm/` | Developer disk |
+| `live-bios/`, `fallback/` (USB requested without a device) | RAM (temporary) |
+| `usb-menu/` (second boot with the prepared device) | USB (persistent) |
+
+`recovered/audit.png` shows a denied write through a hard link, the
+original contents through a symlink and clean profile and system audits.
+`text/recovery.png` shows the Live recovery console and its RAM mount.
+
+[DONE] A cold boot with USB persistence restored 1280×800 and the Browser
+library (`usb-browser2/bookmark.png`). `usb-browser2/checked-1.png` shows
+the reopened page, downloaded `article.html` and a clean profile audit.
+With the same USB disk attached, `usb-browser2/default.png` shows a fresh
+1920×1080 session without the USB file. See `final-usb-browser2.log` for
+the independent download, history and disk hash checks.
+
+[DONE] `big/properties.png` shows a sparse file of 8,589,943,519 bytes,
+mode `600`, owner `1000:1000`. Explorer copied it as `clone` and pasted
+it into `work` via Ctrl+C/V. `big/report.png` shows the completed
+transfer, both listings and a clean audit. After logout, independent
+checks confirmed both copies kept the length, holes and 768 KiB of data
+(`final-large-gui.log`).
+
+[DONE] `cut-gui/before.png` shows the third copy requested as `aborted`.
+After stopping the guest during writeback, `cut-gui/replayed.png` shows
+the original, the earlier copy, a private `.copy-4-0.part` and zero errors
+for the profile and system. The unfinished file never appeared as `aborted`.
+
+[DONE] `guarded-single/owner.png` and `guarded-dual/owner.png` show the
+original test documents and clean audits after offline conversion.
+`guarded-dual/browser.png` shows Browser in the second account after logout
+and a separate login. See [conversion tests](filesystem-overhaul-progress.md#offline-conversion-of-older-installations).
+
+The gallery and older measurements below refer to their respective builds.
+
 ## Release screenshot gallery
 
 [DONE] The [Pulsar gallery](../README.md#pulsar-screenshots) uses 11
@@ -9,7 +677,7 @@ installer and first-boot captures. The snapshot session used a fixed
 guest clock and no network adapter. Historical comparisons below link
 to the original screenshots in the `v0.7.0` tag.
 
-**Voryael v0.7.0 — Pulsar**. See the [release media record](filesystem-overhaul-progress.md#pulsar-kernel-media).
+**Voryael v0.7.0 — Pulsar**. See the [release media record](filesystem-overhaul-progress.md#historical-media-through-v070).
 The earlier Eclipse/development fixture
 results are preserved below the current evidence.
 
@@ -22,7 +690,7 @@ See the [current ext4 installer record](filesystem-overhaul-progress.md#pulsar-k
 
 ## Pulsar kernel regression checks
 
-[DONE] Inspected the [current media](filesystem-overhaul-progress.md#pulsar-kernel-media)
+[DONE] Inspected the [v0.7.0 media](filesystem-overhaul-progress.md#historical-media-through-v070)
 in `target/kernel-overhaul/p11-pool/`. `platform-review.jpg` shows both
 1280×720 Try prompts and RAM desktops, both 1920×1080 Live boots, the PIC
 and 32-vCPU IOAPIC desktops, direct PVH text and the installed Browser

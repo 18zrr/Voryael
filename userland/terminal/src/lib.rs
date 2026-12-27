@@ -7,9 +7,11 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::Write;
+use filemanager::FileManager;
 
 /// Terminal command trait
 pub trait Command {
@@ -27,18 +29,23 @@ pub struct Terminal {
 impl Terminal {
     /// Create a new terminal instance
     pub fn new() -> Self {
+        Self::with_files(Rc::new(FileManager::new()))
+    }
+
+    /// Share the caller's account namespace with the standalone terminal.
+    pub fn with_files(files: Rc<FileManager>) -> Self {
         let mut term = Terminal {
             commands: Vec::new(),
             prompt: "voryael> ".to_string(),
         };
-        
+
         // Register built-in commands
         term.register_command(Box::new(HelloCommand));
         term.register_command(Box::new(ClsCommand));
-        term.register_command(Box::new(LsCommand));
-        term.register_command(Box::new(PwdCommand));
+        term.register_command(Box::new(LsCommand(files.clone())));
+        term.register_command(Box::new(PwdCommand(files)));
         term.register_command(Box::new(ExitCommand));
-        
+
         term
     }
 
@@ -111,11 +118,11 @@ impl Command for HelloCommand {
     fn name(&self) -> &str {
         "hello"
     }
-    
+
     fn help(&self) -> &str {
         "Prints a greeting message"
     }
-    
+
     fn execute(&self, _args: &[&str]) -> Result<String, String> {
         Ok("Hello from Voryael!".to_string())
     }
@@ -128,48 +135,55 @@ impl Command for ClsCommand {
     fn name(&self) -> &str {
         "cls"
     }
-    
+
     fn help(&self) -> &str {
         "Clear the terminal screen"
     }
-    
+
     fn execute(&self, _args: &[&str]) -> Result<String, String> {
         Ok("\x1B[2J\x1B[1;1H".to_string()) // ANSI escape codes to clear screen
     }
 }
 
 /// List directory contents command
-struct LsCommand;
+struct LsCommand(Rc<FileManager>);
 
 impl Command for LsCommand {
     fn name(&self) -> &str {
         "ls"
     }
-    
+
     fn help(&self) -> &str {
         "List directory contents"
     }
-    
-    fn execute(&self, _args: &[&str]) -> Result<String, String> {
-        // In a real implementation this would interact with Voryael FS
-        Ok("Directory listing (simulated):\n  file1.txt\n  file2.txt\n  dir1/".to_string())
+
+    fn execute(&self, args: &[&str]) -> Result<String, String> {
+        let path = match args {
+            [] => "",
+            [path] => path,
+            _ => return Err("Usage: ls [path]".into()),
+        };
+        self.0
+            .list_directory(path)
+            .map(|entries| entries.join("\n"))
+            .map_err(|error| format!("ls: {error:?}"))
     }
 }
 
 /// Print working directory command
-struct PwdCommand;
+struct PwdCommand(Rc<FileManager>);
 
 impl Command for PwdCommand {
     fn name(&self) -> &str {
         "pwd"
     }
-    
+
     fn help(&self) -> &str {
         "Print current working directory"
     }
-    
+
     fn execute(&self, _args: &[&str]) -> Result<String, String> {
-        Ok("/home/user".to_string())
+        Ok(self.0.current_path().to_string())
     }
 }
 
@@ -180,11 +194,11 @@ impl Command for ExitCommand {
     fn name(&self) -> &str {
         "exit"
     }
-    
+
     fn help(&self) -> &str {
         "Exit the terminal"
     }
-    
+
     fn execute(&self, _args: &[&str]) -> Result<String, String> {
         Err("Exiting terminal".to_string())
     }
@@ -197,9 +211,22 @@ mod tests {
     #[test]
     fn built_in_commands_work() {
         let mut terminal = Terminal::new();
-        assert_eq!(terminal.process_line("hello").unwrap(), "Hello from Voryael!");
-        assert_eq!(terminal.process_line("pwd").unwrap(), "/home/user");
+        assert_eq!(
+            terminal.process_line("hello").unwrap(),
+            "Hello from Voryael!"
+        );
+        assert_eq!(terminal.process_line("pwd").unwrap(), "/");
         assert!(terminal.process_line("nope").is_err());
+    }
+
+    #[test]
+    fn lists_only_the_shared_profile() {
+        let files = Rc::new(FileManager::new());
+        let mut terminal = Terminal::with_files(files.clone());
+        files.create_file("note").unwrap();
+        assert_eq!(terminal.process_line("ls").unwrap(), "note");
+        assert!(terminal.process_line("ls ../etc").is_err());
+        assert!(Terminal::new().process_line("ls").unwrap().is_empty());
     }
 
     #[test]

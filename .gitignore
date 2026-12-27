@@ -3,6 +3,8 @@
 *.img
 *.iso
 *.log
+/kernel/kernel.bin
+/kernel/kernel-limine.bin
 
 target/
 **/target/

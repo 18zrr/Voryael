@@ -29,11 +29,19 @@ secondary VirtIO GPU. See [graphics controls](../../INTERFACES.md#graphics-contr
 The Afterglow desktop is a software compositing environment implemented in
 `kernel/src/wm.rs`.
 
-- **Compositor**: the selected wallpaper is generated once per display mode
-  and cached. On a scene redraw the wallpaper, visible windows, dock, Start menu and
-  the mouse cursor are composed into RAM. The visible area of one 1024×768
-  32-bit surface occupies 3 MiB. The compositor reserves three surfaces up
-  to 3840×2160 and compares against retained pixels to submit changed spans.
+- **Wallpapers**: first run and **Settings → Style** share six built-in
+  images. The default is Lone Pine. Click the current name beside the accent
+  swatches to change it. The renderer fills the viewport with a centered
+  crop, preserving the original proportions.
+- **Compositor**: the selected JPEG is decoded and cached on initialization,
+  wallpaper selection and mode changes. On a scene redraw the wallpaper,
+  visible windows, dock, Start menu and the mouse cursor are composed
+  into RAM. The visible area of one 1024×768
+  32-bit surface occupies 3 MiB. Three surfaces follow the active viewport,
+  up to 3840×2160. The compositor compares against retained pixels to
+  submit changed spans. A refused resize keeps the existing viewport.
+  If the original buffers cannot be allocated, the framebuffer recovery
+  console remains available. See the [low-memory checks](../visual-overhaul-progress.md#desktop-under-memory-pressure).
   Passive cursor movement uses a separate fast path. Fully covered windows
   can be skipped if their shadows, corner cutouts and output clip permit.
   Overview shows public application marks and geometry, including the

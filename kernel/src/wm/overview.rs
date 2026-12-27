@@ -65,27 +65,28 @@ impl Wm {
         invalidate();
         true
     }
+    pub(super) fn overview_view(&self) -> scene::View {
+        scene::View {
+            screen: self.shell_output(), windows: self.order_len,
+            spaces: self.empty + 1, panel: scene::EMPTY,
+        }
+    }
     fn space_strip(&self, n: usize) -> Rect {
-        let screen = self.shell_output();
-        let pitch = (screen.w.saturating_sub(24) / (self.empty + 1)).min(100);
-        let x = (screen.w - pitch * (self.empty + 1)) / 2 + n * pitch;
-        Rect::new(screen.x + x as i32 + 2, 52, pitch.saturating_sub(4), 38)
+        let v = self.overview_view();
+        self.plan().filter(|(r, _)| r.view.screen == v.screen && r.view.spaces == v.spaces)
+            .map_or_else(|| v.workspace(n), |(_, plan)| plan.workspaces[n])
     }
     fn preview(&self, i: usize) -> Rect {
-        let cols = self.order_len.clamp(1, 3);
-        let rows = self.order_len.div_ceil(cols).max(1);
         let j = self.windows[..i].iter().flatten().count();
-        let screen = self.shell_output();
-        let dx = (screen.w.saturating_sub(20) / cols).min(348);
-        let dy = (self.height.saturating_sub(168) / rows).min(224);
+        let v = self.overview_view();
+        let cell = self.plan().filter(|(r, _)| r.view.screen == v.screen && r.view.windows == v.windows)
+            .map_or_else(|| v.preview(j), |(_, plan)| plan.previews[j]);
         let zoom = usize::from(255 - self.overview_light.value()) / 16;
-        let x = (screen.w - cols * dx) / 2 + j % cols * dx;
-        let y = 104 + (self.height.saturating_sub(168 + rows * dy)) / 2 + j / cols * dy;
         Rect::new(
-            screen.x + (x + 6 + zoom) as i32,
-            (y + 6 + zoom) as i32,
-            dx.saturating_sub(12 + 2 * zoom),
-            dy.saturating_sub(12 + 2 * zoom),
+            cell.x + zoom as i32,
+            cell.y + zoom as i32,
+            cell.w.saturating_sub(2 * zoom),
+            cell.h.saturating_sub(2 * zoom),
         )
     }
     pub(super) fn overview_hover(&self, (x, y): (i32, i32)) -> (Option<usize>, Option<usize>) {

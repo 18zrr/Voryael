@@ -8,6 +8,7 @@ import time
 
 from PIL import Image, ImageChops
 from test_desktop_polish import boot
+from test_installer import wait
 
 
 def serial(vm):
@@ -106,8 +107,9 @@ def exercise(iso, work, rendernode):
         vm.enter("tile on")
         assert "Tiling on, gap 20, 2 tiled" in serial(vm)
         vm.enter("gpu extend")
+        wait(work, "VirtIO desktop 2560x800", timeout=10)
         vm.enter("gpu 2x")
-        assert "VirtIO desktop 1920x480" in serial(vm)
+        wait(work, "VirtIO desktop 1920x480", timeout=10)
         first = vm.shot()
         second = head(vm)
         assert first.size == (1280, 800) and second.size == (1280, 960)
@@ -123,12 +125,14 @@ def exercise(iso, work, rendernode):
         delta = ImageChops.difference(start, head(vm)).crop((210, 80, 360, 185)).getbbox()
         assert delta and delta[2]-delta[0] >= 50, "logical pointer failed to cross the 2x head"
         vm.enter("gpu left")
+        wait(work, "VirtIO desktop 1920x480", 2, timeout=10)
         vm.enter("gpu status")
-        assert "at 2x" in serial(vm)
+        wait(work, "at 2x", timeout=10)
         vm.enter("gpu off")
+        wait(work, "CPU firmware output", timeout=10)
         vm.enter("tile off")
         vm.enter("gpu status")
-        assert serial(vm).count("CPU firmware output") >= 2
+        wait(work, "CPU firmware output", 2, timeout=10)
         print("PASS: fenced 2D, EDID, dual physical scanouts, mixed DPI cursor, tiles and firmware restore")
 
 

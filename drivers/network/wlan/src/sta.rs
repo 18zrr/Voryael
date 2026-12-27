@@ -11,10 +11,13 @@ use crate::ie::{self, Akm, Cipher, Rsn, Security};
 use crate::sae::{self, Sae};
 use crate::{Mac, caps, crypto};
 use alloc::vec::Vec;
+use arrayvec::ArrayVec;
+use zeroize::{Zeroize, Zeroizing};
 
 const RETRY_MS: u64 = 1000;
 const MAX_RETRIES: u32 = 3;
 const HANDSHAKE_MS: u64 = 8000;
+const NO_MEMORY: &str = "insufficient memory for station";
 
 /// RSNXE capability bit: SAE hash-to-element.
 const RSNX_SAE_H2E: u8 = 1 << 5;
@@ -28,17 +31,17 @@ pub enum Output {
     TxEapol(Vec<u8>),
     InstallPairwise {
         cipher: Cipher,
-        key: Vec<u8>,
+        key: eapol::Key,
     },
     InstallGroup {
         idx: u8,
         cipher: Cipher,
-        key: Vec<u8>,
+        key: eapol::Key,
         rsc: [u8; 8],
     },
     InstallIgtk {
         idx: u16,
-        key: Vec<u8>,
+        key: eapol::Key,
         ipn: [u8; 6],
     },
     /// Association succeeded (the driver adds the station to firmware).
@@ -52,6 +55,13 @@ pub enum Output {
     Connected,
     /// Lost or failed; `reason` is for the log.
     Disconnected(&'static str),
+}
+
+/// The largest transition forwards all five EAPOL actions once.
+pub type Outputs = ArrayVec<Output, 5>;
+
+fn single(item: Output) -> Outputs {
+    Outputs::from_iter([item])
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,8 +85,7 @@ pub struct Station {
     pmf: bool,
     pmf_required: bool,
     h2e: bool,
-    passphrase: Vec<u8>,
-    pmk: Vec<u8>,
+    pmk: Zeroizing<[u8; 32]>,
     sae: Option<Sae>,
     supplicant: Option<Supplicant>,
     own_rsne: Vec<u8>,
@@ -87,14 +96,6 @@ pub struct Station {
     pub aid: u16,
     /// Capabilities advertised in the association request.
     pub profile: caps::Profile,
-}
-
-impl Drop for Station {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        self.passphrase.zeroize();
-        self.pmk.zeroize();
-    }
 }
 
 fn band_2g(bss: &BssInfo) -> bool {
@@ -109,16 +110,24 @@ impl Station {
         passphrase: &[u8],
         now: u64,
         rng: &mut dyn FnMut(&mut [u8]),
-    ) -> Result<(Station, Vec<Output>), &'static str> {
-        let security = ie::security(bss.capability, &bss.ies);
-        let rsn = ie::find(&bss.ies, ie::RSN).and_then(Rsn::parse);
-        let ap_rsne = ie::find(&bss.ies, ie::RSN)
-            .map(|b| {
-                let mut e = Vec::new();
-                ie::push(&mut e, ie::RSN, b);
-                e
-            })
-            .unwrap_or_default();
+    ) -> Result<(Station, Outputs), &'static str> {
+        fn one<T>(value: T) -> Result<Vec<T>, &'static str> {
+            let mut list = Vec::new();
+            list.try_reserve_exact(1).map_err(|_| NO_MEMORY)?;
+            list.push(value);
+            Ok(list)
+        }
+        if !(1..=32).contains(&bss.ssid.len()) {
+            return Err("invalid SSID length");
+        }
+        let (security, rsn) = ie::security_info(bss.capability, &bss.ies);
+        let mut ap_rsne = Vec::new();
+        if let Some(b) = ie::find(&bss.ies, ie::RSN) {
+            ap_rsne
+                .try_reserve_exact(2 + b.len())
+                .map_err(|_| NO_MEMORY)?;
+            ie::push(&mut ap_rsne, ie::RSN, b);
+        }
         // A 6 GHz Personal AP must advertise SAE H2E and require PMF.
         // Do not infer either from the frequency, or accept PSK transition mode.
         let h2e = ie::find(&bss.ies, ie::RSNX)
@@ -146,6 +155,9 @@ impl Station {
             (Security::Wpa2Psk | Security::Wpa3Sae, Some(r)) => {
                 if passphrase.is_empty() {
                     return Err("this network needs a passphrase");
+                }
+                if security == Security::Wpa3Sae && passphrase.len() > 63 {
+                    return Err("SAE passphrase exceeds 63 bytes");
                 }
                 if !r.pairwise.contains(&Cipher::Ccmp128) {
                     return Err("AP does not offer CCMP");
@@ -188,8 +200,8 @@ impl Station {
             }
             Rsn {
                 group,
-                pairwise: alloc::vec![pairwise],
-                akms: alloc::vec![akm],
+                pairwise: one(pairwise)?,
+                akms: one(akm)?,
                 caps,
                 pmkids: Vec::new(),
                 group_mgmt: if pmf {
@@ -201,31 +213,26 @@ impl Station {
                 },
             }
             .element()
+            .ok_or(NO_MEMORY)?
         };
         // Use the same security elements in the association and EAPOL M2.
         // The low RSNXE nibble is the field length *minus one*.
         if h2e && akm == Akm::Sae {
+            own_rsne.try_reserve_exact(3).map_err(|_| NO_MEMORY)?;
             ie::push(&mut own_rsne, ie::RSNX, &[RSNX_SAE_H2E]);
         }
-        let pmk = if matches!(akm, Akm::Psk | Akm::PskSha256) {
+        let mut pmk = Zeroizing::new([0; 32]);
+        if matches!(akm, Akm::Psk | Akm::PskSha256) {
             if passphrase.len() == 64 && passphrase.iter().all(|c| c.is_ascii_hexdigit()) {
-                (0..32)
-                    .map(|i| {
-                        u8::from_str_radix(
-                            core::str::from_utf8(&passphrase[i * 2..i * 2 + 2]).unwrap(),
-                            16,
-                        )
-                        .unwrap()
-                    })
-                    .collect()
+                for (byte, pair) in pmk.iter_mut().zip(passphrase.chunks_exact(2)) {
+                    *byte = u8::from_str_radix(core::str::from_utf8(pair).unwrap(), 16).unwrap();
+                }
             } else if (8..=63).contains(&passphrase.len()) {
-                crypto::wpa_psk(passphrase, &bss.ssid).to_vec()
+                *pmk = crypto::wpa_psk(passphrase, &bss.ssid);
             } else {
                 return Err("WPA2 passphrase must be 8-63 characters");
             }
-        } else {
-            Vec::new()
-        };
+        }
         let mut sta = Station {
             own,
             security,
@@ -236,41 +243,47 @@ impl Station {
             pmf,
             pmf_required,
             h2e: h2e && akm == Akm::Sae,
-            passphrase: passphrase.to_vec(),
             pmk,
             sae: None,
             supplicant: None,
             own_rsne,
             ap_rsne,
             last_tx: None,
-            deadline: now + RETRY_MS,
+            deadline: now.saturating_add(RETRY_MS),
             retries: 0,
             aid: 0,
             profile: caps::Profile::LEGACY,
             bss,
         };
-        let out = sta.start_auth(now, rng)?;
+        let out = sta.start_auth(passphrase, now, rng)?;
         Ok((sta, out))
     }
 
-    fn send(&mut self, f: Vec<u8>, now: u64) -> Output {
-        self.last_tx = Some(f.clone());
-        self.deadline = now + RETRY_MS;
-        Output::TxMgmt(f)
+    fn prepare_tx(&mut self, frame: Option<Vec<u8>>, now: u64) -> Result<Outputs, &'static str> {
+        let f = frame.ok_or(NO_MEMORY)?;
+        self.last_tx = Some(frame::copy_bytes(&f).ok_or(NO_MEMORY)?);
+        self.deadline = now.saturating_add(RETRY_MS);
+        Ok(single(Output::TxMgmt(f)))
+    }
+
+    fn send(&mut self, frame: Option<Vec<u8>>, now: u64) -> Outputs {
+        self.prepare_tx(frame, now)
+            .unwrap_or_else(|why| self.fail(why))
     }
 
     fn start_auth(
         &mut self,
+        passphrase: &[u8],
         now: u64,
         rng: &mut dyn FnMut(&mut [u8]),
-    ) -> Result<Vec<Output>, &'static str> {
+    ) -> Result<Outputs, &'static str> {
         let bssid = self.bss.bssid;
         if self.akm == Akm::Sae {
             let s = if self.h2e {
-                let pt = sae::h2e_pt(&self.bss.ssid, &self.passphrase, None);
+                let pt = sae::h2e_pt(&self.bss.ssid, passphrase, None);
                 Sae::new_h2e(&pt, self.own, bssid, rng)
             } else {
-                Sae::new(&self.passphrase, self.own, bssid, rng)
+                Sae::new(passphrase, self.own, bssid, rng)
                     .map_err(|_| "SAE: no password element")?
             };
             let f = frame::auth(
@@ -282,15 +295,15 @@ impl Station {
                 &s.commit(),
             );
             self.sae = Some(s);
-            Ok(alloc::vec![self.send(f, now)])
+            self.prepare_tx(f, now)
         } else {
             let f = frame::auth(self.own, bssid, frame::AUTH_OPEN, 1, 0, &[]);
-            Ok(alloc::vec![self.send(f, now)])
+            self.prepare_tx(f, now)
         }
     }
 
-    fn assoc(&mut self, now: u64) -> Output {
-        let mut extra = Vec::new();
+    fn assoc(&mut self, now: u64) -> Outputs {
+        let mut extra = ArrayVec::<u8, 79>::new(); // WMM plus the HT/VHT/HE elements
         // Advertise WMM so QoS data is used (required for 802.11n+ rates).
         let wmm_ap = ie::iter(&self.bss.ies)
             .any(|(id, b)| id == ie::VENDOR && b.starts_with(&[0x00, 0x50, 0xF2, 0x02]));
@@ -301,7 +314,7 @@ impl Station {
                 &[0x00, 0x50, 0xF2, 0x02, 0x00, 0x01, 0x00],
             );
         }
-        extra.extend_from_slice(&caps::assoc_elements_band(
+        extra.extend(caps::assoc_elements_band(
             &self.profile,
             &self.bss.ies,
             self.bss.band,
@@ -320,18 +333,23 @@ impl Station {
         self.send(f, now)
     }
 
-    fn fail(&mut self, why: &'static str) -> Vec<Output> {
+    fn fail(&mut self, why: &'static str) -> Outputs {
         self.state = State::Failed;
-        alloc::vec![Output::Disconnected(why)]
+        self.aid = 0;
+        self.last_tx = None;
+        self.sae = None;
+        self.supplicant = None;
+        self.pmk.zeroize();
+        single(Output::Disconnected(why))
     }
 
     /// Process a received management frame addressed to us.
-    pub fn rx_mgmt(&mut self, f: &[u8], now: u64, rng: &mut dyn FnMut(&mut [u8])) -> Vec<Output> {
+    pub fn rx_mgmt(&mut self, f: &[u8], now: u64, rng: &mut dyn FnMut(&mut [u8])) -> Outputs {
         let Some(h) = frame::Header::parse(f) else {
-            return Vec::new();
+            return Outputs::new();
         };
         if h.addr2 != self.bss.bssid || h.addr3 != self.bss.bssid || h.addr1 != self.own {
-            return Vec::new();
+            return Outputs::new();
         }
         if let Some(reason) = frame::parse_deauth(f) {
             let _ = reason;
@@ -340,25 +358,29 @@ impl Station {
         match self.state {
             State::Authenticating | State::SaeConfirming => {
                 let Some((algo, seq, status, body)) = frame::parse_auth(f) else {
-                    return Vec::new();
+                    return Outputs::new();
                 };
                 if algo == frame::AUTH_OPEN && self.akm != Akm::Sae {
                     if seq != 2 {
-                        return Vec::new();
+                        return Outputs::new();
                     }
                     if status != 0 {
                         return self.fail("open authentication rejected");
                     }
-                    return alloc::vec![self.assoc(now)];
+                    return self.assoc(now);
                 }
                 if algo != frame::AUTH_SAE {
-                    return Vec::new();
+                    return Outputs::new();
                 }
                 let Some(sae) = self.sae.as_mut() else {
-                    return Vec::new();
+                    return Outputs::new();
                 };
                 match (seq, status) {
                     (1, frame::STATUS_ANTI_CLOGGING) => {
+                        if self.state != State::Authenticating || self.retries >= MAX_RETRIES {
+                            return self.fail("SAE: unexpected anti-clogging request");
+                        }
+                        self.retries += 1;
                         if sae.set_token_from(body).is_err() {
                             return self.fail("SAE: bad anti-clogging request");
                         }
@@ -370,9 +392,12 @@ impl Station {
                             sae.commit_status(),
                             &sae.commit(),
                         );
-                        alloc::vec![self.send(c, now)]
+                        self.send(c, now)
                     }
                     (1, 0) | (1, frame::STATUS_SAE_HASH_TO_ELEMENT) => {
+                        if self.state != State::Authenticating {
+                            return Outputs::new();
+                        }
                         if status != sae.commit_status() {
                             return self.fail("SAE method mismatch");
                         }
@@ -383,17 +408,18 @@ impl Station {
                         let c = frame::auth(self.own, self.bss.bssid, frame::AUTH_SAE, 2, 0, &conf);
                         self.state = State::SaeConfirming;
                         self.retries = 0;
-                        alloc::vec![self.send(c, now)]
+                        self.send(c, now)
                     }
                     (2, 0) => {
                         if self.state != State::SaeConfirming {
-                            return Vec::new();
+                            return Outputs::new();
                         }
                         if sae.process_confirm(body).is_err() {
                             return self.fail("SAE: confirm mismatch (wrong password?)");
                         }
-                        self.pmk = sae.pmk().to_vec();
-                        alloc::vec![self.assoc(now)]
+                        *self.pmk = sae.pmk();
+                        self.sae = None;
+                        self.assoc(now)
                     }
                     (_, frame::STATUS_UNSUPPORTED_GROUP) => {
                         self.fail("SAE: AP does not support group 19")
@@ -403,27 +429,26 @@ impl Station {
             }
             State::Associating => {
                 let Some((status, aid, ies)) = frame::parse_assoc_response(f) else {
-                    return Vec::new();
+                    return Outputs::new();
                 };
                 if status != 0 || !(1..=2007).contains(&aid) {
                     return self.fail("association rejected");
                 }
-                self.aid = aid;
                 let qos = ie::iter(ies)
                     .any(|(id, b)| id == ie::VENDOR && b.starts_with(&[0x00, 0x50, 0xF2, 0x02]))
                     || ie::find(ies, ie::HT_CAPS).is_some();
-                let mut out = alloc::vec![Output::Associated {
-                    aid,
-                    qos,
-                    ies: ies.to_vec()
-                }];
+                let Some(ies) = frame::copy_bytes(ies) else {
+                    return self.fail(NO_MEMORY);
+                };
+                self.aid = aid;
+                let mut out = single(Output::Associated { aid, qos, ies });
                 self.last_tx = None;
                 if self.security == Security::Open {
                     self.state = State::Connected;
                     out.push(Output::Connected);
                 } else {
                     self.state = State::Handshake;
-                    self.deadline = now + HANDSHAKE_MS;
+                    self.deadline = now.saturating_add(HANDSHAKE_MS);
                     self.supplicant = Some(Supplicant::new(
                         self.akm,
                         self.pairwise,
@@ -431,23 +456,24 @@ impl Station {
                         &self.pmk,
                         self.bss.bssid,
                         self.own,
-                        self.own_rsne.clone(),
-                        self.ap_rsne.clone(),
+                        core::mem::take(&mut self.own_rsne),
+                        core::mem::take(&mut self.ap_rsne),
                         rng,
                     ));
+                    self.pmk.zeroize();
                 }
                 out
             }
-            _ => Vec::new(),
+            _ => Outputs::new(),
         }
     }
 
     /// Process an EAPOL frame from the AP.
-    pub fn rx_eapol(&mut self, body: &[u8], now: u64) -> Vec<Output> {
+    pub fn rx_eapol(&mut self, body: &[u8], _now: u64) -> Outputs {
         let Some(s) = self.supplicant.as_mut() else {
-            return Vec::new();
+            return Outputs::new();
         };
-        let mut out = Vec::new();
+        let mut out = Outputs::new();
         for a in s.rx(body) {
             match a {
                 eapol::Action::Send(f) => out.push(Output::TxEapol(f)),
@@ -474,18 +500,14 @@ impl Station {
                     self.state = State::Connected;
                     out.push(Output::Connected);
                 }
-                eapol::Action::Failed(why) => {
-                    out.extend(self.fail(why));
-                    let _ = now;
-                    return out;
-                }
+                eapol::Action::Failed(why) => return self.fail(why),
             }
         }
         out
     }
 
     /// Retransmissions and timeouts; call every ~100 ms.
-    pub fn tick(&mut self, now: u64) -> Vec<Output> {
+    pub fn tick(&mut self, now: u64) -> Outputs {
         match self.state {
             State::Authenticating | State::SaeConfirming | State::Associating
                 if now >= self.deadline =>
@@ -497,25 +519,26 @@ impl Station {
                         _ => "authentication timed out",
                     });
                 }
-                match self.last_tx.clone() {
-                    Some(f) => alloc::vec![self.send(f, now)],
-                    None => Vec::new(),
+                self.deadline = now.saturating_add(RETRY_MS);
+                match self.last_tx.as_deref().and_then(frame::copy_bytes) {
+                    Some(f) => single(Output::TxMgmt(f)),
+                    None => self.fail(NO_MEMORY),
                 }
             }
             State::Handshake if now >= self.deadline => {
                 self.fail("4-way handshake timed out (wrong password?)")
             }
-            _ => Vec::new(),
+            _ => Outputs::new(),
         }
     }
 
     /// Deauthenticate (user disconnect).
-    pub fn disconnect(&mut self) -> Vec<Output> {
-        self.state = State::Failed;
-        alloc::vec![
-            Output::TxMgmt(frame::deauth(self.own, self.bss.bssid, 3)),
-            Output::Disconnected("disconnected by user")
-        ]
+    pub fn disconnect(&mut self) -> Outputs {
+        let mut out = self.fail("disconnected by user");
+        if let Some(f) = frame::deauth(self.own, self.bss.bssid, 3) {
+            out.insert(0, Output::TxMgmt(f));
+        }
+        out
     }
 
     /// Management frame protection negotiated with the AP.
@@ -557,7 +580,7 @@ mod tests {
                 pmkids: Vec::new(),
                 group_mgmt: Some(Cipher::BipCmac128),
             };
-            ies.extend_from_slice(&r.element());
+            ies.extend_from_slice(&r.element().unwrap());
         }
         if h2e {
             ie::push(&mut ies, ie::RSNX, &[RSNX_SAE_H2E]);
@@ -590,7 +613,7 @@ mod tests {
     }
 
     fn assoc_resp() -> Vec<u8> {
-        let mut f = frame::auth(AP, AP, 0, 0, 0, &[]);
+        let mut f = frame::auth(AP, AP, 0, 0, 0, &[]).unwrap();
         f[0..2].copy_from_slice(&frame::fc(frame::TYPE_MGMT, frame::ST_ASSOC_RESP).to_le_bytes());
         f.truncate(24);
         f.extend_from_slice(&[0x11, 0x04, 0, 0, 0x01, 0xC0]);
@@ -627,7 +650,7 @@ mod tests {
             if psk {
                 rsn.akms.push(Akm::Psk);
             }
-            ap.ies = rsn.element();
+            ap.ies = rsn.element().unwrap();
             if h2e {
                 ie::push(&mut ap.ies, ie::RSNX, &[RSNX_SAE_H2E]);
             }
@@ -640,7 +663,7 @@ mod tests {
     fn wrong_transaction_or_bssid_does_not_authorize_association() {
         let mut r = rng();
         let (mut s, _) = Station::connect(ME, bss(Security::Open, false), b"", 0, &mut r).unwrap();
-        let mut reply = from_ap(frame::auth(ME, AP, 0, 1, 0, &[]));
+        let mut reply = from_ap(frame::auth(ME, AP, 0, 1, 0, &[]).unwrap());
         assert!(s.rx_mgmt(&reply, 1, &mut r).is_empty());
         reply[26] = 2;
         reply[16] ^= 2;
@@ -663,7 +686,11 @@ mod tests {
             Station::connect(ME, bss(Security::Open, false), b"", 0, &mut r).unwrap();
         let auth = tx(&out);
         assert_eq!(frame::parse_auth(&auth).unwrap().0, frame::AUTH_OPEN);
-        let out = s.rx_mgmt(&from_ap(frame::auth(ME, AP, 0, 2, 0, &[])), 10, &mut r);
+        let out = s.rx_mgmt(
+            &from_ap(frame::auth(ME, AP, 0, 2, 0, &[]).unwrap()),
+            10,
+            &mut r,
+        );
         assert_eq!(
             frame::Header::parse(&tx(&out)).unwrap().subtype(),
             frame::ST_ASSOC_REQ
@@ -684,7 +711,11 @@ mod tests {
         );
         let (mut s, _) = Station::connect(ME, b, b"", 0, &mut r).unwrap();
         s.profile = caps::Profile::AX210;
-        let out = s.rx_mgmt(&from_ap(frame::auth(ME, AP, 0, 2, 0, &[])), 10, &mut r);
+        let out = s.rx_mgmt(
+            &from_ap(frame::auth(ME, AP, 0, 2, 0, &[]).unwrap()),
+            10,
+            &mut r,
+        );
         let req = tx(&out);
         assert!(ie::find(&req[28..], caps::HT_CAPS).is_some());
         assert!(ie::find(&req[28..], caps::VHT_CAPS).is_none()); // 2.4 GHz
@@ -718,14 +749,18 @@ mod tests {
         let mut r = rng();
         let b = bss(Security::Wpa2Psk, false);
         let (mut s, _) = Station::connect(ME, b.clone(), b"correct horse", 0, &mut r).unwrap();
-        s.rx_mgmt(&from_ap(frame::auth(ME, AP, 0, 2, 0, &[])), 10, &mut r);
+        s.rx_mgmt(
+            &from_ap(frame::auth(ME, AP, 0, 2, 0, &[]).unwrap()),
+            10,
+            &mut r,
+        );
         let out = s.rx_mgmt(&assoc_resp(), 20, &mut r);
         assert!(matches!(out[0], Output::Associated { aid: 1, .. }));
         assert_eq!(s.state, State::Handshake);
         // Addresses here differ from the eapol tests' AA/SPA, so run the
         // authenticator directly against the supplicant keys.
         let pmk = crypto::wpa_psk(b"correct horse", b"home");
-        assert_eq!(s.pmk, pmk.to_vec());
+        assert_eq!(*s.pmk, [0; 32]);
         let rsne = ie::find(&b.ies, ie::RSN).map(|x| {
             let mut e = Vec::new();
             ie::push(&mut e, ie::RSN, x);
@@ -753,14 +788,10 @@ mod tests {
             };
             ap.process_commit(body).unwrap();
             let out = s.rx_mgmt(
-                &from_ap(frame::auth(
-                    ME,
-                    AP,
-                    frame::AUTH_SAE,
-                    1,
-                    ap.commit_status(),
-                    &ap.commit(),
-                )),
+                &from_ap(
+                    frame::auth(ME, AP, frame::AUTH_SAE, 1, ap.commit_status(), &ap.commit())
+                        .unwrap(),
+                ),
                 10,
                 &mut r,
             );
@@ -769,7 +800,7 @@ mod tests {
             assert_eq!(seq, 2);
             ap.process_confirm(cbody).unwrap();
             let out = s.rx_mgmt(
-                &from_ap(frame::auth(ME, AP, frame::AUTH_SAE, 2, 0, &ap.confirm())),
+                &from_ap(frame::auth(ME, AP, frame::AUTH_SAE, 2, 0, &ap.confirm()).unwrap()),
                 20,
                 &mut r,
             );
@@ -782,8 +813,10 @@ mod tests {
             assert_eq!(rsn.akms, alloc::vec![Akm::Sae]);
             assert!(rsn.caps & ie::RSN_CAP_MFPR != 0);
             assert_eq!(ie::find(&areq[28..], ie::RSNX), h2e.then_some(&[0x20][..]));
-            assert_eq!(s.pmk, ap.pmk().to_vec());
+            assert_eq!(*s.pmk, ap.pmk());
+            assert!(s.sae.is_none());
             s.rx_mgmt(&assoc_resp(), 30, &mut r);
+            assert_eq!(*s.pmk, [0; 32]);
             let mut e = Vec::new();
             ie::push(&mut e, ie::RSN, ie::find(&s.bss.ies, ie::RSN).unwrap());
             let pmk = ap.pmk();
@@ -800,7 +833,7 @@ mod tests {
         }
         assert_eq!(
             s.tick(10 * RETRY_MS),
-            alloc::vec![Output::Disconnected("authentication timed out")]
+            single(Output::Disconnected("authentication timed out"))
         );
     }
 

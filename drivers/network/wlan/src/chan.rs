@@ -99,8 +99,13 @@ pub const RNR_COLOCATED: u8 = 1 << 6;
 
 /// Parse a Reduced Neighbor Report element body. Unknown operating
 /// classes and malformed trailing data are skipped.
-pub fn parse_rnr(mut b: &[u8]) -> Vec<Neighbor> {
+pub fn parse_rnr(b: &[u8]) -> Vec<Neighbor> {
     let mut out = Vec::new();
+    parse_into(b, &mut out, usize::MAX);
+    out
+}
+
+fn parse_into(mut b: &[u8], out: &mut Vec<Neighbor>, limit: usize) -> bool {
     while b.len() >= 4 {
         let hdr = u16::from_le_bytes([b[0], b[1]]);
         let count = ((hdr >> 4) & 0xF) as usize + 1;
@@ -142,6 +147,9 @@ pub fn parse_rnr(mut b: &[u8]) -> Vec<Neighbor> {
             };
             let params = if has_params { t[o] } else { 0 };
             if let Some(band) = Band::from_op_class(op_class) {
+                if out.len() >= limit || out.try_reserve(1).is_err() {
+                    return false;
+                }
                 out.push(Neighbor {
                     band,
                     op_class,
@@ -154,21 +162,34 @@ pub fn parse_rnr(mut b: &[u8]) -> Vec<Neighbor> {
         }
         b = &b[count * len..];
     }
-    out
+    true
 }
 
 /// All neighbors reported in `ies`.
 pub fn neighbors(ies: &[u8]) -> Vec<Neighbor> {
-    crate::ie::iter(ies)
-        .filter(|(id, _)| *id == RNR)
-        .flat_map(|(_, b)| parse_rnr(b))
-        .collect()
+    let mut out = Vec::new();
+    append_neighbors(ies, &mut out, usize::MAX);
+    out
+}
+
+/// Bound the combined output across an entire scan, including a single
+/// beacon with many Reduced Neighbor Reports. Preserve encounter order.
+pub fn append_neighbors(ies: &[u8], out: &mut Vec<Neighbor>, limit: usize) {
+    for (id, body) in crate::ie::iter(ies) {
+        if id == RNR && !parse_into(body, out, limit) {
+            break;
+        }
+    }
 }
 
 /// 6 GHz channels worth scanning: the PSC channels plus every channel a
 /// neighbor report pointed at.
 pub fn scan_list_6g(reported: &[Neighbor]) -> Vec<u8> {
-    let mut v: Vec<u8> = channels_6g().filter(|&c| is_psc(c)).collect();
+    let mut v = Vec::new();
+    if v.try_reserve_exact(256).is_err() {
+        return v;
+    }
+    v.extend(channels_6g().filter(|&c| is_psc(c)));
     for n in reported.iter().filter(|n| n.band == Band::B6G) {
         if !v.contains(&n.channel) {
             v.push(n.channel);
@@ -230,6 +251,13 @@ mod tests {
         assert_eq!((n[1].band, n[1].bssid), (Band::B5G, None));
         let mut ies = Vec::new();
         crate::ie::push(&mut ies, RNR, &b);
+        let mut bounded = Vec::new();
+        append_neighbors(&ies, &mut bounded, 2);
+        assert_eq!(bounded, n[..2]);
+        append_neighbors(&ies, &mut bounded, 2);
+        assert_eq!(bounded, n[..2]);
+        append_neighbors(&ies, &mut bounded, 3);
+        assert_eq!(bounded[2], n[0]);
         let list = scan_list_6g(&neighbors(&ies));
         assert!(list.contains(&33) && list.contains(&5) && !list.contains(&42));
         // Truncated data does not panic.

@@ -22,6 +22,8 @@ struct Queue {
     size: u16,
     avail: u16,
     used: u16,
+    dirty: bool,
+    notifications: u64,
     // A bit is set iff the device owns that descriptor. No indirect chains.
     owned: u128,
 }
@@ -46,7 +48,7 @@ impl Queue {
         c.put64(40, ring.phys() + 16 * size as u64);
         c.put64(48, ring.phys() + 4096);
         c.set_word(26, u16::MAX);
-        ring.write::<u16>(16 * size as usize, 1); // no interrupts: polled by BSP
+        ring.write::<u16>(16 * size as usize, 1); // suppress until MSI-X is confirmed
         Ok(Self {
             ring,
             mem,
@@ -56,6 +58,8 @@ impl Queue {
             size,
             avail: 0,
             used: 0,
+            dirty: false,
+            notifications: 0,
             owned: 0,
         })
     }
@@ -72,8 +76,12 @@ impl Queue {
         fence(Ordering::Release);
         self.avail = self.avail.wrapping_add(1);
         self.ring.write(av + 2, self.avail);
+        self.dirty = true;
     }
-    fn notify(&self) {
+    fn notify(&mut self) {
+        if !self.dirty { return; }
+        self.dirty = false;
+        self.notifications = self.notifications.wrapping_add(1);
         fence(Ordering::SeqCst);
         self.door.set_word(self.off, self.index);
     }
@@ -110,19 +118,15 @@ pub(super) struct Virtio {
 }
 
 impl Virtio {
-    pub fn probe(func: Function) -> Result<Self> {
+    pub fn probe(func: Function, expected: Option<[u8; 6]>) -> Result<Self> {
         func.power_up()?;
         let (c, n, d, m) = crate::display::queue::Queue::regions(func, 8)?;
         c.set_byte(20, 0);
         wait(50, || c.byte(20) == 0)?;
-        func.enable();
+        func.stop_and_drain()?;
         c.set_byte(20, 1);
         c.set_byte(20, 3);
-        c.put(0, 1);
-        let high = c.get(4) & 3; // VERSION_1 and ACCESS_PLATFORM if offered
-        if high & 1 == 0 {
-            return Err("VirtIO 1 required");
-        }
+        let high = crate::display::queue::Queue::platform(c)?;
         c.put(0, 0);
         let features = c.get(4) & (MAC | STATUS);
         if features & MAC == 0 {
@@ -141,8 +145,21 @@ impl Virtio {
         if c.byte(21) != generation || !super::valid_mac(mac) {
             return Err("invalid MAC");
         }
+        if expected.is_some_and(|previous| previous != mac) { return Err("MAC address changed"); }
         let mut rx = Queue::setup(func, c, n, m, 0)?;
         let tx = Queue::setup(func, c, n, m, 1)?;
+        // All fallible allocation and feature negotiation precedes bus mastering.
+        func.enable();
+        if func.msix(None, super::VECTOR).is_some() {
+            c.set_word(16, 0); // link changes
+            c.set_word(22, 0);
+            c.set_word(26, 0);
+            if c.word(26) == 0 {
+                rx.ring.write::<u16>(16 * rx.size as usize, 0);
+                crate::diagnostics::serial_puts("[virtio-net] RX MSI-X\n");
+            }
+            // TX is reaped on demand. No IRQ per transmitted packet.
+        }
         for i in 0..rx.size {
             rx.submit(i as usize, BUF)
         }
@@ -204,7 +221,6 @@ impl NetDevice for Virtio {
         self.tx.mem.store(slot * BUF, &[0; HDR]);
         self.tx.mem.store(slot * BUF + HDR, frame);
         self.tx.submit(slot, HDR + frame.len());
-        self.tx.notify();
         true
     }
     fn receive(&mut self, out: &mut [u8]) -> Option<usize> {
@@ -222,11 +238,23 @@ impl NetDevice for Virtio {
             self.rx.mem.load(id * BUF + HDR, &mut out[..len]);
         }
         self.rx.submit(id, BUF);
-        self.rx.notify();
+        if len.is_none() { super::notify(); }
         len
     }
-    fn shutdown(&mut self) {
+    fn flush_queues(&mut self) {
+        if self.failed { return; }
+        self.rx.notify();
+        self.tx.notify();
+    }
+    fn notifications(&self) -> Option<(u64, u64)> {
+        Some((self.rx.notifications, self.tx.notifications))
+    }
+    fn shutdown(&mut self) -> Result<()> {
+        self.failed = true;
         self.common.set_byte(20, 0);
-        self.func.stop_dma();
+        // A posted status write alone does not return the descriptor chains.
+        let reset = wait(50, || self.common.byte(20) == 0);
+        self.func.stop_and_drain()?;
+        reset
     }
 }

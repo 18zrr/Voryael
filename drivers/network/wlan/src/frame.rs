@@ -109,15 +109,23 @@ impl Header {
     }
 }
 
-fn mgmt_header(subtype: u8, da: Mac, sa: Mac, bssid: Mac) -> Vec<u8> {
-    let mut f = Vec::with_capacity(128);
-    f.extend_from_slice(&fc(TYPE_MGMT, subtype).to_le_bytes());
-    f.extend_from_slice(&[0, 0]); // duration (filled by hardware)
-    f.extend_from_slice(&da);
-    f.extend_from_slice(&sa);
-    f.extend_from_slice(&bssid);
-    f.extend_from_slice(&[0, 0]); // sequence (assigned by hardware)
+pub(crate) fn mgmt_header(subtype: u8, da: Mac, sa: Mac, bssid: Mac) -> [u8; 24] {
+    let mut f = [0; 24]; // driver fills duration and sequence
+    f[..2].copy_from_slice(&fc(TYPE_MGMT, subtype).to_le_bytes());
+    f[4..10].copy_from_slice(&da);
+    f[10..16].copy_from_slice(&sa);
+    f[16..22].copy_from_slice(&bssid);
     f
+}
+
+fn management(subtype: u8, sa: Mac, bssid: Mac, body_len: usize) -> Option<Vec<u8>> {
+    if body_len > 2304 {
+        return None;
+    }
+    let mut f = Vec::new();
+    f.try_reserve_exact(24 + body_len).ok()?;
+    f.extend_from_slice(&mgmt_header(subtype, bssid, sa, bssid));
+    Some(f)
 }
 
 /// Beacon or probe response contents.
@@ -132,6 +140,24 @@ pub struct BssInfo {
     /// DS Parameter Set with what the receiver reports).
     pub band: crate::chan::Band,
     pub ies: Vec<u8>,
+}
+
+pub(crate) fn copy_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut result = Vec::new();
+    result.try_reserve_exact(bytes.len()).ok()?;
+    result.extend_from_slice(bytes);
+    Some(result)
+}
+
+impl BssInfo {
+    /// Keep a scan entry visible while admitting a separate station owner.
+    pub fn try_copy(&self) -> Option<Self> {
+        Some(Self {
+            ssid: copy_bytes(&self.ssid)?,
+            ies: copy_bytes(&self.ies)?,
+            ..*self
+        })
+    }
 }
 
 pub fn parse_beacon(f: &[u8]) -> Option<BssInfo> {
@@ -151,7 +177,7 @@ pub fn parse_beacon(f: &[u8]) -> Option<BssInfo> {
     let ssid = if name.iter().all(|&b| b == 0) {
         Vec::new()
     } else {
-        name.to_vec()
+        copy_bytes(name)?
     };
     Some(BssInfo {
         bssid: h.addr3,
@@ -162,28 +188,31 @@ pub fn parse_beacon(f: &[u8]) -> Option<BssInfo> {
         band: ie::find(ies, ie::DS_PARAMS)
             .and_then(|d| d.first().copied())
             .map_or(crate::chan::Band::B5G, crate::chan::Band::of_legacy),
-        ies: ies.to_vec(),
+        ies: copy_bytes(ies)?,
     })
 }
 
-pub fn probe_request(sa: Mac, ssid: &[u8], band_2g: bool) -> Vec<u8> {
-    let mut f = mgmt_header(ST_PROBE_REQ, crate::BROADCAST, sa, crate::BROADCAST);
+pub fn probe_request(sa: Mac, ssid: &[u8], band_2g: bool) -> Option<Vec<u8>> {
+    if ssid.len() > 32 {
+        return None;
+    }
+    let mut f = management(ST_PROBE_REQ, sa, crate::BROADCAST, 2 + ssid.len() + 16)?;
     ie::push(&mut f, ie::SSID, ssid);
     let (r, x) = ie::rates(band_2g);
-    ie::push(&mut f, ie::SUPP_RATES, &r);
+    ie::push(&mut f, ie::SUPP_RATES, r);
     if !x.is_empty() {
-        ie::push(&mut f, ie::EXT_RATES, &x);
+        ie::push(&mut f, ie::EXT_RATES, x);
     }
-    f
+    Some(f)
 }
 
-pub fn auth(sa: Mac, bssid: Mac, algo: u16, seq: u16, status: u16, body: &[u8]) -> Vec<u8> {
-    let mut f = mgmt_header(ST_AUTH, bssid, sa, bssid);
+pub fn auth(sa: Mac, bssid: Mac, algo: u16, seq: u16, status: u16, body: &[u8]) -> Option<Vec<u8>> {
+    let mut f = management(ST_AUTH, sa, bssid, body.len().checked_add(6)?)?;
     f.extend_from_slice(&algo.to_le_bytes());
     f.extend_from_slice(&seq.to_le_bytes());
     f.extend_from_slice(&status.to_le_bytes());
     f.extend_from_slice(body);
-    f
+    Some(f)
 }
 
 /// Authentication frame: (algorithm, transaction sequence, status, body).
@@ -211,21 +240,27 @@ pub fn assoc_request(
     band_2g: bool,
     rsn: &[u8],
     extra: &[u8],
-) -> Vec<u8> {
-    let mut f = mgmt_header(ST_ASSOC_REQ, bssid, sa, bssid);
+) -> Option<Vec<u8>> {
+    if ssid.is_empty() || ssid.len() > 32 {
+        return None;
+    }
+    let len = (4 + 2 + ssid.len() + 16)
+        .checked_add(rsn.len())?
+        .checked_add(extra.len())?;
+    let mut f = management(ST_ASSOC_REQ, sa, bssid, len)?;
     f.extend_from_slice(
         &(capability & !0x10 | if rsn.is_empty() { 0 } else { 0x10 }).to_le_bytes(),
     );
     f.extend_from_slice(&10u16.to_le_bytes()); // listen interval
     ie::push(&mut f, ie::SSID, ssid);
     let (r, x) = ie::rates(band_2g);
-    ie::push(&mut f, ie::SUPP_RATES, &r);
+    ie::push(&mut f, ie::SUPP_RATES, r);
     if !x.is_empty() {
-        ie::push(&mut f, ie::EXT_RATES, &x);
+        ie::push(&mut f, ie::EXT_RATES, x);
     }
     f.extend_from_slice(rsn);
     f.extend_from_slice(extra);
-    f
+    Some(f)
 }
 
 /// Association response: (status, association id, elements).
@@ -238,17 +273,21 @@ pub fn parse_assoc_response(f: &[u8]) -> Option<(u16, u16, &[u8])> {
         return None;
     }
     let b = &f[24..];
+    let ies = &b[6..];
+    if ie::iter(ies).map(|(_, data)| 2 + data.len()).sum::<usize>() != ies.len() {
+        return None;
+    }
     Some((
         u16::from_le_bytes([b[2], b[3]]),
         u16::from_le_bytes([b[4], b[5]]) & 0x3FFF,
-        &b[6..],
+        ies,
     ))
 }
 
-pub fn deauth(sa: Mac, bssid: Mac, reason: u16) -> Vec<u8> {
-    let mut f = mgmt_header(ST_DEAUTH, bssid, sa, bssid);
+pub fn deauth(sa: Mac, bssid: Mac, reason: u16) -> Option<Vec<u8>> {
+    let mut f = management(ST_DEAUTH, sa, bssid, 2)?;
     f.extend_from_slice(&reason.to_le_bytes());
-    f
+    Some(f)
 }
 
 /// Deauthentication or disassociation: reason code.
@@ -276,7 +315,8 @@ pub fn data_frame(eth: &[u8], bssid: Mac, tid: Option<u8>, seq: u16) -> Option<V
     }
     let (da, sa, et) = (&eth[0..6], &eth[6..12], &eth[12..14]);
     let sub = if tid.is_some() { ST_QOS_DATA } else { 0 };
-    let mut f = Vec::with_capacity(eth.len() + 34);
+    let mut f = Vec::new();
+    f.try_reserve_exact(eth.len().checked_add(20)?).ok()?;
     f.extend_from_slice(&(fc(TYPE_DATA, sub) | FC_TO_DS).to_le_bytes());
     f.extend_from_slice(&[0, 0]);
     f.extend_from_slice(&bssid);
@@ -366,7 +406,10 @@ pub fn amsdu_to_ethernet(f: &[u8]) -> Vec<Vec<u8>> {
         let Some(msdu) = b.get(14..14 + len) else {
             return Vec::new();
         };
-        let mut eth = Vec::with_capacity(len + 14);
+        let mut eth = Vec::new();
+        if out.try_reserve(1).is_err() || eth.try_reserve_exact(len + 14).is_err() {
+            return Vec::new();
+        }
         eth.extend_from_slice(da);
         eth.extend_from_slice(sa);
         if msdu.len() >= 8 && msdu[..6] == LLC_SNAP {
@@ -403,7 +446,8 @@ pub fn ethernet_from_data(f: &[u8]) -> Option<Vec<u8>> {
     if h.protected() || is_amsdu(f) {
         return None; // decrypt / split first
     }
-    let mut eth = Vec::with_capacity(body.len() + 14);
+    let mut eth = Vec::new();
+    eth.try_reserve_exact(body.len().checked_add(14)?).ok()?;
     eth.extend_from_slice(&da);
     eth.extend_from_slice(&sa);
     if body.len() >= 8 && body[..6] == LLC_SNAP {
@@ -478,7 +522,7 @@ mod tests {
         let mut ip6 = eth.clone();
         ip6[12..16].copy_from_slice(&[0x86, 0xDD, 0x6E, 0x00]); // TC 0xE0
         assert_eq!(tid_for_ethernet(&ip6), 7);
-        let mut m = auth(ME, AP, 0, 1, 0, &[]);
+        let mut m = auth(ME, AP, 0, 1, 0, &[]).unwrap();
         set_seq(&mut m, 4095);
         assert_eq!(Header::parse(&m).unwrap().seq, 4095);
 
@@ -519,19 +563,27 @@ mod tests {
 
     #[test]
     fn mgmt_frames() {
-        let a = auth(ME, AP, AUTH_OPEN, 1, 0, &[]);
+        let a = auth(ME, AP, AUTH_OPEN, 1, 0, &[]).unwrap();
         assert_eq!(parse_auth(&a), Some((AUTH_OPEN, 1, 0, &[][..])));
-        let d = deauth(ME, AP, 3);
+        let d = deauth(ME, AP, 3).unwrap();
         assert_eq!(parse_deauth(&d), Some(3));
-        let r = assoc_request(ME, AP, 0x0431, b"net", true, &[], &[]);
+        let r = assoc_request(ME, AP, 0x0431, b"net", true, &[], &[]).unwrap();
         let h = Header::parse(&r).unwrap();
         assert_eq!(h.subtype(), ST_ASSOC_REQ);
         assert_eq!(ie::find(&r[28..], ie::SSID), Some(&b"net"[..]));
+        assert!(probe_request(ME, &[0; 33], true).is_none());
+        assert_eq!(
+            probe_request(ME, &[1; 32], true).unwrap().len(),
+            24 + 34 + 16
+        );
+        assert!(assoc_request(ME, AP, 0, &[], false, &[], &[]).is_none());
+        assert!(assoc_request(ME, AP, 0, &[1; 33], true, &[], &[]).is_none());
+        assert!(auth(ME, AP, AUTH_SAE, 1, 0, &[0; 2299]).is_none());
     }
 
     #[test]
     fn beacon_parse() {
-        let mut f = mgmt_header(ST_BEACON, crate::BROADCAST, AP, AP);
+        let mut f = mgmt_header(ST_BEACON, crate::BROADCAST, AP, AP).to_vec();
         f.extend_from_slice(&[0; 8]);
         f.extend_from_slice(&100u16.to_le_bytes());
         f.extend_from_slice(&0x0411u16.to_le_bytes());

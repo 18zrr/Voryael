@@ -1,12 +1,12 @@
 //! Shared modern PCI transport: fenced GPU commands or input event buffers.
 use crate::pci::{
     self,
-    device::{wait, Bar, Dma, Function, Result},
+    device::{wait, Bar, Dma, Function, Identity, Result},
 };
 use core::sync::atomic::{fence, Ordering};
 
 pub(crate) struct Queue {
-    pub(super) function: Function,
+    pub(crate) identity: Identity,
     common: Bar,
     notify: Bar,
     multiplier: usize,
@@ -21,23 +21,41 @@ pub(crate) struct Queue {
 
 impl Queue {
     pub fn discover() -> Result<Self> {
-        let mut functions = alloc::vec::Vec::new();
+        let mut function = None;
+        let mut multiple = false;
         pci::enumerate(|b, s, f, id, class| {
             // Secondary GPU only: never reset the firmware VGA console.
             if id == 0x1050_1af4 && class >> 16 == 0x0380 {
-                functions.push(Function(b, s, f))
+                multiple |= function.replace(Function(b, s, f)).is_some();
             }
         });
-        let &[function] = functions.as_slice() else {
+        let Some(function) = function.filter(|_| !multiple) else {
             return Err("Need one secondary virtio-gpu-pci (1af4:1050)");
         };
-        Self::open(function)
+        let identity = Identity::read(function).ok_or("GPU unavailable")?;
+        if identity.ids != 0x1050_1af4 || identity.class >> 16 != 0x0380 {
+            return Err("GPU changed");
+        }
+        Self::open(identity)
     }
 
-    pub fn open(function: Function) -> Result<Self> {
+    pub fn open(identity: Identity) -> Result<Self> {
+        if !identity.present() { return Err("VirtIO endpoint changed"); }
+        let function = identity.function;
+        function.power_up()?;
+        function.stop_and_drain()?;
         let (common,notify,device,multiplier) = Self::regions(function,16)?;
+        if !identity.memory_enabled() { return Err("VirtIO BAR changed"); }
+        // Avoid issuing even temporary DMA grants to a bypass device.
+        // Recheck after reset and ACKNOWLEDGE at the negotiation boundary.
+        if pci::iommu::active() {
+            let selector = common.get(0);
+            let offered = Self::platform(common);
+            common.put(0, selector);
+            offered?;
+        }
         Ok(Self {
-            function,common,notify,device,multiplier,
+            identity,common,notify,device,multiplier,
             door: 0,
             ring: Dma::new(function, true)?,
             packet: Dma::new(function, true)?,
@@ -45,6 +63,18 @@ impl Queue {
             serial: 0,
             features: 0,
         })
+    }
+
+    /// Negotiate VERSION_1 and ACCESS_PLATFORM consistently for GPU, input
+    /// and Ethernet. Refuse DMA bypass whenever translation is active.
+    pub(crate) fn platform(common: Bar) -> Result<u32> {
+        common.put(0, 1);
+        let high = common.get(4) & 3;
+        if high & 1 == 0 { return Err("VirtIO 1 required"); }
+        if pci::iommu::active() && high & 2 == 0 {
+            return Err("VirtIO ACCESS_PLATFORM required for DMA isolation");
+        }
+        Ok(high)
     }
 
     /// Validated modern PCI capability regions shared by GPU, input and net.
@@ -96,9 +126,15 @@ impl Queue {
             caps[4].ok_or("no device cfg")?, multiplier))
     }
     pub fn reset(&self) -> Result<()> {
+        if !self.identity.memory_enabled() {
+            // A disabled decoder prevents acknowledging reset, but PCI
+            // mastering can still be stopped on the original function.
+            self.identity.drain();
+            return Err("VirtIO endpoint changed before reset");
+        }
         self.common.set_byte(20, 0);
         let result = wait(50, || self.common.byte(20) == 0);
-        self.function.stop_dma();
+        if !self.identity.drain() { return Err("VirtIO PCI drain failed"); }
         result
     }
     pub fn start(&mut self) -> Result<()> {
@@ -106,26 +142,23 @@ impl Queue {
     }
     fn configure(&mut self, count: u16, features: u32) -> Result<()> {
         self.reset()?;
-        self.function.enable();
         let c = self.common;
+        c.set_byte(20, 1);
         c.set_byte(20, 3);
-        c.put(0, 1);
-        if c.get(4) & 1 == 0 {
-            return Err("VirtIO 1 required");
-        }
+        let high = Self::platform(c)?;
         c.put(0, 0);
         self.features = c.get(4) & features;
         c.put(8, 0);
         c.put(12, self.features);
         c.put(8, 1);
-        c.put(12, 1);
+        c.put(12, high);
         c.set_byte(20, 11);
         if c.byte(20) != 11 {
             return Err("features rejected");
         }
         c.set_word(22, 0);
-        if c.word(24) < count {
-            return Err("control queue too small");
+        if c.word(24) < count || c.word(28) != 0 {
+            return Err("invalid VirtIO queue size/state");
         }
         self.door = (c.word(30) as usize)
             .checked_mul(self.multiplier)
@@ -142,6 +175,8 @@ impl Queue {
         c.put64(32, base);
         c.put64(40, base + 16 * u64::from(count));
         c.put64(48, base + 32 * u64::from(count));
+        // All fallible validation precedes publication of the descriptors.
+        self.identity.start()?;
         c.set_word(28, 1);
         c.set_byte(20, 15);
         Ok(())

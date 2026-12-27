@@ -61,8 +61,10 @@ fn identity() {
     }
 }
 
-fn in_text(pc: usize) -> bool {
-    (ptr::addr_of!(__text_start) as usize..ptr::addr_of!(__text_end) as usize).contains(&pc)
+/// Keep logs symbolizable by build ID without publishing the boot slide.
+fn text_offset(pc: usize) -> Option<u64> {
+    let start = ptr::addr_of!(__text_start) as usize;
+    (start..ptr::addr_of!(__text_end) as usize).contains(&pc).then(|| (pc - start) as u64)
 }
 
 fn halt() -> ! {
@@ -86,15 +88,29 @@ fn begin() {
     identity();
 }
 
-#[inline(never)]
-fn trace(mut record: store::Record) -> ! {
-    let (mut fp, sp): (usize, usize);
-    unsafe {
-        asm!("mov {}, rbp", "mov {}, rsp", out(reg) fp, out(reg) sp);
-    }
-    // Only the current, already touched stack page. No page-table lookup,
-    // speculative scan, or untrusted unwind metadata on a damaged stack.
-    let last = (sp | 4095) - 15;
+/// Capture the frame before the compiler reserves any local storage.
+/// A large spill area can move RSP below the page containing the return PC.
+#[unsafe(naked)]
+extern "sysv64" fn trace(record: &mut store::Record) -> ! {
+    // SysV enters with RSP % 16 == 8. CALL and PUSH therefore touch both
+    // words on one page. Pass that frame in RSI and keep the record in RDI.
+    // The non-returning walker gets a normally aligned call stack.
+    core::arch::naked_asm!(
+        "push rbp",
+        "mov rbp, rsp",
+        "mov rsi, rsp",
+        "call {walk}",
+        "ud2",
+        walk = sym walk,
+    )
+}
+
+/// # Safety
+/// `fp` must be the live frame just constructed by `trace` on this CPU.
+unsafe extern "sysv64" fn walk(record: &mut store::Record, mut fp: usize) -> ! {
+    // Walk strictly upwards within the page touched by trace itself.
+    // Never use a saved pointer to authorize access to another page.
+    let last = (fp | 4095) - 15;
     // Dump only fixed, numeric breadcrumbs. Never acquire a driver or
     // filesystem lock in a panic, including one caused by allocator failure.
     text(" events=");
@@ -106,7 +122,7 @@ fn trace(mut record: store::Record) -> ! {
     });
     text(" trace=");
     for slot in &mut record.0[21..29] {
-        if fp < sp || fp > last || fp % 8 != 0 {
+        if fp > last || fp % 8 != 0 {
             break;
         }
         let (next, pc): (usize, usize);
@@ -114,10 +130,8 @@ fn trace(mut record: store::Record) -> ! {
             asm!("mov {next}, [{fp}]", "mov {pc}, [{fp}+8]",
                  fp=in(reg) fp, next=out(reg) next, pc=out(reg) pc, options(readonly, nostack));
         }
-        if !in_text(pc) {
-            break;
-        }
-        *slot = pc as u64;
+        let Some(offset) = text_offset(pc) else { break };
+        *slot = offset;
         hex(*slot);
         byte(b' ');
         if next <= fp {
@@ -151,7 +165,7 @@ pub(crate) fn panic(info: &PanicInfo) -> ! {
     hex(cs & 0xffff);
     text(" rflags=");
     hex(flags & 0x003f_7fd7);
-    trace(store::Record::new(256, info.location().map_or(0, |loc| loc.line().into()), cs, flags, 0))
+    trace(&mut store::Record::new(256, info.location().map_or(0, |loc| loc.line().into()), cs, flags, 0))
 }
 
 pub(crate) fn exception(f: &InterruptFrame) -> ! {
@@ -164,12 +178,12 @@ pub(crate) fn exception(f: &InterruptFrame) -> ! {
     hex(f.cs & 0xffff);
     text(" rflags=");
     hex(f.rflags & 0x003f_7fd7);
-    let rip = if in_text(f.rip as usize) {
+    let rip = if let Some(offset) = text_offset(f.rip as usize) {
         text(" rip=");
-        hex(f.rip);
-        f.rip
+        hex(offset);
+        offset
     } else { 0 };
-    trace(store::Record::new(f.vector, rip, f.cs, f.rflags, f.error_code))
+    trace(&mut store::Record::new(f.vector, rip, f.cs, f.rflags, f.error_code))
 }
 
 pub(crate) fn application(f: &InterruptFrame) {

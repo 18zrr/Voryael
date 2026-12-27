@@ -2,7 +2,8 @@
 //! A transfer record carries one opt-in, independently sealed station profile.
 use super::{digest, language as tr, ui::Ui, Record, Result};
 use crate::wifi;
-use alloc::{format, vec::Vec};
+use crate::allocator::try_format;
+use alloc::vec::Vec;
 use voryael_install_ui::Step;
 use wlan::{
     ie::Security,
@@ -62,7 +63,7 @@ fn transfer(ui: &mut Ui, record: &mut Record) -> Result<()> {
     ui.message = "Encrypted transfer selected".into();
     Ok(())
 }
-#[cfg(all(feature = "installed-system", feature = "ext4-qualification"))]
+#[cfg(feature = "installed-system")]
 pub(super) fn receive(ui: &mut Ui, record: &Record) -> Option<Credentials> {
     if &record[308..312] != b"VWT1" {
         return None;
@@ -83,7 +84,7 @@ pub(super) fn receive(ui: &mut Ui, record: &Record) -> Option<Credentials> {
 
 fn join(ui: &mut Ui, mut ssid: Vec<u8>, mut mode: Security) -> Result<()> {
     if ssid.is_empty() {
-        ssid = ui
+        let mut entered = ui
             .ask(
                 Step::Password,
                 "Hidden network",
@@ -91,8 +92,8 @@ fn join(ui: &mut Ui, mut ssid: Vec<u8>, mut mode: Security) -> Result<()> {
                 false,
                 "Continue",
             )
-            .ok_or("Cancelled")?
-            .to_vec();
+            .ok_or("Cancelled")?;
+        ssid = core::mem::take(&mut *entered);
         mode = match ui.pick(
             Step::Default,
             "Security",
@@ -124,35 +125,39 @@ fn join(ui: &mut Ui, mut ssid: Vec<u8>, mut mode: Security) -> Result<()> {
 pub(super) fn wireless(ui: &mut Ui, _record: &mut Record) {
     let mut page = 0;
     loop {
-        let rows = wifi::networks();
+        let mut rows = wifi::networks();
         if page >= rows.len() {
             page = 0
         }
-        let mut labels = alloc::vec![
-            tr("Scan / refresh", "Buscar / actualizar"),
-            tr("Hidden network", "Red oculta")
-        ];
+        let mut labels = [""; 8];
+        labels[0] = tr("Scan / refresh", "Buscar / actualizar");
+        labels[1] = tr("Hidden network", "Red oculta");
         let visible = &rows[page..(page + 3).min(rows.len())];
-        for r in visible {
-            labels.push(&r.0)
+        for (label, r) in labels[2..].iter_mut().zip(visible) {
+            *label = &r.0;
         }
-        let more = labels.len();
+        let more = 2 + visible.len();
         if rows.len() > 3 {
-            labels.push("More networks")
+            labels[more] = "More networks";
         }
-        let options = labels.len();
-        labels.extend(["Options", tr("Back", "Volver")]);
+        let options = more + usize::from(rows.len() > 3);
+        labels[options] = "Options";
+        labels[options + 1] = tr("Back", "Volver");
+        let detail = try_format(format_args!("{}\n{}", wifi::snapshot().adapter, wifi::summary()));
         let choice = ui.network_menu(
             Step::Default,
             "Wi-Fi",
-            &format!("{}\n{}", wifi::snapshot().adapter, wifi::summary()),
-            &labels,
+            detail.as_deref().unwrap_or("Insufficient memory"),
+            &labels[..options + 2],
         );
         let outcome = match choice {
             super::ui::REFRESH => continue,
             0 => wifi::scan(),
             1 => join(ui, Vec::new(), Security::Open),
-            i if i < more => join(ui, visible[i - 2].1.clone(), visible[i - 2].2),
+            i if i < more => {
+                let (_, ssid, security) = rows.swap_remove(page + i - 2);
+                join(ui, ssid, security)
+            }
             i if i < options => {
                 page += 3;
                 continue;
@@ -192,7 +197,7 @@ pub(super) fn wireless(ui: &mut Ui, _record: &mut Record) {
             _ => return,
         };
         if let Err(e) = outcome {
-            ui.message = e.into()
+            ui.message = try_format(format_args!("{e}")).unwrap_or_default();
         }
         crate::net::poll();
     }
@@ -203,7 +208,7 @@ pub(crate) use installed::*;
 #[cfg(feature = "installed-system")]
 mod installed {
     use super::*;
-    use voryael_fs::FsError;
+    use voryael_storage::FsError;
     const FILE: &str = "wifi.profiles";
     static KEY: crate::sync::SpinLock<Option<Zeroizing<[u8; 32]>>> =
         crate::sync::SpinLock::new(None);
@@ -214,14 +219,16 @@ mod installed {
 
     pub(crate) fn unlock(password: &[u8], salt: &[u8]) -> Result<()> {
         // Never derive an encryption key from the on-disk password verifier.
-        let mut domain = profile::ACCOUNT.to_vec();
-        domain.extend_from_slice(salt);
+        if salt.len() != 16 { return Err("Invalid account salt"); }
+        let mut domain = [0; profile::ACCOUNT.len() + 16];
+        domain[..profile::ACCOUNT.len()].copy_from_slice(profile::ACCOUNT);
+        domain[profile::ACCOUNT.len()..].copy_from_slice(salt);
         *KEY.lock() = Some(digest(password, &domain)?);
         Ok(())
     }
     fn load() -> Result<Vec<Credentials>> {
         let file = crate::fs::volume(|fs| {
-            let id = match fs.resolve(FILE) {
+            let id = match fs.resolve_unique(FILE) {
                 Ok(id) => id,
                 Err(FsError::FileNotFound) => return Ok(None),
                 Err(e) => return Err(e),
@@ -251,7 +258,7 @@ mod installed {
             profile::ACCOUNT,
         )
         .ok_or("Profile encryption failed")?;
-        crate::fs::volume(|fs| match fs.resolve(FILE) {
+        crate::fs::volume(|fs| match fs.resolve_unique(FILE) {
             Ok(id) => fs.write(id, &bytes),
             Err(FsError::FileNotFound) => fs.create_with_data(FILE, &bytes).map(|_| ()),
             Err(e) => Err(e),
@@ -264,6 +271,7 @@ mod installed {
         if rows.len() == profile::LIMIT {
             return Err("Forget a saved network first");
         }
+        rows.try_reserve(1).map_err(|_| "Insufficient memory to save Wi-Fi profile")?;
         rows.push(p);
         write(&rows)
     }
@@ -287,8 +295,10 @@ mod installed {
             return Err("Only the owner can change interface policy");
         }
         crate::wm::suspend_session();
+        crate::keyboard::flush();
+        crate::mouse::isolate();
         let result = prompt(op, selected);
-        crate::mouse::flush_events();
+        crate::mouse::isolate();
         crate::wm::invalidate();
         crate::wm::render_now();
         result
@@ -304,14 +314,15 @@ mod installed {
             } else {
                 ("Routing priority", "0–255 (higher is preferred)")
             };
-            let entry = ask(title, &format!("#{id} ({priority})   {hint}"), false)?;
+            let entry = ask(title, &try_format(format_args!("#{id} ({priority})   {hint}"))?, false)?;
             let value = core::str::from_utf8(&entry).map_err(|_| "Invalid configuration")?;
-            return crate::net::tools::configure(&format!("{op} {id} {value}"));
+            return crate::net::tools::configure(&try_format(format_args!("{op} {id} {value}"))?);
         }
         let (ssid, mode) = match selected.filter(|r| !r.0.is_empty()) {
             Some(p) => p,
             None => {
-                let ssid = ask("Wi-Fi network", "SSID (1–32 bytes)", false)?.to_vec();
+                let mut entered = ask("Wi-Fi network", "SSID (1–32 bytes)", false)?;
+                let ssid = core::mem::take(&mut *entered);
                 if op == "saved" || op == "forget" {
                     let mut rows = load()?;
                     let idx = rows
@@ -342,7 +353,7 @@ mod installed {
             Security::Open => Zeroizing::new(Vec::new()),
             Security::Wpa2Psk | Security::Wpa3Sae => ask(
                 "Wi-Fi password",
-                &format!("{}  /  {}", mode.name(), wifi::display_ssid(&ssid)),
+                &try_format(format_args!("{}  /  {}", mode.name(), wifi::display_ssid(&ssid)))?,
                 true,
             )?,
             _ => return Err("Unsupported security"),

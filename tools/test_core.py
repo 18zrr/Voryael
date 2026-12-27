@@ -13,6 +13,12 @@ from test_native_run import ROOT, run
 def crash_tests(kernel, work, evidence):
     note = subprocess.check_output(["readelf", "-n", kernel], text=True)
     build_id = re.search(r"Build ID: ([a-f0-9]{40})", note)[1]
+    symbols = subprocess.check_output(["nm", "-SnC", kernel], text=True)
+    start, end = [int(re.search(rf"^(\w+) T __text_{name}$", symbols, re.M)[1], 16)
+                  for name in ("start", "end")]
+    # The terminating newline follows the journal commit. Stopping QEMU at
+    # the first hex digit can tear an otherwise valid record.
+    complete = re.compile(r" trace=((?:0x[0-9a-f]+ ){1,8})\r?\n")
     evidence.mkdir(parents=True, exist_ok=False)
     journal = evidence / "crash.bin"
     with journal.open("xb") as f:
@@ -27,7 +33,7 @@ def crash_tests(kernel, work, evidence):
         serial = run(work, [], [f"[crash] journal previous={sequence-1}",
                      f"KERNEL PANIC build={build_id} {detail}", " events=0x"],
                      entry=entry, cpus=2, kernel=kernel, extra_args=devices,
-                     until="trace=0x" if reason == 256 else " trace=")
+                     until=complete)
         assert "redaction-canary" not in serial
         if reason == 6:
             assert " rip=0x" in serial
@@ -39,7 +45,15 @@ def crash_tests(kernel, work, evidence):
         words = struct.unpack_from("<31Q", record)
         assert record[252:] == b"DONE" and zlib.crc32(record[:248]) == struct.unpack_from("<I", record, 248)[0]
         assert words[:2] == (sequence, reason) and record[48:68].hex() == build_id
-        assert words[3] == 8 and any(words[9:21]) and (reason != 256 or words[21])
+        assert words[3] == 8 and any(words[9:21])
+        assert record[232:240] == b"TEXTREL1"
+        trace = tuple(int(pc, 16) for pc in complete.search(serial)[1].split())
+        assert words[21:29] == trace + (0,) * (8 - len(trace))
+        assert max(words[2], *trace) < end - start
+        caller = "panic" if reason == 256 else "exception"
+        match = re.search(rf"^(\w+) (\w+) t voryael_kernel::crash::{caller}$", symbols, re.M)
+        base, size = (int(value, 16) for value in match.groups())
+        assert base < start + trace[0] <= base + size, (caller, trace)
         if previous:
             assert data[768-offset:1024-offset] == previous
         previous = record
@@ -65,6 +79,7 @@ def main():
         binary = work / "service"
         subprocess.run(["cc", "-O2", "-static", "-nostdlib", "-no-pie", "-ffreestanding",
                         "-mno-red-zone", "-fno-stack-protector", "-I", ROOT / "userland/include",
+                        "-DMANY_CHILDREN", "-DQUEUE_LENGTH=13",
                         ROOT / "tools/fixtures/ipc_pair.c", "-o", binary], check=True)
         for cpus in (1, 2, 4, 8, 16, 32):
             serial = run(work, [("sender", binary), ("receiver", binary)],
@@ -72,7 +87,16 @@ def main():
                            "[memory] kernel W^X, RO aliases, NX direct map",
                           "[ipc] service=2 status=270",
                           "[runelf] user fault vector=14", "[ipc] service=1 status=0"],
-                         entry="coretest ipc-pair", cpus=cpus, kernel=kernel)
+                         entry="coretest ipc-pair", mode="max-procs=38 max-messages=13",
+                         cpus=cpus, kernel=kernel)
+            children = re.search(r"\[ipc\] child peak=36 concurrent waves=(\d+) remote=(\d+) "
+                                 r"parent turns with child loan=(\d+)", serial)
+            assert children and all((int(n) > 0) == (cpus > 1) for n in children.groups()), serial[-1400:]
+            peer = re.search(r"\[ipc\] child peak=1 concurrent waves=0 remote=(\d+) ", serial)
+            assert peer and (int(peer[1]) > 0) == (cpus > 1), serial[-1400:]
+            frames = re.search(r"service frames before=(\d+) after=(\d+)", serial)
+            assert frames and frames[1] == frames[2], serial[-1400:]
+            print(children[0], frames[0])
             rows = re.findall(r"\[smp\] apic=(\d+) jobs=(\d+)/(\d+) preemptions=(\d+) flush=(\d+)", serial)
             placed = re.search(r"\[ipc\] parallel slices=(\d+) placement mask=0x([a-f0-9]+)", serial)
             assert placed and (int(placed[1]) > 0) == (cpus > 1), serial[-1200:]
@@ -90,22 +114,32 @@ def main():
         subprocess.run(["cc", "-O2", "-static", "-nostdlib", "-no-pie", "-ffreestanding",
                         "-mno-red-zone", "-fno-stack-protector", "-I", ROOT / "userland/include",
                         ROOT / "tools/fixtures/xstate.c", "-o", state], check=True)
-        for cpu, feature in [("max", "AVX"), ("qemu64", "SSE")]:
+        for cpu, feature in [("max", "AVX"), ("max,-avx", "SSE"), ("qemu64", "SSE")]:
             run(work, [("xstate", state)], [feature + " preserved", "[runelf] status=0",
                 "Thread migration and remote fault passed",
                 "[cpu] WP SMEP SMAP" if cpu == "max" else "[cpu] WP", "[clock] HPET 64-bit"],
                 entry="zenapp", cpus=2, kernel=kernel, cpu=cpu)
         pressure = work / "pressure"
-        subprocess.run(["cc", "-O2", "-static", "-nostdlib", "-no-pie", "-ffreestanding",
+        subprocess.run(["cc", "-O2", "-static", "-nostdlib", "-no-pie", "-ffreestanding", "-DDENSE",
                         "-mno-red-zone", "-fno-stack-protector", "-I", ROOT / "userland/include",
                         ROOT / "tools/fixtures/pressure.c", "-o", pressure], check=True)
-        for ram, status in [(384, 0), (256, 517)]:
+        # A 128 MiB commit used to exhaust 256 MiB guests because the
+        # compositor arena was reserved at link time. Keep a real OOM gate.
+        for ram, status in [(384, 0), (256, 0), (192, 0), (128, 517)]:
             serial = run(work, [("pressure", pressure)], ["committing extents",
                          f"[runelf] status={status}"], entry="coretest zenapp", cpus=2,
                          kernel=kernel, ram=ram)
             free = re.search(r"native frames before=(\d+) after=(\d+)", serial)
             assert free and int(free[1]) > 1024 and free[1] == free[2], serial[-1200:]
             print(f"PASS: {ram} MiB {free[0]}")
+        subprocess.run(["cc", "-O2", "-static", "-nostdlib", "-no-pie", "-ffreestanding",
+                        "-mno-red-zone", "-fno-stack-protector", "-I", ROOT / "userland/include",
+                        ROOT / "tools/fixtures/pressure.c", "-o", pressure], check=True)
+        serial = run(work, [("pressure", pressure)], ["committing extents", "[runelf] status=0"],
+                     entry="coretest zenapp", cpus=2, kernel=kernel, ram=96)
+        free = re.search(r"native frames before=(\d+) after=(\d+)", serial)
+        assert free and int(free[1]) > 1024 and free[1] == free[2], serial[-1200:]
+        print(f"PASS: 96 MiB sparse {free[0]}")
         crash_tests(kernel, work, args.evidence or work / "crash")
         run(work, [], ["stalls=1", "event=8 value=500"], entry="watchdog-test", cpus=2, kernel=kernel)
         # A scalar query cannot return to a noncanonical RSP. The kernel

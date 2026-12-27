@@ -6,7 +6,14 @@
 
 use crate::chan::Band;
 use crate::ie;
+#[cfg(test)]
 use alloc::vec::Vec;
+use arrayvec::ArrayVec;
+
+/// HT (28), VHT (14) and HE (28) including element headers. The 6 GHz
+/// variant uses only HE and the five-byte band capability element.
+pub type Elements = ArrayVec<u8, 70>;
+pub type Description = arrayvec::ArrayString<40>;
 
 pub const HT_CAPS: u8 = 45;
 pub const HT_OP: u8 = 61;
@@ -226,7 +233,7 @@ pub fn vht_caps(p: &Profile) -> [u8; 12] {
 }
 
 /// HE Capabilities extension element body (after the extension id).
-pub fn he_caps(p: &Profile, band_2g: bool) -> Vec<u8> {
+pub fn he_caps(p: &Profile, band_2g: bool) -> ArrayVec<u8, 25> {
     let mut mac = [0u8; 6];
     mac[1] = HE_MAC1_TF_PAD_16US;
     let mut phy = [0u8; 11];
@@ -253,23 +260,21 @@ pub fn he_caps(p: &Profile, band_2g: bool) -> Vec<u8> {
     // No PPE thresholds: ask for the nominal 16 us packet padding.
     phy[9] = 2 << HE_PHY9_NOMINAL_PAD_SHIFT;
     let map = p.nss_mcs_map(2); // MCS 0-11
-    let mut b = Vec::with_capacity(26);
-    b.extend_from_slice(&mac);
-    b.extend_from_slice(&phy);
-    b.extend_from_slice(&map.to_le_bytes());
-    b.extend_from_slice(&map.to_le_bytes());
+    let mut b = ArrayVec::new();
+    b.extend(mac);
+    b.extend(phy);
+    b.extend(map.to_le_bytes());
+    b.extend(map.to_le_bytes());
     if phy[0] & HE_PHY0_160_IN_5G != 0 {
-        b.extend_from_slice(&map.to_le_bytes());
-        b.extend_from_slice(&map.to_le_bytes());
+        b.extend(map.to_le_bytes());
+        b.extend(map.to_le_bytes());
     }
     b
 }
 
-fn push_ext(out: &mut Vec<u8>, ext_id: u8, body: &[u8]) {
-    out.push(ie::EXTENSION);
-    out.push(body.len() as u8 + 1);
-    out.push(ext_id);
-    out.extend_from_slice(body);
+fn push_ext(out: &mut impl Extend<u8>, ext_id: u8, body: &[u8]) {
+    out.extend([ie::EXTENSION, body.len() as u8 + 1, ext_id]);
+    out.extend(body.iter().copied());
 }
 
 /// Find an extension element body (without the extension id).
@@ -281,8 +286,8 @@ pub fn find_ext(ies: &[u8], ext_id: u8) -> Option<&[u8]> {
 
 /// Capability elements for an association request to an AP whose beacon
 /// elements are `ap_ies`: only what the AP supports, limited by `p`.
-pub fn assoc_elements(p: &Profile, ap_ies: &[u8], band_2g: bool) -> Vec<u8> {
-    let mut out = Vec::new();
+pub fn assoc_elements(p: &Profile, ap_ies: &[u8], band_2g: bool) -> Elements {
+    let mut out = Elements::new();
     let ap_ht = ie::find(ap_ies, HT_CAPS).is_some();
     if p.max_mode >= Mode::Ht && ap_ht {
         ie::push(&mut out, HT_CAPS, &ht_caps(p));
@@ -310,11 +315,11 @@ pub fn he_6ghz_caps(p: &Profile) -> [u8; 2] {
 }
 
 /// Capability elements for an association request on `band`.
-pub fn assoc_elements_band(p: &Profile, ap_ies: &[u8], band: Band) -> Vec<u8> {
+pub fn assoc_elements_band(p: &Profile, ap_ies: &[u8], band: Band) -> Elements {
     if band != Band::B6G {
         return assoc_elements(p, ap_ies, band == Band::B2G);
     }
-    let mut out = Vec::new();
+    let mut out = Elements::new();
     if p.max_mode >= Mode::He && find_ext(ap_ies, EXT_HE_CAPS).is_some() {
         push_ext(&mut out, EXT_HE_CAPS, &he_caps(p, false));
         push_ext(&mut out, EXT_HE_6GHZ_CAPS, &he_6ghz_caps(p));
@@ -323,8 +328,8 @@ pub fn assoc_elements_band(p: &Profile, ap_ies: &[u8], band: Band) -> Vec<u8> {
 }
 
 /// Capability elements for 6 GHz probe requests (HE only).
-pub fn probe_elements_6g(p: &Profile) -> Vec<u8> {
-    let mut out = Vec::new();
+pub fn probe_elements_6g(p: &Profile) -> Elements {
+    let mut out = Elements::new();
     if p.max_mode >= Mode::He {
         push_ext(&mut out, EXT_HE_CAPS, &he_caps(p, false));
         push_ext(&mut out, EXT_HE_6GHZ_CAPS, &he_6ghz_caps(p));
@@ -333,8 +338,8 @@ pub fn probe_elements_6g(p: &Profile) -> Vec<u8> {
 }
 
 /// Capability elements for probe requests on one band.
-pub fn probe_elements(p: &Profile, band_2g: bool) -> Vec<u8> {
-    let mut out = Vec::new();
+pub fn probe_elements(p: &Profile, band_2g: bool) -> Elements {
+    let mut out = Elements::new();
     if p.max_mode >= Mode::Ht {
         ie::push(&mut out, HT_CAPS, &ht_caps(p));
     }
@@ -452,7 +457,7 @@ pub struct HeCaps {
     pub rx_mcs_160: u16,
     pub tx_mcs_160: u16,
     /// PPE thresholds field, if present.
-    pub ppe: Vec<u8>,
+    pub ppe: ArrayVec<u8, 25>,
 }
 
 impl HeCaps {
@@ -483,9 +488,9 @@ impl HeCaps {
             let streams = usize::from(header & 7) + 1;
             let ru_count = (header & 0x78).count_ones() as usize;
             let bytes = (7 + streams * ru_count * 6).div_ceil(8);
-            tail.get(..bytes)?.to_vec()
+            ArrayVec::try_from(tail.get(..bytes)?).ok()?
         } else {
-            Vec::new()
+            ArrayVec::new()
         };
         Some(HeCaps {
             mac,
@@ -1188,14 +1193,18 @@ pub fn negotiate_band(p: &Profile, ies: &[u8], band: Band, channel: u8) -> Link 
 }
 
 /// Human-readable summary ("802.11ax 80 MHz 2x2").
-pub fn describe(l: &Link, band_2g: bool) -> alloc::string::String {
-    alloc::format!(
+pub fn describe(l: &Link, band_2g: bool) -> Description {
+    use core::fmt::Write;
+    let mut text = Description::new();
+    let _ = write!(
+        text,
         "{} {} MHz {}x{}",
         l.mode.standard(band_2g),
         l.width.mhz(),
         l.nss,
         l.nss
-    )
+    );
+    text
 }
 
 #[cfg(test)]
@@ -1311,7 +1320,7 @@ mod tests {
         let mut ies = ht_elements(149, 1);
         ie::push(&mut ies, VHT_CAPS, &vht_caps(&Profile::AX210));
         ie::push(&mut ies, VHT_OP, &[1, 155, 0, 0xFC, 0xFF]);
-        let mut he = he_caps(&Profile::AX210, false);
+        let mut he = he_caps(&Profile::AX210, false).to_vec();
         he[6 + 6] |= HE_PHY6_PPE_PRESENT;
         he[3] |= 1 << 3; // A-MPDU exponent extension 1
         // PPE: NSTS=1 (2 streams), RU mask 0b0011; PPET16/8 pairs.
@@ -1342,7 +1351,7 @@ mod tests {
         let mu = h.mu_edca.unwrap();
         assert_eq!(mu[Ac::Be as usize], (8, 4, 10, 2));
         assert_eq!(mu[Ac::Vo as usize], (8, 2, 3, 2));
-        assert_eq!(describe(&l, false), "802.11ax 80 MHz 2x2");
+        assert_eq!(describe(&l, false).as_str(), "802.11ax 80 MHz 2x2");
     }
 
     fn he_ppe() -> Vec<u8> {

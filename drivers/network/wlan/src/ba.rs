@@ -80,22 +80,12 @@ pub enum Action {
     },
 }
 
-fn action_frame(sa: Mac, bssid: Mac, body: &[u8]) -> Vec<u8> {
-    let mut f = Vec::with_capacity(24 + body.len());
-    f.extend_from_slice(&frame::fc(frame::TYPE_MGMT, frame::ST_ACTION).to_le_bytes());
-    f.extend_from_slice(&[0, 0]);
-    f.extend_from_slice(&bssid);
-    f.extend_from_slice(&sa);
-    f.extend_from_slice(&bssid);
-    f.extend_from_slice(&[0, 0]);
-    f.extend_from_slice(body);
-    f
-}
-
 impl Action {
     /// Encode as a management action frame from `sa` to the AP.
-    pub fn frame(&self, sa: Mac, bssid: Mac) -> Vec<u8> {
-        let mut b = alloc::vec![CATEGORY_BLOCK_ACK];
+    pub fn frame(&self, sa: Mac, bssid: Mac) -> arrayvec::ArrayVec<u8, 33> {
+        let mut b = arrayvec::ArrayVec::new();
+        b.extend(frame::mgmt_header(frame::ST_ACTION, bssid, sa, bssid));
+        b.push(CATEGORY_BLOCK_ACK);
         match *self {
             Action::AddbaRequest {
                 token,
@@ -103,10 +93,10 @@ impl Action {
                 timeout,
                 ssn,
             } => {
-                b.extend_from_slice(&[ACTION_ADDBA_REQ, token]);
-                b.extend_from_slice(&params.encode().to_le_bytes());
-                b.extend_from_slice(&timeout.to_le_bytes());
-                b.extend_from_slice(&((ssn & SN_MASK) << 4).to_le_bytes());
+                b.extend([ACTION_ADDBA_REQ, token]);
+                b.extend(params.encode().to_le_bytes());
+                b.extend(timeout.to_le_bytes());
+                b.extend(((ssn & SN_MASK) << 4).to_le_bytes());
             }
             Action::AddbaResponse {
                 token,
@@ -114,10 +104,10 @@ impl Action {
                 params,
                 timeout,
             } => {
-                b.extend_from_slice(&[ACTION_ADDBA_RESP, token]);
-                b.extend_from_slice(&status.to_le_bytes());
-                b.extend_from_slice(&params.encode().to_le_bytes());
-                b.extend_from_slice(&timeout.to_le_bytes());
+                b.extend([ACTION_ADDBA_RESP, token]);
+                b.extend(status.to_le_bytes());
+                b.extend(params.encode().to_le_bytes());
+                b.extend(timeout.to_le_bytes());
             }
             Action::Delba {
                 tid,
@@ -126,11 +116,11 @@ impl Action {
             } => {
                 b.push(ACTION_DELBA);
                 let p = ((initiator as u16) << 11) | ((tid as u16 & 0xF) << 12);
-                b.extend_from_slice(&p.to_le_bytes());
-                b.extend_from_slice(&reason.to_le_bytes());
+                b.extend(p.to_le_bytes());
+                b.extend(reason.to_le_bytes());
             }
         }
-        action_frame(sa, bssid, &b)
+        b
     }
 
     /// Parse the body of an action frame (after the 24-byte header).
@@ -189,16 +179,21 @@ pub struct Reorder<T> {
 
 impl<T> Reorder<T> {
     pub fn new(ssn: u16, size: u16) -> Reorder<T> {
+        Self::try_new(ssn, size).expect("reorder window allocation failed")
+    }
+
+    pub fn try_new(ssn: u16, size: u16) -> Option<Reorder<T>> {
         let size = size.clamp(1, 1024) as usize;
-        let mut slots = Vec::with_capacity(size);
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(size).ok()?;
         slots.resize_with(size, Vec::new);
-        Reorder {
+        Some(Reorder {
             head: ssn & SN_MASK,
             cursor: 0,
             slots,
             stored: 0,
             valid: false,
-        }
+        })
     }
 
     pub fn head(&self) -> u16 {
@@ -254,6 +249,7 @@ impl<T> Reorder<T> {
             || (!amsdu && !slot.is_empty())
             || slot.len() >= 64
             || self.stored >= n + 64
+            || slot.try_reserve(1).is_err()
         {
             return Verdict::Held(if whole {
                 self.release(nssn)
@@ -283,7 +279,13 @@ impl<T> Reorder<T> {
         for i in 0..steps.min(n) {
             let slot = &mut self.slots[(self.cursor + i) % n];
             self.stored -= slot.len();
-            out.append(slot);
+            // Advance with the firmware even under memory pressure. Drop
+            // the expired frames if we cannot return them to the stack.
+            if out.try_reserve(slot.len()).is_ok() {
+                out.append(slot);
+            } else {
+                slot.clear();
+            }
         }
         self.cursor = (self.cursor + steps) % n;
         self.head = nssn;
@@ -294,9 +296,14 @@ impl<T> Reorder<T> {
     pub fn flush(&mut self) -> Vec<T> {
         let n = self.slots.len();
         let mut out = Vec::new();
+        let deliver = out.try_reserve_exact(self.stored).is_ok();
         for i in 0..n {
             let slot = &mut self.slots[(self.cursor + i) % n];
-            out.append(slot);
+            if deliver {
+                out.append(slot);
+            } else {
+                slot.clear();
+            }
         }
         self.stored = 0;
         out

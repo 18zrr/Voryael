@@ -37,10 +37,9 @@ pub fn find(ies: &[u8], id: u8) -> Option<&[u8]> {
     iter(ies).find(|(i, _)| *i == id).map(|(_, b)| b)
 }
 
-pub fn push(out: &mut Vec<u8>, id: u8, body: &[u8]) {
-    out.push(id);
-    out.push(body.len() as u8);
-    out.extend_from_slice(body);
+pub fn push(out: &mut impl Extend<u8>, id: u8, body: &[u8]) {
+    out.extend([id, body.len() as u8]);
+    out.extend(body.iter().copied());
 }
 
 /// Cipher suites (OUI 00-0F-AC).
@@ -174,45 +173,55 @@ fn suite_at(b: &[u8], o: usize) -> Option<u32> {
 impl Rsn {
     /// Parse an RSN element body.
     pub fn parse(b: &[u8]) -> Option<Rsn> {
-        if b.len() < 2 || u16::from_le_bytes([b[0], b[1]]) != 1 {
+        fn default_list<T>(item: T) -> Option<Vec<T>> {
+            let mut list = Vec::new();
+            list.try_reserve_exact(1).ok()?;
+            list.push(item);
+            Some(list)
+        }
+        fn list<T>(b: &[u8], o: &mut usize, decode: fn(u32) -> T) -> Option<Vec<T>> {
+            let n = u16::from_le_bytes([*b.get(*o)?, *b.get(*o + 1)?]) as usize;
+            *o += 2;
+            // Validate the entire count against the element before any
+            // reservation. An allocation failure rejects the element.
+            if n == 0 || n > (b.len() - *o) / 4 {
+                return None;
+            }
+            let mut v = Vec::new();
+            v.try_reserve_exact(n).ok()?;
+            for _ in 0..n {
+                v.push(decode(suite_at(b, *o)?));
+                *o += 4;
+            }
+            Some(v)
+        }
+        if !(2..=255).contains(&b.len()) || u16::from_le_bytes([b[0], b[1]]) != 1 {
             return None;
         }
+        let mut o = 2;
+        let group = if b.len() == o {
+            Cipher::Ccmp128
+        } else {
+            let suite = suite_at(b, o)?;
+            o += 4;
+            Cipher::from_suite(suite)
+        };
         let mut rsn = Rsn {
-            group: Cipher::Ccmp128,
-            pairwise: alloc::vec![Cipher::Ccmp128],
-            akms: alloc::vec![Akm::Ieee8021x],
+            group,
+            pairwise: if o == b.len() {
+                default_list(Cipher::Ccmp128)?
+            } else {
+                list(b, &mut o, Cipher::from_suite)?
+            },
+            akms: if o == b.len() {
+                default_list(Akm::Ieee8021x)?
+            } else {
+                list(b, &mut o, Akm::from_suite)?
+            },
             caps: 0,
             pmkids: Vec::new(),
             group_mgmt: None,
         };
-        let mut o = 2;
-        if let Some(s) = suite_at(b, o) {
-            rsn.group = Cipher::from_suite(s);
-            o += 4;
-        } else {
-            return (b.len() == o).then_some(rsn);
-        }
-        let list = |o: &mut usize| -> Option<Vec<u32>> {
-            let n = u16::from_le_bytes([*b.get(*o)?, *b.get(*o + 1)?]) as usize;
-            if n == 0 {
-                return None;
-            }
-            *o += 2;
-            let mut v = Vec::new();
-            for _ in 0..n {
-                v.push(suite_at(b, *o)?);
-                *o += 4;
-            }
-            Some(v)
-        };
-        if o >= b.len() {
-            return Some(rsn);
-        }
-        rsn.pairwise = list(&mut o)?.into_iter().map(Cipher::from_suite).collect();
-        if o >= b.len() {
-            return Some(rsn);
-        }
-        rsn.akms = list(&mut o)?.into_iter().map(Akm::from_suite).collect();
         if o + 2 <= b.len() {
             rsn.caps = u16::from_le_bytes([b[o], b[o + 1]]);
             o += 2;
@@ -220,6 +229,10 @@ impl Rsn {
         if o + 2 <= b.len() {
             let n = u16::from_le_bytes([b[o], b[o + 1]]) as usize;
             o += 2;
+            if n > (b.len() - o) / 16 {
+                return None;
+            }
+            rsn.pmkids.try_reserve_exact(n).ok()?;
             for _ in 0..n {
                 let id: [u8; 16] = b.get(o..o + 16)?.try_into().ok()?;
                 rsn.pmkids.push(id);
@@ -236,8 +249,22 @@ impl Rsn {
     }
 
     /// Encode as an RSN element body (for the association request).
-    pub fn encode(&self) -> Vec<u8> {
+    fn encoded(&self, header: bool) -> Option<Vec<u8>> {
+        if self.pairwise.is_empty() || self.akms.is_empty() {
+            return None;
+        }
+        let suites = self.pairwise.len().checked_add(self.akms.len())?;
+        let pmkids = !self.pmkids.is_empty() || self.group_mgmt.is_some();
+        let size = 12usize
+            .checked_add(suites.checked_mul(4)?)?
+            .checked_add(self.pmkids.len().checked_mul(16)?)?
+            .checked_add(2 * usize::from(pmkids) + 4 * usize::from(self.group_mgmt.is_some()))?;
+        let length = u8::try_from(size).ok()?;
         let mut b = Vec::new();
+        b.try_reserve_exact(size + 2 * usize::from(header)).ok()?;
+        if header {
+            b.extend_from_slice(&[RSN, length]);
+        }
         b.extend_from_slice(&1u16.to_le_bytes());
         b.extend_from_slice(&self.group.suite().to_be_bytes());
         b.extend_from_slice(&(self.pairwise.len() as u16).to_le_bytes());
@@ -258,15 +285,16 @@ impl Rsn {
         if let Some(g) = self.group_mgmt {
             b.extend_from_slice(&g.suite().to_be_bytes());
         }
-        b
+        Some(b)
+    }
+
+    pub fn encode(&self) -> Option<Vec<u8>> {
+        self.encoded(false)
     }
 
     /// Full element (id + length + body).
-    pub fn element(&self) -> Vec<u8> {
-        let body = self.encode();
-        let mut e = Vec::with_capacity(body.len() + 2);
-        push(&mut e, RSN, &body);
-        e
+    pub fn element(&self) -> Option<Vec<u8>> {
+        self.encoded(true)
     }
 }
 
@@ -299,6 +327,12 @@ impl Security {
 /// Classify a BSS from its capability field privacy bit and elements.
 /// Transition-mode networks (PSK + SAE) report WPA3.
 pub fn security(capability: u16, ies: &[u8]) -> Security {
+    security_info(capability, ies).0
+}
+
+/// Reuse the validated suites for negotiation. A missing allocation must
+/// reject the BSS, even if its beacon has the Privacy bit cleared.
+pub(crate) fn security_info(capability: u16, ies: &[u8]) -> (Security, Option<Rsn>) {
     // Never classify malformed or conflicting security elements as open.
     let mut rsn = None;
     let mut rsnxe = false;
@@ -307,21 +341,21 @@ pub fn security(capability: u16, ies: &[u8]) -> Security {
         used += 2 + body.len();
         if id == RSN {
             if rsn.is_some() {
-                return Security::Invalid;
+                return (Security::Invalid, None);
             }
             let Some(r) = Rsn::parse(body) else {
-                return Security::Invalid;
+                return (Security::Invalid, None);
             };
             rsn = Some(r);
         } else if id == RSNX {
             if rsnxe || body.is_empty() || usize::from(body[0] & 15) + 1 != body.len() {
-                return Security::Invalid;
+                return (Security::Invalid, None);
             }
             rsnxe = true;
         }
     }
     if used != ies.len() || (rsnxe && rsn.is_none()) {
-        return Security::Invalid;
+        return (Security::Invalid, None);
     }
     if let Some(rsn) = rsn {
         if rsn
@@ -329,24 +363,24 @@ pub fn security(capability: u16, ies: &[u8]) -> Security {
             .iter()
             .any(|a| matches!(a, Akm::Sae | Akm::FtSae | Akm::SaeExt))
         {
-            return Security::Wpa3Sae;
+            return (Security::Wpa3Sae, Some(rsn));
         }
         if rsn
             .akms
             .iter()
             .any(|a| matches!(a, Akm::Psk | Akm::PskSha256 | Akm::FtPsk))
         {
-            return Security::Wpa2Psk;
+            return (Security::Wpa2Psk, Some(rsn));
         }
-        return Security::Enterprise;
+        return (Security::Enterprise, Some(rsn));
     }
     let wpa1 = iter(ies).any(|(id, b)| id == VENDOR && b.starts_with(&[0x00, 0x50, 0xF2, 0x01]));
     if wpa1 {
-        Security::Wpa1
+        (Security::Wpa1, None)
     } else if capability & 0x10 != 0 {
-        Security::Wep
+        (Security::Wep, None)
     } else {
-        Security::Open
+        (Security::Open, None)
     }
 }
 #[test]
@@ -356,6 +390,8 @@ fn malformed_security_is_never_open() {
         &[RSN, 0],
         &[SSID, 0, RSN],
         &[RSN, 3, 1, 0, 0],
+        &[RSN, 8, 1, 0, 0, 15, 172, 4, 255, 255],
+        &[RSN, 14, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 4, 255, 255],
         &[RSNX, 1, 0x20],
     ] {
         assert_eq!(security(0, body), Security::Invalid);
@@ -363,17 +399,14 @@ fn malformed_security_is_never_open() {
 }
 
 /// Supported rates element bodies for 2.4 GHz (11b + 11g) or 5/6 GHz.
-pub fn rates(band_2g: bool) -> (Vec<u8>, Vec<u8>) {
+pub fn rates(band_2g: bool) -> (&'static [u8], &'static [u8]) {
     if band_2g {
         (
-            alloc::vec![0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24],
-            alloc::vec![0x30, 0x48, 0x60, 0x6c],
+            &[0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24],
+            &[0x30, 0x48, 0x60, 0x6c],
         )
     } else {
-        (
-            alloc::vec![0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c],
-            Vec::new(),
-        )
+        (&[0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c], &[])
     }
 }
 
@@ -392,8 +425,13 @@ mod tests {
             pmkids: Vec::new(),
             group_mgmt: Some(Cipher::BipCmac128),
         };
-        let e = r.element();
+        let e = r.element().unwrap();
         assert_eq!(e[0], RSN);
+        assert_eq!(e[1] as usize, e.len() - 2);
+        assert_eq!(r.encode().unwrap(), &e[2..]);
+        let mut long = r.clone();
+        long.pmkids.resize(16, [0; 16]);
+        assert!(long.element().is_none());
         let p = Rsn::parse(&e[2..]).unwrap();
         assert_eq!(p, r);
         assert_eq!(security(0x11, &e), Security::Wpa3Sae);

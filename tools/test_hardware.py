@@ -1,6 +1,7 @@
 """Boot real QEMU PCI/USB controller models using only private raw image files."""
 import argparse
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -46,13 +47,219 @@ def nvme(disk, options=""):
             "nvme-ns,bus=n,nsid=2,drive=data" + options]
 
 
+def nvme_trace(work):
+    """Capture submission sizes and individual completions in the controller."""
+    events = work / "events"
+    events.write_text("pci_nvme_mmio_doorbell_sq\npci_nvme_enqueue_req_completion\n"
+                      "pci_nvme_read\npci_nvme_write\npci_nvme_flush_ns\npci_nvme_err_*\n")
+    return ["-trace", f"events={events},file={work / 'trace'}"]
+
+
+def audit_nvme(work, width, failed=False):
+    """Use QEMU's SQ tail deltas, independently of the guest's peak counter."""
+    lines = (work / "trace").read_text().splitlines()
+    # SeaBIOS uses a larger queue. Start at the native marker-sector read.
+    first = lines.index("pci_nvme_read cid 1 nsid 2 nlb 1 count 512 lba 0xfff")
+    assert lines[first - 1] == "pci_nvme_mmio_doorbell_sq sqid 1 new_tail 1"
+    pending = set()
+    issued = tail = wraps = flushes = writes = read_peak = write_peak = 0
+    sizes, write_run = [], []
+    doorbells = reordered = 0
+    for line in lines[first - 1:]:
+        if m := re.fullmatch(r"pci_nvme_mmio_doorbell_sq sqid 1 new_tail (\d+)", line):
+            new = int(m[1])
+            count = (new - tail) % 16
+            assert 0 < count <= width and new < 16
+            doorbells += 1
+            wraps += new < tail
+            tail = new
+            for _ in range(count):
+                issued += 1
+                assert issued not in pending
+                pending.add(issued)
+            assert len(pending) <= width
+        elif m := re.fullmatch(r"pci_nvme_(read|write) cid (\d+).* nsid 2 nlb (\d+) count (\d+) lba (0x\w+)", line):
+            op, cid, sectors, size, lba = m.groups()
+            assert int(cid) in pending and 0 < int(sectors) <= 16
+            assert int(size) == int(sectors) * 512
+            if op == "write":
+                write_run.append((int(cid), int(sectors), int(lba, 16), len(pending)))
+                assert 4096 <= int(lba, 16) <= 36864 - int(sectors)
+                writes += int(size)
+                write_peak = max(write_peak, len(pending))
+                sizes.append(int(sectors))
+            else:
+                write_run.clear()
+                read_peak = max(read_peak, len(pending))
+        elif line == "pci_nvme_flush_ns nsid 0x2":
+            assert len(pending) == 1, "barrier with outstanding data"
+            write_run.clear()
+            flushes += 1
+        elif m := re.fullmatch(r"pci_nvme_enqueue_req_completion cid (\d+) cqid 1 .* status (0x\w+)", line):
+            assert not int(m[2], 16) or failed, line
+            reordered += int(m[1]) != min(pending)
+            pending.remove(int(m[1]))
+        else:
+            raise AssertionError(line)
+    assert wraps >= 2 and flushes >= 5 and writes > 0
+    assert failed or not pending
+    if failed:
+        # A first completion may permit a one-slot refill before the oldest
+        # outstanding command expires. Verify the whole final contiguous run
+        # and the full window, including any refills across doorbells.
+        n = len(write_run)
+        assert width <= n <= 8 and max(r[3] for r in write_run) == width
+        assert [r[:3] for r in write_run] == [
+            (issued - n + i + 1, 16, write_run[0][2] + 16 * i) for i in range(n)]
+    return dict(commands=issued, doorbells=doorbells, reordered=reordered,
+                final_write_run=write_run,
+                wraps=wraps, writes=writes, sectors=sizes, flushes=flushes,
+                read_peak=read_peak, write_peak=write_peak, uncompleted=sorted(pending))
+
+
+def routes(work, kernel, kvm):
+    """Keep writable, marked decoys present for every route, including errors."""
+    from bench_kernel import digest
+    from test_apps_stage import command
+    from test_installer import wait
+    import shutil
+    work.mkdir(parents=True, exist_ok=False)
+    evidence = dict(kernel=digest(kernel), kvm=kvm, initial={}, cases={})
+    for name in ("ata", "nvme", "ahci", "sibling"):
+        source = work / (name + ".img")
+        create_data_image(source, 32)
+        evidence["initial"][name] = digest(source)
+    assert len(set(evidence["initial"].values())) == 4
+    nv, ah = "nvme@00:04.0/2", "ahci@00:05.0/0"
+    for case, route, wanted in (
+        ("ahci", ah, "ahci"), ("ata", "ata", "ata"), ("nvme", nv, "nvme"),
+        ("duplicate", f"{ah} disk={nv}", "ambiguous disk selection"),
+        ("same", "ata disk=ata", "ambiguous disk selection"),
+        ("unknown", "primary", "invalid disk selection"),
+        ("empty", "", "invalid disk selection"),
+        ("malformed", "nvme@00:04.0/+2", "invalid disk selection"),
+        ("wrong-controller", "nvme@00:05.0/2", "selected function is not NVMe"),
+        ("no-namespace", "nvme@00:04.0/1", "namespace not active"),
+        ("wrong-port", "ahci@00:05.0/1", "invalid disk selection"),
+        ("moved", "ahci@00:06.0/0", "SATA address changed"),
+        ("several", ah, "Multiple ICH9 controllers"),
+    ):
+        d = work / case
+        d.mkdir()
+        disks = {name: d / (name + ".img") for name in evidence["initial"]}
+        for disk in disks.values():
+            shutil.copyfile(work / disk.name, disk)
+        iso = image(d, kernel, f"disk={route} persist=local")
+        args = ["-M", "pc", "-smp", "4", "-cpu", "host" if kvm else "max",
+                "-accel", "kvm" if kvm else "tcg,thread=multi", "-no-shutdown",
+                *nvme(disks["nvme"]), "-device", "ich9-ahci,addr=5,id=sata"]
+        if case == "several":
+            args += ["-device", "ich9-ahci,addr=6,id=extra"]
+        for port, name in enumerate(("ahci", "sibling")):
+            args += ["-drive", f"file={disks[name]},format=raw,if=none,id={name}",
+                     "-device", f"ide-hd,bus=sata.{port},drive={name},serial={name}"]
+        row = dict(route=route, media=digest(iso))
+        with boot(iso, d, disks["ata"], args, boot_timeout=120) as vm:
+            serial = (d / "serial").read_text()
+            if wanted in disks:
+                assert "boot count = 0x1" in serial, serial[-2300:]
+                if case == "ahci":
+                    pci = vm.cmd("query-pci")[0]["devices"]
+                    dev = next(x for x in pci if x.get("qdev_id") == "sata")
+                    bar = next(r["address"] for r in dev["regions"] if r["bar"] == 5)
+
+                    def read(offset):
+                        out = vm.cmd("human-monitor-command",
+                                     **{"command-line": f"xp /1wx {bar + offset:#x}"})
+                        return int(out.split(":")[1].strip(), 16)
+
+                    implemented = read(12)
+                    assert implemented & 3 == 3 and not implemented & ~63
+                    ports = {}
+                    for i in range(6):
+                        if not implemented & (1 << i):
+                            continue
+                        regs = 0x100 + i * 0x80
+                        ports[i] = {offset: read(regs + offset) for offset in (0x18, 0x34, 0x38)}
+                        assert ports[i][0x18] & 0xc011 == (0xc011 if i == 0 else 0), ports
+                        assert ports[i][0x34] == ports[i][0x38] == 0
+                    row.update(ports=ports)
+            else:
+                assert wanted in serial and "persistent profile refused" in serial, serial[-2200:]
+                assert "ext4 in RAM" in serial and "boot count" not in serial
+            command(vm, "touch routed")
+            command(vm, "put routed payload")
+            command(vm, "sync /")
+            command(vm, "cat routed", "\npayload\n")
+            vm.cmd("system_powerdown")
+            wait(d, "Shutting down Voryael", timeout=20)
+            row["state"] = vm.wait_shutdown()
+        row["serial"] = digest(d / "serial")
+        row["after"] = {name: digest(path) for name, path in disks.items()}
+        changed = [name for name, h in row["after"].items() if h != evidence["initial"][name]]
+        assert changed == ([wanted] if wanted in disks else []), (route, changed)
+        if changed:
+            assert fixture_file(disks[wanted], "routed") == b"payload"
+        evidence["cases"][case] = row
+        (work / "routes.json").write_text(json.dumps(evidence, indent=2) + "\n")
+        print("PASS:", case, "changed", changed, flush=True)
+
+
 def usb_source(iso):
     return ["-drive", f"if=none,id=src,file={iso},media=cdrom,format=raw,readonly=on",
             "-device", "usb-storage,bus=x.0,port=1,drive=src,bootindex=1"]
 
 
+def input_gate(work, kernel, kvm):
+    """Drive the HID transfer ring through wrap while storage uses delayed IRQs."""
+    work.mkdir(parents=True, exist_ok=False)
+    iso = image(work, kernel, "")
+    args = ["-M", "q35", "-smp", "4", "-m", "1024", "-cpu", "host" if kvm else "max",
+            "-accel", "kvm" if kvm else "tcg,thread=multi",
+            "-device", "qemu-xhci,addr=5,id=x", "-device", "usb-kbd,bus=x.0,id=kbd",
+            "-drive", f"if=none,id=slow,file={iso},format=raw,readonly=on,throttling.bps-read=4096"]
+    with boot(iso, work, None, args) as vm:
+        await_log(work, "[xhci] running, MSI-X")
+        await_log(work, "boot keyboard ready")
+        vm.cmd("device_add", driver="usb-storage", drive="slow", bus="x.0", id="optical")
+        await_log(work, "read-only USB storage ready")
+        start = time.monotonic()
+        # Send both edges explicitly. HMP sendkey replaces any previously
+        # outstanding release timer; that would conflate host and guest loss.
+        n = 0
+        for i in range(12):
+            token = "entry" + str(i) + "xyz"
+            for key in ["e", "c", "h", "o", "spc", *token, "ret"]:
+                for down in (True, False):
+                    vm.cmd("input-send-event", events=[{"type": "key", "data": {
+                        "key": {"type": "qcode", "data": key}, "down": down}}])
+                    time.sleep(.018)
+                    n += 1
+            text = await_log(work, "\n" + token + "\n")
+            assert text.count("\n" + token + "\n") == 1, text[-1500:]
+        await_log(work, "ISO9660 KERNEL.BIN ELF read")
+        elapsed = time.monotonic() - start
+        vm.enter("devices")
+        text = await_log(work, "waits/IRQs")
+        assert "HID endpoint stopped" not in text and "unknown command" not in text
+        reports = max(map(int, re.findall(r"\[xhci\] port=\d+ reports=(\d+)", text)))
+        assert reports >= n > 255, (reports, n)
+        m = re.search(r"waits/IRQs \d+/\d+ (\d+)/(\d+)", text)
+        assert m and int(m[1]) and int(m[2]), text[-1800:]
+        vm.cmd("device_del", id="kbd")
+        vm.cmd("device_del", id="optical")
+        await_log(work, "device removed", 2)
+        vm.enter("echo detached")
+        await_log(work, "\ndetached\n")
+    evidence = {"kernel": hashlib.sha256(kernel.read_bytes()).hexdigest(), "kvm": kvm,
+                "key_edges": n, "reports": reports, "elapsed_s": elapsed,
+                "xhci_sleeps": int(m[1]), "xhci_wait_irqs": int(m[2])}
+    (work / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
+    print("PASS: HID ring wrap, concurrent delayed USB storage, detach and PS/2", evidence)
+
+
 def verify(work, kernel, live_iso):
-    target = "disk=nvme@00:04.0/2"
+    target = "disk=nvme@00:04.0/2 persist=local"
     iso = image(work, kernel, target)
     disk, other = work / "namespace.img", work / "unselected.img"
     create_data_image(disk, 32)
@@ -155,7 +362,7 @@ def verify(work, kernel, live_iso):
                                 "-device", "usb-tablet,bus=x.0"]) as vm:
         await_log(work, "[xhci] running, polling")
         await_log(work, "[xhci] unsupported USB interface")
-        await_log(work, "unrecognized data disk; leaving it untouched")
+        await_log(work, "persistent profile refused")
         vm.cmd("device_add", driver="usb-storage", drive="slow", bus="x.0")
         await_log(work, "event timeout or host error; controller offline")
         vm.enter("version")
@@ -202,6 +409,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kernel", type=Path)
     parser.add_argument("--live-iso", type=Path, default=live_iso())
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--input", type=Path, help="run delayed USB and HID burst tests, retaining evidence here")
+    group.add_argument("--routes", type=Path, help="check explicit disk routing on disposable writable media")
+    parser.add_argument("--kvm", action="store_true", help="use KVM for --input or --routes")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory() as tmp:
-        verify(Path(tmp), args.kernel.resolve(), args.live_iso.resolve())
+    if args.routes:
+        routes(args.routes.resolve(), args.kernel.resolve(), args.kvm)
+    elif args.input:
+        input_gate(args.input.resolve(), args.kernel.resolve(), args.kvm)
+    else:
+        with tempfile.TemporaryDirectory() as tmp:
+            verify(Path(tmp), args.kernel.resolve(), args.live_iso.resolve())

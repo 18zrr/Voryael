@@ -16,6 +16,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 pub(crate) mod gpu;
 pub(crate) mod intel;
 pub(crate) mod queue;
+mod scanout;
 
 use crate::io::{inw, outw};
 use crate::pci;
@@ -38,7 +39,7 @@ const VBE_DISPI_INDEX_VIDEO_MEMORY_64K: u16 = 10;
 const VBE_DISPI_ENABLED: u16 = 0x01;
 const VBE_DISPI_LFB_ENABLED: u16 = 0x40;
 
-/// Maximum software surface, matching the compositor's preallocated buffers.
+/// Maximum software surface. The compositor preflights each new viewport.
 pub const MAX_WIDTH: usize = 3840;
 pub const MAX_HEIGHT: usize = 2160;
 

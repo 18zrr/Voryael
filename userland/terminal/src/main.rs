@@ -1,7 +1,7 @@
 //! Main entry point for the Voryael terminal.
 //!
-//! Host-side harness: the library itself is `no_std` and will be driven by the
-//! Voryael console once kernel integration is in place.
+//! Standalone host harness. Its no_std library defaults to a temporary ext4
+//! namespace; the desktop console uses the kernel's active mount.
 
 #![deny(warnings)]
 

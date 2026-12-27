@@ -4,10 +4,10 @@ use crate::{diagnostics, limine, pci, sync::SpinLock};
 mod image;
 mod iwl;
 pub(crate) use iwl::{
-    connect, current, disconnect, networks, poll, power, radio, results, scan, shutdown, status,
+    check_suspend, connect, current, disconnect, enabled, networks, poll, power, radio, report, scan, shutdown, status,
 };
 #[cfg(any(feature = "installer-media", feature = "installed-system"))]
-pub(crate) use iwl::{enabled, revision};
+pub(crate) use iwl::revision;
 #[cfg(feature = "installed-system")]
 pub(crate) use iwl::{forget, ssid_str as display_ssid};
 pub(crate) use iwl::{network_count, power_saving, summary};

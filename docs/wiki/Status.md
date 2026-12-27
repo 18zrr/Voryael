@@ -1,13 +1,79 @@
 # Status
 
-Current development identity is **Voryael v0.7.0 — Pulsar**.
+**Voryael v0.7.1 — Pulsar** was published on 2026-12-27 as
+[tag `v0.7.1`](https://github.com/18zrr/Voryael/releases/tag/v0.7.1).
+[WIP] The [Advanced Kernel Overhaul](../overhaul-progress.md#advanced-kernel-overhaul)
+adds parallel threads, native process trees, optional encrypted paging,
+asynchronous I/O, randomized loading and DMA isolation on tested Q35
+configurations. The released [v0.7.1 media](../filesystem-overhaul-progress.md#release-v071-media-k4k)
+were rebuilt from the current source, and the earlier k4j images
+passed seven disposable installations. The [k4j test record](../overhaul-progress.md#affinity-and-boot-memory-on-k4j)
+includes the 420 successful concurrency boots, the initial IPC timeout
+and its separate replay. The released v0.7.1 images include native thread snapshots (call 133)
+and service placement changes.
+The [k4g checks](../overhaul-progress.md#elf-waits-and-cpu-elections-on-k4f-and-k4g)
+include 279 passing workspace tests, separate FAT recovery, vector
+futex waits, process and thread signal queues, and short local elections
+in compute families and ELF programs.
+
+The [earlier k4e checks](../overhaul-progress.md#current-development-checkpoint)
+cover shared launch deadlines, CPU-local preemption, crash journal
+recovery and profile refresh. The locked workspace passed 271 tests and
+the ignored FAT recovery case passed separately.
+
+[DONE] The [concurrency tests](../overhaul-progress.md#build-and-device-checks-on-k4e)
+passed 22 workloads at six CPU counts on KVM and TCG.
+Twelve sustained process-family guests completed 596,344 forks and
+2,385,376 joins. Paired service children can run while their parents
+continue. The ELF experiment adds descriptor timers, readiness queues,
+anonymous shared memory and sealed memory files.
+See the [kernel](Kernel.md) for limits. The [paired measurements](../overhaul-progress.md#performance-on-k4e)
+include both improvements and regressions. Software suspend-to-idle
+and owner reauthentication have QEMU coverage. Physical hardware and
+firmware sleep are unverified.
+
+[DONE] The [thread scaling comparison](../overhaul-progress.md#performance-on-k4e)
+covered 1, 2, 4, 8, 16 and 32 vCPUs. The installed desktop ran
+[4,096 processes](../visual-overhaul-progress.md#installed-desktop-and-live-k4e)
+in one session. Thirteen [disk-only UEFI boots](../filesystem-overhaul-progress.md#cold-firmware-boots-on-k4e)
+reached login. Earlier NVMe discovery failures were reproduced with a
+[standalone EFI program](../overhaul-progress.md#separating-firmware-delays-from-kernel-startup).
+
+[BUG] One [BIOS/ATA restart](../visual-overhaul-progress.md#dock-restart-on-k4e)
+after logout missed the 30 s login deadline. The retry and three
+instrumented runs passed. Its cause is still unknown.
+
+[DONE] The system and account volumes, Live, Try and developer images use
+native ext4/JBD2. An independent guest mounted a private profile and replayed
+a wrapped journal transaction. Voryael read the guest's file on ATA and NVMe.
+The [k4e Installer](../filesystem-overhaul-progress.md#installation-checks-on-k4e)
+passed seven fresh installations, with 42 stopped volumes checked.
+The [boot and desktop checks](../visual-overhaul-progress.md#pulsar-kernel-media-checks)
+cover normal Live, safe graphics, recovery and Try Voryael.
+
+[DONE] [Six wallpapers](../visual-overhaul-progress.md#desktop-wallpapers)
+are available on first run and in Settings → Style. Lone Pine is the default.
+The [installer measurements](../filesystem-overhaul-progress.md#installer-performance)
+cover five new QEMU NVMe disk sizes with `FRESH`: median times ranged
+from 1.99 s at 64 GB to 2.18 s at 2 TB. Use `FRESH` only on a known new
+blank disk; data outside the checked areas can be lost. `ERASE` checks
+every sector. With that check, installation on 8 GiB took 24.40 s
+compared with 55.97 s for the v0.7.0 installer.
+See the [current storage tests and media](../filesystem-overhaul-progress.md),
+[temporary and persistent profiles](Filesystems.md#live-profiles) and
+[offline conversion limits](../filesystem-overhaul-progress.md#offline-conversion-of-older-installations).
+[UNTESTED] Physical installation and power-loss durability.
+
+## Published release: Voryael v0.7.0 — Pulsar
+
+The following matrix describes the [v0.7.0 release](https://github.com/18zrr/Voryael/releases/tag/v0.7.0).
 
 [DONE] The [kernel matrix](../overhaul-progress.md#pulsar-kernel-checkpoints)
 passed direct PVH text boot, BIOS and OVMF, 1–32 virtual CPUs, native and
 compatibility thread migration, frame reclamation, interrupt routing and
 crash recovery checks. The locked workspace passed 185 tests; the opt-in
-FAT recovery case passed separately. See [current installation and Live
-media](../filesystem-overhaul-progress.md#pulsar-kernel-media).
+FAT recovery case passed separately. See [installation and Live
+media](../filesystem-overhaul-progress.md#historical-media-through-v070).
 
 [PARTIAL] The [matched KVM comparison](../overhaul-progress.md#current-kvm-results)
 shows lower costs for scalar calls, the standard spawn/join test, IPC
@@ -46,8 +112,8 @@ Fresh installations passed with multi-thread TCG and with KVM host CPU
 affinity. See the [disk-only probes](../filesystem-overhaul-progress.md#nvme-firmware-investigation).
 Physical devices, VirtualBox and VMware remain [UNTESTED].
 
-Published release: **[Voryael v0.6.0 — Eclipse](https://github.com/18zrr/Voryael/releases/tag/v0.6.0)**.
-The previous release is ZenithOS v0.5.0 — Nebula.
+Previous release: **[Voryael v0.6.0 — Eclipse](https://github.com/18zrr/Voryael/releases/tag/v0.6.0)**.
+It followed ZenithOS v0.5.0 — Nebula.
 See [release identity](Release-Identity.md) and the root `STATUS.md` for
 current metadata. The [Voryael rebrand ledger](../overhaul-progress.md) covers
 the current branch. Verification records below describe earlier development.
@@ -103,9 +169,8 @@ loader runs out of high memory before the kernel starts. The ISO is padded to
   pointing-device source.
 - **Scheduler**: cooperative tasks with per-task stacks, shell and heartbeat.
   See [Scheduling](Scheduling.md).
-- **Filesystems**: Zenith FS v5 with journaling replay, extents, 64-bit/sparse
-  files, `rwx` permissions, nested directories, and persistence across reboots;
-  read-only FAT32, NTFS, and ext4 drivers. See [Filesystems](Filesystems.md).
+- **Filesystems**: see [Filesystems](Filesystems.md) for native ext4/JBD2,
+  permissions, Live persistence and external media.
 - **Drivers**: PCI enumeration, ATA PIO read/write, ACPI RSDP, e1000
   MAC/link/TX, UHCI with HID boot-mouse enumeration/polling, NVIDIA probing,
   PS/2 mouse. See [Drivers](Drivers.md).
@@ -132,9 +197,8 @@ loader runs out of high memory before the kernel starts. The ISO is padded to
 
 - Built from a host static library because `x86_64-unknown-none` cannot be
   installed here (`rustup` unavailable).
-- Foreign filesystems are read-only; Zenith FS has a single journal mode and
-  no directory ACLs beyond `rwx`.
-- No login/authentication; the kernel runs as root.
+- External NTFS and ext4 mounts are read-only. FAT32 writes need a private
+  redo trailer. Installed systems authenticate before mounting a profile.
 - No Linux compatibility layer (an OS-scale effort, out of scope).
 - The graphical desktop requires a Limine framebuffer; PVH direct load is
   text-only.

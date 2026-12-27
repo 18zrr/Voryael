@@ -87,12 +87,9 @@ impl Wm {
         }
         Some(r)
     }
-    fn module(r: Rect, i: usize) -> Rect {
-        if r.h > r.w {
-            Rect::new(r.x, r.y + (r.h * i / 4) as i32, r.w, r.h / 4)
-        } else {
-            Rect::new(r.x + (r.w * i / 4) as i32, r.y, r.w / 4, r.h)
-        }
+    fn module(&self, r: Rect, i: usize) -> Rect {
+        self.plan().filter(|(request, _)| request.view.panel == r)
+            .map_or_else(|| scene::module(r, i), |(_, plan)| plan.modules[i])
     }
     pub(super) fn draw_status(&self, f: &mut [u32]) {
         let Some(r) = self.status_visible() else {
@@ -109,10 +106,10 @@ impl Wm {
             self.colors.panel,
         );
         for (i, &id) in self.prefs.shell.modules.iter().enumerate() {
-            let b = Self::module(r, i);
+            let b = self.module(r, i);
             let (name, value) = match id {
                 0 => (
-                    "CPU",
+                    "CPU 0",
                     self.monitor
                         .latest_cpu()
                         .map_or_else(|| "--".into(), |v| alloc::format!("{v}%")),
@@ -234,7 +231,7 @@ impl Wm {
         self.glass(f, r, 18, self.colors.panel);
         let (title, a, b) = if kind == 1 {
             let Some(t) = rtc::local() else { return };
-            ("Time & date", rtc::time(t), rtc::date(t))
+            ("Time & date", TextBuffer::time(t), TextBuffer::date(t))
         } else if kind == 3 {
             let Some((free, total)) = self.monitor.volume_kib else {
                 draw_text(
@@ -251,25 +248,25 @@ impl Wm {
             };
             (
                 crate::fs::account_label(),
-                alloc::format!("Used   {} KiB", total.saturating_sub(free)),
-                alloc::format!("Free   {} KiB", free),
+                TextBuffer::formatted(format_args!("Used   {} KiB", total.saturating_sub(free))),
+                TextBuffer::formatted(format_args!("Free   {} KiB", free)),
             )
         } else if kind == 4 {
             (
                 "Network",
-                net::label().into(),
-                alloc::format!("{}  {}",net::driver(),core::net::Ipv4Addr::from(net::our_ip())),
+                TextBuffer::formatted(format_args!("{}", net::label())),
+                TextBuffer::formatted(format_args!("{}  {}",net::driver(),core::net::Ipv4Addr::from(net::our_ip()))),
             )
         } else if kind == 5 {
             (
                 "Workspaces",
-                alloc::format!("Active   {}", self.space_label(self.space)),
-                alloc::format!("{} windows   /   {} spaces", self.order_len, self.empty),
+                TextBuffer::formatted(format_args!("Active   {}", self.space_label(self.space))),
+                TextBuffer::formatted(format_args!("{} windows   /   {} spaces", self.order_len, self.empty)),
             )
         } else {
             let cpu = self.monitor.latest_cpu().map_or_else(
-                || "CPU   sampling".into(),
-                |v| alloc::format!("CPU   {}%", v),
+                || TextBuffer::formatted(format_args!("CPU 0   sampling")),
+                |v| TextBuffer::formatted(format_args!("CPU 0   {}%", v)),
             );
             (
                 if self.monitor.paused {
@@ -278,10 +275,10 @@ impl Wm {
                     "System"
                 },
                 cpu,
-                alloc::format!("Heap   {} KiB", crate::allocator::used() / 1024),
+                TextBuffer::formatted(format_args!("Heap   {} KiB", crate::allocator::used() / 1024)),
             )
         };
-        for (i, line) in [title, &a, &b].iter().enumerate() {
+        for (i, line) in [title, a.as_str(), b.as_str()].iter().enumerate() {
             draw_text(
                 f,
                 self.width,
@@ -307,7 +304,7 @@ impl Wm {
             && e.button == mouse::BUTTON_LEFT
         {
             if let Some(r) = self.status_visible().filter(|r| r.contains(e.x, e.y)) {
-                if let Some(i) = (0..4).find(|&i| Self::module(r, i).contains(e.x, e.y)) {
+                if let Some(i) = (0..4).find(|&i| self.module(r, i).contains(e.x, e.y)) {
                     match self.prefs.shell.modules[i] {
                         0 | 1 => self.open_window(WindowKind::Monitor),
                         2 => {

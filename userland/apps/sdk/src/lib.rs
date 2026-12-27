@@ -44,6 +44,7 @@ pub fn save(doc: usize, bytes: &[u8]) -> bool {
     unsafe { call(78, doc, bytes.as_ptr() as usize, bytes.len(), 0) == 0 }
 }
 /// Read a foreground key (ASCII/control, or 256–259 for arrows).
+/// Present a frame first. A process without the current surface gets -13.
 pub fn key() -> isize {
     unsafe { call(79, 0, 0, 0, 0) }
 }

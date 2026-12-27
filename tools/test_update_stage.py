@@ -1,4 +1,4 @@
-"""Migrate a copy of the previous test_installer.py two-account fixture. All writes are private."""
+"""Exercise signed updates on a private copy of a two-account ext4 fixture."""
 
 import argparse
 import hashlib
@@ -68,6 +68,7 @@ def login(vm, w, first=True):
     vm.enter("alice" if first else "blair")
     vm.enter(FIXTURE_PASSWORDS[0 if first else 1])
     wait(w, "voryael> ", timeout=25)
+    vm.keys("meta_l-ret")
 
 
 @contextmanager
@@ -184,7 +185,7 @@ def exercise(w, old, firmware="bios"):
     disk = w / "disk.img"
     shutil.copyfile(old, disk)
     manager = [sys.executable, ROOT / "tools/system_update.py", disk]
-    ext4 = account_and_profiles(old)[0][:8] == b"VROOTEXT"
+    system_update.layout(old)
     root = sign("keygen", w / "root")
     expiry = int(time.time()) + 365 * 86400
     for role, epoch in [("system", 1), ("packages", 1), ("rotated", 2)]:
@@ -205,7 +206,7 @@ def exercise(w, old, firmware="bios"):
         "image-limine",
         f"BUILD_DIR={w}/obj",
         f"LIMINE_IMAGE={w}/system.bin",
-        "CARGO_BUILD_FLAGS=--locked --features installed-system" + (",ext4-qualification" if ext4 else ""),
+        "CARGO_BUILD_FLAGS=--locked --features installed-system",
         env=dict(os.environ, VORYAEL_UPDATE_ROOT=root),
     )
     notices = w / "accounts.zip"
@@ -350,9 +351,8 @@ def exercise(w, old, firmware="bios"):
         wait(w, "Stale sequence or signing epoch")
         vm.enter("pkg read manual/notes")
         wait(w, "second verified file", timeout=10)
-        if ext4:
-            vm.enter("logout")
-            wait(w, "Voryael Login", 2)
+        vm.enter("logout")
+        wait(w, "Voryael Login", 2)
     with installed(disk, w, one, False) as vm:
         vm.enter("pkg usb")
         wait(w, "First installed account required")
@@ -360,22 +360,20 @@ def exercise(w, old, firmware="bios"):
         wait(w, "cat: File not found")
         vm.enter("browser")
         expect_page(vm, (25, 32, 51))
-        if ext4:
-            vm.keys("meta_l-ret")
-            vm.enter("logout")
-            wait(w, "Voryael Login", 2)
-    if ext4:
-        root_image = w / "packages.ext4"
-        with disk.open("rb") as f:
-            f.seek(2048 * 512)
-            system_update.read_root(f, f.read(512), root_image)
-            f.seek(2050 * 512)
-            assert f.read(1920 * 512) == bytes(1920 * 512)
-        for seq, bank in [(1, "b"), (2, "a")]:
-            payload = subprocess.check_output(
-                ["debugfs", "-R", f"cat /var/packages/{bank}.vup", root_image])
-            assert payload == (w / f"set{seq}.vup").read_bytes()
-        print("PASS: both signed sets on ext4, raw payload banks unused", flush=True)
+        vm.keys("meta_l-ret")
+        vm.enter("logout")
+        wait(w, "Voryael Login", 2)
+    root_image = w / "packages.ext4"
+    with disk.open("rb") as f:
+        f.seek(2048 * 512)
+        system_update.read_root(f, f.read(512), root_image)
+        f.seek(2050 * 512)
+        assert f.read(1920 * 512) == bytes(1920 * 512)
+    for seq, bank in [(1, "b"), (2, "a")]:
+        payload = subprocess.check_output(
+            ["debugfs", "-R", f"cat /var/packages/{bank}.vup", root_image])
+        assert payload == (w / f"set{seq}.vup").read_bytes()
+    print("PASS: both signed sets on ext4, raw payload banks unused", flush=True)
     print(
         "PASS: two-account isolation, Browser, offline install/update/removal, key rotation, interrupted bank writes",
         flush=True,
@@ -438,7 +436,7 @@ if __name__ == "__main__":
     parser.add_argument("old_fixture", type=Path)
     parser.add_argument("--firmware", choices=("bios", "uefi"), default="bios")
     parser.add_argument("--oobe-fixture", action="store_true",
-                        help="use the new installer test accounts instead of the legacy migration fixture")
+                        help="use the new installer test accounts instead of a converted test image")
     a = parser.parse_args()
     if a.oobe_fixture:
         FIXTURE_PASSWORDS = (FIRST_PASSWORD, SECOND_PASSWORD)

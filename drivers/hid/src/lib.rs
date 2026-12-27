@@ -62,8 +62,71 @@ fn item_i32(data: &[u8], size: usize) -> i32 {
     }
 }
 
+/// Advance by exactly one HID short item. These readers do not implement
+/// long items. Never search their payload for an apparent usage or field.
+fn item<'a>(rest: &mut &'a [u8]) -> Option<(u8, &'a [u8])> {
+    let (&tag, bytes) = rest.split_first()?;
+    if tag == 0xfe {
+        return None;
+    }
+    let size = [0, 1, 2, 4][usize::from(tag & 3)];
+    let (data, tail) = bytes.split_at_checked(size)?;
+    *rest = tail;
+    Some((tag & 0xfc, data))
+}
+
+/// Some keyboards also expose the boot layout in report protocol.
+/// Recognize that layout only if the whole input report is unambiguous:
+/// eight modifiers, one reserved byte and six unprefixed 8-bit usages.
+pub fn boot_keyboard_layout(mut descriptor: &[u8]) -> bool {
+    let (mut page, mut width, mut count) = (0, 0, 0);
+    let (mut usage, mut min, mut max) = (None, None, None);
+    let (mut depth, mut inputs) = (0usize, 0);
+    while !descriptor.is_empty() {
+        let Some((tag, data)) = item(&mut descriptor) else {
+            return false;
+        };
+        let value = item_u32(data, data.len());
+        match tag {
+            0x04 => page = value,
+            0x08 => usage = Some(value),
+            0x18 => min = Some(value),
+            0x28 => max = Some(value),
+            0x74 => width = value,
+            0x94 => count = value,
+            0x84 | 0xa4 | 0xb4 => return false, // report ID or stacked globals
+            0xa0 => {
+                if depth == 0 && (page != 1 || usage != Some(6) || value != 1 || inputs != 0) {
+                    return false;
+                }
+                depth += 1;
+            }
+            0xc0 if depth != 0 => depth -= 1,
+            0xc0 => return false,
+            0x80 if depth != 0 => {
+                match (inputs, width, count, value & 7) {
+                    (0, 1, 8, 2) if page == 7 && min == Some(0xe0) && max == Some(0xe7) => {}
+                    (1, 8, 1, 1 | 3) => {}
+                    (2, 8, 6, 0)
+                        if page == 7
+                            && min == Some(0)
+                            && max.is_some_and(|v| (4..=255).contains(&v)) => {}
+                    _ => return false,
+                }
+                inputs += 1;
+            }
+            0x80 => return false,
+            _ => {}
+        }
+        if tag & 0x0c == 0 {
+            (usage, min, max) = (None, None, None);
+        }
+    }
+    depth == 0 && inputs == 3
+}
+
 /// Parse a HID report descriptor and extract the first mouse pointer report.
-pub fn parse_mouse(descriptor: &[u8]) -> Option<MouseLayout> {
+pub fn parse_mouse(mut descriptor: &[u8]) -> Option<MouseLayout> {
     let mut layout = MouseLayout::default();
     let mut bit = 0u16;
     let mut usage_page = 0u16;
@@ -77,35 +140,17 @@ pub fn parse_mouse(descriptor: &[u8]) -> Option<MouseLayout> {
     let mut saw_x = false;
     let mut saw_y = false;
 
-    let mut index = 0usize;
-    while index < descriptor.len() {
-        let prefix = descriptor[index];
-        index += 1;
-        let size = match prefix & 0x03 {
-            0 => 0,
-            1 => 1,
-            2 => 2,
-            _ => 4,
-        };
-        // Long items are not used by pointer descriptors.
-        if prefix == 0xFE {
-            if index >= descriptor.len() {
-                break;
-            }
-            let length = descriptor[index] as usize;
-            index = index.saturating_add(1 + length);
-            continue;
-        }
-        if index + size > descriptor.len() {
-            break;
-        }
-        let data = &descriptor[index..index + size];
-        index += size;
+    while !descriptor.is_empty() {
+        let (prefix, data) = item(&mut descriptor)?;
+        let size = data.len();
         let value = item_u32(data, size);
 
-        match prefix & 0xFC {
+        match prefix {
             // Main items.
             0x80 => {
+                if report_size == 0 || report_count == 0 {
+                    return None;
+                }
                 for field_index in 0..report_count {
                     let usage = if usage_range {
                         usage_min.saturating_add(field_index)
@@ -116,12 +161,14 @@ pub fn parse_mouse(descriptor: &[u8]) -> Option<MouseLayout> {
                     } else {
                         usages[usage_count - 1]
                     };
-                    if usage_page == 0x09 && (1..=5).contains(&usage) {
+                    if value & 1 != 0 {
+                        // Constant padding still consumes report bits.
+                    } else if usage_page == 0x09 && (1..=5).contains(&usage) {
                         if layout.buttons == 0 {
                             layout.button_offset = bit;
                         }
                         layout.buttons = layout.buttons.saturating_add(1).min(5);
-                    } else if usage_page == 0x01 || usage_page == 0x0c {
+                    } else if (usage_page == 0x01 || usage_page == 0x0c) && value & 7 == 6 {
                         let field = Field {
                             offset: bit,
                             size: report_size,
@@ -137,11 +184,13 @@ pub fn parse_mouse(descriptor: &[u8]) -> Option<MouseLayout> {
                                 saw_y = true;
                             }
                             (1, 0x38) if !layout.wheel.present() => layout.wheel = field,
-                            (1, 0x36) | (0x0c, 0x238) if !layout.pan.present() => layout.pan = field,
+                            (1, 0x36) | (0x0c, 0x238) if !layout.pan.present() => {
+                                layout.pan = field
+                            }
                             _ => {}
                         }
                     }
-                    bit = bit.saturating_add(report_size as u16);
+                    bit = bit.checked_add(report_size as u16)?;
                 }
                 usage_count = 0;
                 usage_range = false;
@@ -159,12 +208,16 @@ pub fn parse_mouse(descriptor: &[u8]) -> Option<MouseLayout> {
             0x04 => usage_page = value as u16,
             0x14 => logical_min = item_i32(data, size),
             0x24 => {}
-            0x74 => report_size = value.min(32) as u8,
+            0x74 if value <= 32 => report_size = value as u8,
+            0x74 => return None,
             0x84 => {
                 // Only the first pointer report is decoded. A later report ID
                 // belongs to a different report (for example consumer keys).
                 if layout.has_report_id && (saw_x || saw_y) {
                     break;
+                }
+                if !(1..=255).contains(&value) {
+                    return None;
                 }
                 let id = value as u8;
                 layout.report_id = id;
@@ -173,7 +226,8 @@ pub fn parse_mouse(descriptor: &[u8]) -> Option<MouseLayout> {
                     bit = 0;
                 }
             }
-            0x94 => report_count = value.min(64) as u16,
+            0x94 if value <= 64 => report_count = value as u16,
+            0x94 => return None,
             // Local items.
             0x08 => {
                 if usage_count < usages.len() {
@@ -256,20 +310,25 @@ pub fn decode_mouse(layout: &MouseLayout, report: &[u8]) -> Option<MouseReport> 
         report
     };
     let bits = body.len().saturating_mul(8);
-    if [layout.x, layout.y, layout.wheel, layout.pan].iter().any(|field|
-        field.present() && usize::from(field.offset) + usize::from(field.size) > bits)
-        || usize::from(layout.button_offset) + usize::from(layout.buttons) > bits {
+    if [layout.x, layout.y, layout.wheel, layout.pan]
+        .iter()
+        .any(|field| {
+            field.size > 32
+                || (field.present() && usize::from(field.offset) + usize::from(field.size) > bits)
+        })
+        || usize::from(layout.button_offset) + usize::from(layout.buttons) > bits
+    {
         return None;
     }
 
     let mut buttons = 0u8;
     for button in 0..layout.buttons.min(5) {
-        let position = layout.button_offset + button as u16;
+        let position = usize::from(layout.button_offset) + usize::from(button);
         let byte = position / 8;
-        if byte as usize >= body.len() {
+        if byte >= body.len() {
             break;
         }
-        if body[byte as usize] & (1 << (position % 8)) != 0 {
+        if body[byte] & (1 << (position % 8)) != 0 {
             buttons |= 1 << button;
         }
     }
@@ -351,8 +410,9 @@ mod tests {
     #[test]
     fn decodes_consumer_horizontal_pan_after_a_feature_report() {
         let mut descriptor = BASIC[..BASIC.len() - 2].to_vec();
-        descriptor.extend_from_slice(&[0xb1, 0x02, 0x05, 0x0c, 0x0a, 0x38, 0x02,
-                                       0x81, 0x06, 0xc0, 0xc0]);
+        descriptor.extend_from_slice(&[
+            0xb1, 0x02, 0x05, 0x0c, 0x0a, 0x38, 0x02, 0x81, 0x06, 0xc0, 0xc0,
+        ]);
         let layout = parse_mouse(&descriptor).unwrap();
         assert_eq!(layout.pan.offset, 32);
         let decoded = decode_mouse(&layout, &[0, 0, 0, 1, 0xff]).unwrap();
@@ -362,6 +422,42 @@ mod tests {
 
     #[test]
     fn rejects_descriptor_without_axes() {
-        assert!(parse_mouse(&[0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02]).is_none());
+        assert!(parse_mouse(&[
+            0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02
+        ])
+        .is_none());
+    }
+
+    #[test]
+    fn only_a_complete_unprefixed_keyboard_report_matches() {
+        let keys = [
+            5, 1, 9, 6, 0xa1, 1, 5, 7, 0x19, 0xe0, 0x29, 0xe7, 0x75, 1, 0x95, 8, 0x81, 2, 0x75, 8,
+            0x95, 1, 0x81, 1, 5, 8, 0x91, 2, 5, 7, 0x19, 0, 0x29, 101, 0x95, 6, 0x81, 0, 0xc0,
+        ];
+        assert!(boot_keyboard_layout(&keys));
+        for n in 0..keys.len() {
+            assert!(!boot_keyboard_layout(&keys[..n]));
+        }
+        for (i, b) in [(0, 0xfe), (9, 0xe1), (12, 0x85), (17, 1), (23, 0), (35, 7)] {
+            let mut other = keys;
+            other[i] = b;
+            assert!(!boot_keyboard_layout(&other));
+        }
+        assert!(!boot_keyboard_layout(BASIC));
+        assert!(!boot_keyboard_layout(&[0xfe, 4, 1, 5, 1, 9, 6]));
+    }
+
+    #[test]
+    fn do_not_treat_absolute_or_truncated_axes_as_relative_motion() {
+        let mut absolute = BASIC.to_vec();
+        let pos = absolute.windows(2).position(|w| w == [0x81, 6]).unwrap();
+        absolute[pos + 1] = 2;
+        assert!(parse_mouse(&absolute).is_none());
+        let mut truncated = BASIC.to_vec();
+        truncated.extend_from_slice(&[0x76, 1]);
+        assert!(parse_mouse(&truncated).is_none());
+        let mut layout = parse_mouse(BASIC).unwrap();
+        layout.x.size = 33;
+        assert!(decode_mouse(&layout, &[0; 16]).is_none());
     }
 }

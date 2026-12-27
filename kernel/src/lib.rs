@@ -4,7 +4,7 @@
 //! `src/arch/x86_64/startup.s` sets up long mode and calls `kernel_main`.
 
 #![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_main)]
 
 extern crate alloc;
 
@@ -12,6 +12,7 @@ pub mod acpi;
 pub mod allocator;
 pub mod ata;
 mod block;
+mod bytes;
 mod nvme;
 mod xhci;
 mod touch;
@@ -35,6 +36,7 @@ mod updater;
 pub mod interrupt;
 pub mod io;
 pub mod keyboard;
+mod legacy;
 pub mod limine;
 pub mod logo;
 pub mod memory;
@@ -45,6 +47,7 @@ pub mod page_table;
 pub mod paging;
 pub mod pci;
 pub mod process;
+mod random;
 pub mod rtc;
 pub mod start_menu;
 pub mod sync;
@@ -59,19 +62,20 @@ pub mod vga;
 pub mod wm;
 pub mod mouse;
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 // Image builders can use the host static library on systems without the
 // bare-metal target. Its precompiled liballoc includes cleanup landing pads
 // even under panic=abort. There is no unwinder in this kernel: if one of
 // those paths is ever entered, fail immediately rather than resume execution.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 #[export_name = "_Unwind_Resume"]
 extern "C" fn abort_unwind(_: *mut core::ffi::c_void) -> ! {
     unsafe { core::arch::asm!("ud2", options(noreturn, nostack)) }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 #[export_name = "rust_eh_personality"]
 extern "C" fn abort_personality() -> ! {
     unsafe { core::arch::asm!("ud2", options(noreturn, nostack)) }
@@ -112,7 +116,7 @@ pub extern "C" fn kernel_main() -> ! {
     }
     #[cfg(feature = "installed-system")]
     if !matches!(limine::cmdline().trim_end().split_once(" disk=").map_or(limine::cmdline(), |(args, target)| {
-        if target == "ata" || nvme::valid_target(target) || ahci::valid_target(target) {args} else {""}
+        if block::valid_target(target) {args} else {""}
     }), "installed browser-app zenapp-document" |
         "installed browser-app zenapp-document ax211-fw" |
         "installed safe browser-app zenapp-document ax211-fw") {
@@ -128,9 +132,6 @@ pub extern "C" fn kernel_main() -> ! {
     diagnostics::println(limine::mode_name(mode));
     diagnostics::puts("[boot] cmdline: ");
     diagnostics::println(limine::cmdline());
-    diagnostics::puts(" hhdm=");
-    diagnostics::put_hex(limine::hhdm_offset());
-    diagnostics::puts("\n");
 
     page_table::init();
     page_table::init_demand_page();
@@ -145,6 +146,7 @@ pub extern "C" fn kernel_main() -> ! {
     }
 
     limine::report_memory_map();
+    #[cfg(not(test))]
     memory::init_memory_management();
     process::init_process_manager();
     if limine::cmdline().split_ascii_whitespace().any(|arg| arg == "elfcheck") {
@@ -166,11 +168,13 @@ pub extern "C" fn kernel_main() -> ! {
             page_table::protect::install();
         }
     }
+    random::init();
     interrupt::init();
     // The mouse is programmed with interrupts still masked, then IRQ12 is
     // unmasked along with the timer and keyboard.
     mouse::init();
     timer::init();
+    smp::idle::init(0);
     // Driver delays rely on the PIT tick counter.
     interrupt::enable_interrupts();
 
@@ -181,6 +185,8 @@ pub extern "C" fn kernel_main() -> ! {
     }
     init_platform(mode);
     #[cfg(feature = "installer-media")]
+    pci::end_discovery();
+    #[cfg(feature = "installer-media")]
     setup::installer();
     display::init();
     #[cfg(not(feature="installed-system"))]
@@ -190,6 +196,7 @@ pub extern "C" fn kernel_main() -> ! {
         framebuffer::splash_step("Mounting filesystems...", 84);
     }
     block::init();
+    pci::end_discovery();
     #[cfg(not(any(feature = "installed-system",feature="installer-media")))]
     fs::init();
     #[cfg(feature="installer-media")]
@@ -206,16 +213,26 @@ pub extern "C" fn kernel_main() -> ! {
     if limine::is_active() {
         for arg in limine::cmdline().split_ascii_whitespace() {
             match arg {
+                "tlbtest" => smp::exercise_shootdowns(),
+                #[cfg(not(feature = "accounts"))]
+                "power-test" => smp::frequency::exercise(),
+                "heaptest" => allocator::test(),
+                _ if arg.starts_with("heapsoak=") => {
+                    if let Ok(rounds @ 1..=1_000_000) = arg[9..].parse() {
+                        allocator::soak(rounds);
+                    }
+                }
                 "double-fault-test" => {
-                    // The private root has no low mappings. Exception delivery
-                    // cannot push onto this stack and has to switch to IST1.
-                    unsafe { core::arch::asm!("cli", "mov rsp, 4096", "ud2", options(noreturn)); }
+                    // Force exception delivery into the BSP's actual RSP0
+                    // guard. A working IST1 must still persist the report.
+                    let bottom = cpu::stack_guards(0)[0] + 4096;
+                    unsafe { core::arch::asm!("cli", "mov rsp, {}", "ud2", in(reg) bottom, options(noreturn)); }
                 }
                 "watchdog-test" => {
                     diagnostics::trace::progress();
                     let start = timer::ticks();
                     while timer::ticks().wrapping_sub(start) < 510 {
-                        unsafe { core::arch::asm!("hlt", options(nostack)) }
+                        task::idle_until_event(|| timer::ticks().wrapping_sub(start) >= 510);
                     }
                     diagnostics::trace::report();
                 }
@@ -226,7 +243,6 @@ pub extern "C" fn kernel_main() -> ! {
     if limine::cmdline().split_ascii_whitespace().any(|arg| arg == "coretest") {
         smp::exercise();
     }
-    ata::probe();
     #[cfg(feature = "native-run")]
     if limine::is_active() && limine::cmdline().split_ascii_whitespace().any(|a| a == "ipc-pair") {
         native::ipc::boot();
@@ -249,13 +265,23 @@ pub extern "C" fn kernel_main() -> ! {
     #[cfg(feature = "native-run")]
     native::desktop::init();
     wm::init();
+    if framebuffer::available() && !wm::initialized() {
+        // A failed viewport reservation must not leave the splash on
+        // screen with an invisible, still-interactive shell behind it.
+        allocator::reclaim();
+        display::gpu::firmware_console();
+        framebuffer::recovery_start();
+        diagnostics::println("Desktop buffers unavailable. Using the recovery console.");
+        task::init();
+        task::start()
+    }
     framebuffer::splash_step("Starting desktop...", 100);
     // Hold the finished splash briefly so the boot screen is actually seen.
     let splash_end = timer::ticks() + 80;
     while timer::ticks() < splash_end {
         // The PIT is live. Wait for interrupts instead of burning a CPU for
         // the entire splash, including on single-core machines.
-        unsafe { core::arch::asm!("hlt", options(nostack)) }
+        task::idle_until_event(|| timer::ticks() >= splash_end);
     }
     diagnostics::println("Voryael: starting scheduler...");
 
@@ -275,6 +301,7 @@ fn init_platform(mode: limine::BootMode) {
     smp::init(mode);
     pci::init();
     pci::iommu::init();
+    pci::hotplug::init();
     wifi::init();
     usb::detect();
     xhci::init();
@@ -282,90 +309,46 @@ fn init_platform(mode: limine::BootMode) {
 }
 
 /// Minimal compiler-rt shim (no_std bare-metal builds have no libc).
-#[no_mangle]
+#[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn memcpy(
     destination: *mut core::ffi::c_void,
     source: *const core::ffi::c_void,
     count: usize,
 ) -> *mut core::ffi::c_void {
-    let destination = destination as *mut u8;
-    let source = source as *const u8;
-    // Word-sized copies keep full-screen compositor blits fast.
-    let mut index = 0;
-    while index + 8 <= count {
-        let word = core::ptr::read_unaligned(source.add(index) as *const u64);
-        core::ptr::write_unaligned(destination.add(index) as *mut u64, word);
-        index += 8;
-    }
-    while index < count {
-        *destination.add(index) = *source.add(index);
-        index += 1;
-    }
-    destination as *mut core::ffi::c_void
+    bytes::forward(destination.cast(), source.cast(), count);
+    destination
 }
 
 /// Overlap-safe copy shim (the compiler emits `memmove` for slice shifts).
-#[no_mangle]
+#[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn memmove(
     destination: *mut core::ffi::c_void,
     source: *const core::ffi::c_void,
     count: usize,
 ) -> *mut core::ffi::c_void {
-    let destination = destination as *mut u8;
-    let source = source as *const u8;
-    if (destination as usize) <= (source as usize) {
-        let mut index = 0;
-        while index + 8 <= count {
-            let word = core::ptr::read_unaligned(source.add(index) as *const u64);
-            core::ptr::write_unaligned(destination.add(index) as *mut u64, word);
-            index += 8;
-        }
-        while index < count {
-            *destination.add(index) = *source.add(index);
-            index += 1;
-        }
-    } else {
-        // Copy backwards so an overlapping source is not clobbered.
-        let mut index = count;
-        while index >= 8 {
-            index -= 8;
-            let word = core::ptr::read_unaligned(source.add(index) as *const u64);
-            core::ptr::write_unaligned(destination.add(index) as *mut u64, word);
-        }
-        while index > 0 {
-            index -= 1;
-            *destination.add(index) = *source.add(index);
-        }
-    }
-    destination as *mut core::ffi::c_void
+    bytes::move_bytes(destination.cast(), source.cast(), count);
+    destination
 }
 
 /// Byte-compare shim used by core/alloc slice comparisons.
-#[no_mangle]
+#[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn bcmp(
     left: *const core::ffi::c_void,
     right: *const core::ffi::c_void,
     count: usize,
 ) -> i32 { memcmp(left,right,count) }
 
-#[no_mangle]
+#[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn memcmp(
     left: *const core::ffi::c_void,
     right: *const core::ffi::c_void,
     count: usize,
 ) -> i32 {
-    let left = left as *const u8;
-    let right = right as *const u8;
-    for index in 0..count {
-        if *left.add(index) != *right.add(index) {
-            return *left.add(index) as i32 - *right.add(index) as i32;
-        }
-    }
-    0
+    bytes::compare(left.cast(), right.cast(), count)
 }
 
 /// Minimal memory-set shim.
-#[no_mangle]
+#[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn memset(
     destination: *mut core::ffi::c_void,
     value: i32,
@@ -387,5 +370,6 @@ pub unsafe extern "C" fn memset(
 }
 
 /// Panic handler for the kernel.
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! { crash::panic(info) }

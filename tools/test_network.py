@@ -2,7 +2,10 @@
 
 import argparse
 import hashlib
+import json
 import os
+import random
+import re
 import shutil
 import socket
 import subprocess
@@ -13,7 +16,7 @@ from pathlib import Path
 
 from servo_network_test import verify_guest_fetch
 from qemu_cpu import CpuTime
-from system_update import ESP
+from system_update import ESP, digest, extra_bytes
 from test_desktop_polish import boot
 from test_graphics_stage import serial
 from test_installer import FIRST_PASSWORD, wait
@@ -21,8 +24,11 @@ from test_installer import FIRST_PASSWORD, wait
 
 @contextmanager
 def guest(
-    disk, work, models, prompt=b"Voryael Login", rtc="base=utc", forward="", peer=None
+    disk, work, models, prompt=b"Voryael Login", rtc="base=utc", forward="", peer=None,
+    open_terminal=True,
 ):
+    if disk.is_symlink() or not disk.is_file() or "," in str(disk):
+        raise ValueError("use a regular, stopped QA image")
     work.mkdir(parents=True, exist_ok=True)
     args = [
         "-m",
@@ -52,11 +58,14 @@ def guest(
         prompt=prompt,
         rtc=rtc,
         boot_timeout=120,
+        open_terminal=open_terminal,
     ) as vm:
         if prompt == b"Voryael Login":
             vm.enter("alice")
             vm.enter(FIRST_PASSWORD)
             wait(work, "voryael> ")
+            if open_terminal:
+                vm.keys("meta_l-ret")
         yield vm
 
 
@@ -239,7 +248,7 @@ def packages():
         "image-limine",
         f"BUILD_DIR={work}/obj",
         f"LIMINE_IMAGE={binary}",
-        "CARGO_BUILD_FLAGS=--locked --features installed-system,ext4-qualification",
+        "CARGO_BUILD_FLAGS=--locked --features installed-system",
         env=dict(os.environ, VORYAEL_UPDATE_ROOT=root),
     )
     disk = work / "desk.img"
@@ -425,6 +434,7 @@ def profiles(iso):
         vm.shot().save(work / "retry.png")
         vm.enter(code)
         wait(work, "voryael> ")
+        vm.keys("meta_l-ret")
         vm.enter("net")
         assert "[net] 0 link up" not in serial(vm) and "disabled" in serial(vm)
         vm.enter("logout")
@@ -462,6 +472,7 @@ def profiles(iso):
         vm.enter("alice")
         vm.enter(FIRST_PASSWORD)
         wait(work, "voryael> ")
+        vm.keys("meta_l-ret")
         vm.enter("wifi forget")
         wait(work, "Wi-Fi network", timeout=5)
         vm.enter("test")
@@ -478,16 +489,27 @@ def prepare_native(work, modules=(), mode=""):
     """Boot the native QA kernel from a private test ESP instead of an ISO."""
     work.mkdir(parents=True, exist_ok=True)
     disk = work / "qa.img"
-    shutil.copyfile(opts.disk, disk)
+    if opts.disk.is_symlink() or not opts.disk.is_file() or disk.is_symlink():
+        raise ValueError("use a regular, stopped QA image")
+    # TLS may run several cases in the same directory. Replace the old
+    # private copy without ever opening the source for writing.
+    if disk.exists() and (not disk.is_file() or disk.samefile(opts.disk)):
+        raise ValueError("need a separate QA image")
+    if disk.exists():
+        disk.unlink()
+    with opts.disk.open("rb") as src, disk.open("xb") as dst:
+        shutil.copyfileobj(src, dst)
+    esp = ESP + extra_bytes(disk.stat().st_size)
 
     def put(src, name):
         subprocess.run(
-            ["mcopy", "-o", "-i", f"{disk}@@{ESP}", src, "::" + name], check=True
+            ["mcopy", "-o", "-i", f"{disk}@@{esp}", src, "::" + name], check=True
         )
 
     put(opts.kernel, "system.bin")
     conf = (
-        "timeout: 0\n/Network QA\n    protocol: limine\n    kernel_path: boot():/system.bin\n    cmdline: voryael "
+        "timeout: 0\n/Network QA\n    protocol: limine\n    kaslr: yes\n"
+        "    randomise_hhdm_base: yes\n    kernel_path: boot():/system.bin\n    cmdline: voryael "
         + mode
         + "\n"
     )
@@ -501,8 +523,13 @@ def prepare_native(work, modules=(), mode=""):
 
 
 def transfer(model):
-    work = opts.work / ("transfer-" + model)
-    disk = prepare_native(work)
+    if not re.fullmatch(r"(?:virtio-net-pci(?:,vectors=[04])?|e1000e?)", model):
+        raise ValueError("use a supported QEMU test NIC")
+    work = opts.work / ("transfer-" + re.sub("[,=]", "-", model))
+    work.mkdir(parents=True, exist_ok=False)
+    disk = prepare_native(work, mode="net-echo")
+    row = dict(model=model, kernel=digest(opts.kernel), disk=digest(disk),
+               accel="tcg" if opts.tcg else "kvm", bursts=opts.bursts)
     with socket.socket() as reserve:
         reserve.bind(("127.0.0.1", 0))
         port = reserve.getsockname()[1]
@@ -511,31 +538,64 @@ def transfer(model):
         work,
         [model],
         prompt=b"voryael> ",
+        open_terminal=False,
         forward=f",hostfwd=tcp:127.0.0.1:{port}-:9999,hostfwd=udp:127.0.0.1:{port}-:9999",
     ) as vm:
         wait(work, "DHCP lease acquired", timeout=10)
         cpu = CpuTime(vm)
-
-        initial = cpu()
+        # Exclude first paint, the DHCP toast and the Terminal animation
+        # from the stationary desktop and first datagram measurements.
+        wait(work, "[sched] tick=", 5, timeout=30)
+        initial = cpu.sample()
+        begin = time.monotonic()
         time.sleep(2)
+        idle = [round(y - x, 3) for x, y in zip(initial, cpu.sample())]
+        row.update(idle_cpu=sum(idle), idle_threads=idle, idle_wall=time.monotonic() - begin)
         print(
-            model, "idle vCPU seconds per 2 s:", round(cpu() - initial, 3), flush=True
+            model, "idle vCPU seconds per 2 s:", round(row["idle_cpu"], 3), flush=True
         )
         address = ("127.0.0.1", port)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
             udp.settimeout(4)
-            request = os.urandom(1200)
+            request = bytes(range(240)) * 5
             start = time.monotonic()
             udp.sendto(request, address)
             assert udp.recv(1500) == request
+            row["udp_seconds"] = time.monotonic() - start
             print(
                 model,
                 "UDP round trip ms",
-                round(1000 * (time.monotonic() - start), 2),
+                round(1000 * row["udp_seconds"], 2),
                 flush=True,
             )
-        data = os.urandom(4 << 20)
+            if opts.bursts:
+                # UDP is lossy. Record every missed datagram, and reject
+                # corruption, duplication or an unresponsive stack.
+                samples, received = [], set()
+                for j in range(opts.bursts):
+                    start = time.monotonic()
+                    batch = set(range(j * 8, j * 8 + 8))
+                    for seq in sorted(batch):
+                        udp.sendto(seq.to_bytes(4, "big") + request, address)
+                    while batch - received:
+                        remaining = start + .20 - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        udp.settimeout(remaining)
+                        try:
+                            packet = udp.recv(1500)
+                        except TimeoutError:
+                            break
+                        seq = int.from_bytes(packet[:4], "big")
+                        assert packet[4:] == request and seq < (j + 1) * 8 and seq not in received
+                        received.add(seq)
+                    samples.append(dict(replies=len(batch & received), seconds=time.monotonic() - start))
+                row.update(udp_batches=samples, udp_received=len(received), udp_sent=8 * opts.bursts)
+                print(model, "UDP replies", len(received), "/", 8 * opts.bursts, flush=True)
+                assert len(received) > 0
+        data = random.Random(710).randbytes(opts.transfer_mib << 20)
         with socket.create_connection(address, timeout=60) as tcp:
+            initial = cpu.sample()
             start = time.monotonic()
             sender = threading.Thread(target=tcp.sendall, args=(data,))
             sender.start()
@@ -546,16 +606,44 @@ def transfer(model):
                 reply.extend(part)
             sender.join(timeout=10)
             elapsed = time.monotonic() - start
+            assert not sender.is_alive()
             assert hashlib.sha256(reply).digest() == hashlib.sha256(data).digest()
+            busy = [round(y - x, 3) for x, y in zip(initial, cpu.sample())]
+            row.update(tcp_seconds=elapsed, tcp_mib=opts.transfer_mib,
+                       tcp_sha256=hashlib.sha256(reply).hexdigest(),
+                       tcp_mib_per_second=opts.transfer_mib / elapsed, tcp_cpu=sum(busy), tcp_threads=busy)
             print(
                 "PASS:",
                 model,
-                "4 MiB TCP each direction",
-                round(4 / elapsed, 3),
+                opts.transfer_mib, "MiB TCP each direction",
+                round(row["tcp_mib_per_second"], 3),
                 "MiB/s each way",
                 hashlib.sha256(reply).hexdigest(),
                 flush=True,
             )
+        vm.keys("meta_l-ret")
+        vm.enter("net list")
+        wait(work, "tx-drops=", timeout=8)
+        vm.enter("devices")
+        wait(work, "voryael> ", 3, timeout=8)
+        text = serial(vm)
+        counters = re.search(r" rx=(\d+) tx=(\d+) tx-drops=(\d+)", text)
+        assert counters and min(int(counters[1]), int(counters[2])) >= len(data), text[-1600:]
+        row.update(rx=int(counters[1]), tx=int(counters[2]), tx_drops=int(counters[3]))
+        notifications = re.search(r"queue notifications rx=(\d+) tx=(\d+)", text)
+        if notifications:
+            row.update(rx_notifications=int(notifications[1]), tx_notifications=int(notifications[2]))
+            assert "diagnostic echo active" in text
+            assert min(row["rx_notifications"], row["tx_notifications"]) > 0
+        irq = re.search(r"IRQs NVMe/xHCI=\d+ \d+ \d+ (\d+)", text)
+        row["irqs"] = int(irq[1]) if irq else None
+    row["serial"] = digest(work / "serial")
+    (work / "transfer.json").write_text(json.dumps(row, indent=2) + "\n")
+    if opts.require_bursts:
+        assert row["udp_received"] == row["udp_sent"], row
+        assert row["tx_drops"] == 0
+        assert row["irqs"] is not None
+        assert (row["irqs"] > 0) == (model not in ("e1000", "virtio-net-pci,vectors=0"))
 
 
 def web(model):
@@ -602,6 +690,9 @@ if __name__ == "__main__":
     )
     parser.add_argument("--installer", type=Path)
     parser.add_argument("--profiles", type=Path, metavar="ISO")
+    parser.add_argument("--bursts", type=int, default=0, help="UDP batches of eight before TCP")
+    parser.add_argument("--require-bursts", action="store_true", help="require every UDP reply in this controlled LAN")
+    parser.add_argument("--transfer-mib", type=int, default=4, help="TCP bytes per direction in MiB")
     for flag in (
         "tcg",
         "transfer",
@@ -613,6 +704,10 @@ if __name__ == "__main__":
     ):
         parser.add_argument("--" + flag, action="store_true")
     opts = parser.parse_args()
+    if opts.require_bursts and not (opts.transfer and opts.bursts):
+        parser.error("--require-bursts needs --transfer and --bursts")
+    if opts.transfer and (not opts.kernel or not 1 <= opts.transfer_mib <= 128 or not 0 <= opts.bursts <= 1024):
+        parser.error("--transfer needs --kernel, 1..128 MiB and 0..1024 bursts")
     if opts.packages:
         packages()
     elif opts.profiles:

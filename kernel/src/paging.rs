@@ -51,7 +51,8 @@ pub(crate) fn init_paging() {
 }
 
 /// A counted physical frame. Owners must retire all of their PTEs and DMA
-/// mappings before dropping their token. Sharing requires read-only aliases.
+/// mappings before dropping their token. Sharing a token requires read-only
+/// aliases. New window pages are initialized by their owner before publication.
 pub(crate) struct Frame(pool::Token);
 
 pub(crate) fn available() -> usize {
@@ -59,6 +60,11 @@ pub(crate) fn available() -> usize {
 }
 
 impl Frame {
+    /// An uninitialized single page for an unpublished private mapping.
+    pub(crate) fn private() -> Option<Self> {
+        POOL.take(crate::cpu::slot(), 0, usize::MAX, Extent::RESERVE).map(Self)
+    }
+
     pub fn allocate() -> Option<Self> {
         Self::below(usize::MAX)
     }
@@ -100,6 +106,29 @@ impl Drop for Frame {
     }
 }
 
+/// An exclusive, physically aligned power-of-two run. No allocation from
+/// the Rust heap is needed to issue or retire one. The owner initializes it
+/// before exposing memory to a device, another process or a typed reader.
+pub(crate) struct PageRun(pool::Token);
+
+impl PageRun {
+    pub(crate) fn take(bytes: usize, mask: usize, reserve: usize) -> Option<Self> {
+        if bytes == 0 || bytes > buddy::WIDTH * PAGE_SIZE { return None; }
+        let order = bytes.div_ceil(PAGE_SIZE).next_power_of_two().ilog2() as usize;
+        let ceiling = mask.checked_add(1).map_or(usize::MAX, |end| end / PAGE_SIZE);
+        POOL.take(crate::cpu::slot(), order, ceiling, reserve).map(Self)
+    }
+
+    pub(crate) fn physical(&self) -> usize { self.0.page * PAGE_SIZE }
+    pub(crate) fn pointer(&self) -> *mut u8 {
+        (crate::limine::hhdm_offset() as usize + self.physical()) as *mut u8
+    }
+}
+
+impl Drop for PageRun {
+    fn drop(&mut self) { POOL.release(&self.0); }
+}
+
 /// Exercise the real frame limit on explicit request, without allocating
 /// test metadata from that same pool. No other frame consumers run yet
 /// during boot; the shell invokes this between synchronous worker jobs.
@@ -124,27 +153,35 @@ pub(crate) fn check_exhaustion() -> bool {
 /// Exclusive, uninitialized physical extent. Not shareable or DMA-capable.
 /// The native window clears each page before publishing any user mapping.
 pub(crate) struct Extent {
-    token: pool::Token,
+    token: Option<pool::Token>,
 }
 
 impl Extent {
     const ORDER: usize = 4;
+    pub(crate) const RESERVE: usize = 1024;
     pub(crate) const PAGES: usize = 1 << Self::ORDER;
 
     pub(crate) fn acquire() -> Option<Self> {
         // Leave at least 4 MiB for new service roots and driver buffers.
-        let token = POOL.take(crate::cpu::slot(), Self::ORDER, usize::MAX, 1024);
-        if token.is_none() {
-            crate::diagnostics::trace::record(crate::diagnostics::trace::Event::Oom, Self::PAGES as u16);
-        }
-        token.map(|token| Self { token })
+        let token = POOL.take(crate::cpu::slot(), Self::ORDER, usize::MAX, Self::RESERVE)?;
+        Some(Self { token: Some(token) })
     }
 
-    pub(crate) fn physical(&self) -> u64 { (self.token.page * PAGE_SIZE) as u64 }
+    /// A sparse fault and a contiguous allocation obey the same reserve.
+    pub(crate) fn single() -> Option<PageRun> {
+        PageRun::take(PAGE_SIZE, usize::MAX, Self::RESERVE)
+    }
+
+    /// Demote without copying data or breaking any still-live mappings.
+    pub(crate) fn split(mut self) -> [Frame; Self::PAGES] {
+        POOL.split(self.token.take().unwrap()).map(Frame)
+    }
+
+    pub(crate) fn physical(&self) -> u64 { (self.token.as_ref().unwrap().page * PAGE_SIZE) as u64 }
 }
 
 impl Drop for Extent {
     fn drop(&mut self) {
-        POOL.release(&self.token);
+        if let Some(token) = &self.token { POOL.release(token); }
     }
 }

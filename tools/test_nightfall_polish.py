@@ -23,7 +23,7 @@ def run(iso):
             with subprocess.Popen([
                 "qemu-system-x86_64", "-m", "512", "-display", "none", "-nic", "none",
                 "-cdrom", str(iso), "-boot", "d", "-serial", f"file:{log}",
-                "-drive", f"file={disk},format=raw,if=ide,index=0",
+                "-global", "ide-hd.serial=VORYAEL-EXT4", "-drive", f"file={disk},format=raw,if=ide,index=0",
                 "-qmp", f"unix:{qmp},server=on,wait=off",
             ]) as vm:
                 try:
@@ -77,6 +77,7 @@ def run(iso):
                                 raise AssertionError(f"{value}: expected {expected!r} in {result!r}")
 
                             command("qmp_capabilities")
+                            keys("meta_l-ret")
                             if not second:
                                 shell("mkdir polish")
                                 shell("touch polish/note")

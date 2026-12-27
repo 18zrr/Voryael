@@ -1,4 +1,5 @@
 """Boot the v1 application ABI example and verify return to the desktop."""
+import argparse
 import subprocess
 import tempfile
 from pathlib import Path
@@ -10,24 +11,35 @@ from data_image import create_data_image
 
 
 def main():
+    args = argparse.ArgumentParser(description=__doc__)
+    args.add_argument("--kernel", type=Path)
+    args.add_argument("--evidence", type=Path)
+    options = args.parse_args()
     version, codename = metadata()
     with tempfile.TemporaryDirectory() as tmp:
-        work = Path(tmp)
-        kernel = work / "kernel.bin"
-        subprocess.run(["make", "-C", str(ROOT / "kernel"), "image-limine", f"LIMINE_IMAGE={kernel}",
-                        f"BUILD_DIR={work}/objects",
-                        "CARGO_BUILD_FLAGS=--locked --features native-run"], check=True)
+        work = options.evidence.resolve() if options.evidence else Path(tmp)
+        if options.evidence:
+            work.mkdir(parents=True, exist_ok=False)
+        kernel = options.kernel.resolve() if options.kernel else work / "kernel.bin"
+        if not options.kernel:
+            subprocess.run(["make", "-C", str(ROOT / "kernel"), "image-limine", f"LIMINE_IMAGE={kernel}",
+                            f"BUILD_DIR={work}/objects",
+                            "CARGO_BUILD_FLAGS=--locked --features native-run"], check=True)
+        def case(name):
+            folder = work / name
+            folder.mkdir()
+            return folder
         binary = work / "app"
         flags = ["cc", "-static", "-nostdlib", "-no-pie", "-ffreestanding", "-fno-stack-protector",
                  "-mno-red-zone", "-I", str(ROOT / "userland/include"), "-o", str(binary)]
         subprocess.run([*flags, str(ROOT / "userland/examples/system_info.c")], check=True)
-        run(work, [("app", binary)], [f"Voryael v{version} — {codename}", "[runelf] status=0"],
+        run(case("info"), [("app", binary)], [f"Voryael v{version} — {codename}", "[runelf] status=0"],
             entry="voryael-app", kernel=kernel)
         # An application's explicit abort must end that process, not the OS.
         src = work / "abort.c"
         src.write_text("void _start(void) { __builtin_trap(); }\n")
         subprocess.run([*flags, str(src)], check=True)
-        run(work, [("app", binary)], ["[runelf] user fault vector=6", "[runelf] status=262"],
+        run(case("abort"), [("app", binary)], ["[runelf] user fault vector=6", "[runelf] status=262"],
             entry="zenapp", kernel=kernel)
         # A refused allocation must not advance the program break. The
         # document grant permits a bounded copy, never a writable mapping.
@@ -64,13 +76,13 @@ void _start(void) {
         subprocess.run([*flags, str(src)], check=True)
         document = work / "abc"
         document.write_bytes(b"abc")
-        run(work, [("app", binary), ("doc", document)], ["[runelf] status=0"],
+        run(case("memory"), [("app", binary), ("doc", document)], ["[runelf] status=0"],
             entry="zenapp", mode="zenapp-document", kernel=kernel)
         disk = work / "qa.img"
         create_data_image(disk, 32)
         subprocess.run([*flags, ROOT / "tools/fixtures/async_read.c"], check=True)
-        run(work, [("app", binary)], ["[runelf] status=13"], entry="zenapp", kernel=kernel)
-        run(work, [("app", binary)], ["async read passed", "[runelf] status=0"],
+        run(case("denied"), [("app", binary)], ["[runelf] status=13"], entry="zenapp", kernel=kernel)
+        run(case("read"), [("app", binary)], ["async read passed", "[runelf] status=0"],
             entry="zenapp", mode="zenapp-profile", kernel=kernel, disk=disk, cpus=4)
         subprocess.run([*flags, ROOT / "userland/browser/port/libc-probe/tcp.c"], check=True)
         verify_tcp_descriptors(work, binary, kernel)

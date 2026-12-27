@@ -78,9 +78,12 @@ ISR_NOERR 47
 ISR_NOERR 80
 ISR_NOERR 81
 ISR_NOERR 82
+ISR_NOERR 83
 ISR_NOERR 240
 ISR_NOERR 241
 ISR_NOERR 242
+ISR_NOERR 243
+ISR_NOERR 244
 ISR_NOERR 255
 
 # Enter on Limine's AP stack; use the BSP root containing the guarded
@@ -130,14 +133,17 @@ isr_common:
     cld
     testb $3, 144(%rsp)
     jz .Lkernel_interrupt
-    # AC can be set at CPL3. Clear it without requiring CLAC on older
-    # hardware. The original user RFLAGS remain in the IRET frame.
+    # SYSCALL already exchanged GS and FMASK cleared AC. For hardware
+    # gates only clear AC when set by the interrupted user. RFLAGS starts
+    # at byte 152; AC is bit 18. Do not require CLAC on older CPUs.
+    cmpq $256, 120(%rsp)
+    je 1f
+    swapgs
+    testb $4, 154(%rsp)
+    jz 1f
     pushfq
     andq $-262145, (%rsp)
     popfq
-    cmpq $256, 120(%rsp)         # SYSCALL has already exchanged GS.
-    je 1f
-    swapgs
 1:  subq $832, %rsp
     mov %gs:40, %eax
     test %eax, %eax
@@ -147,16 +153,43 @@ isr_common:
     .irp off,512,520,528,536,544,552,560,568
     movq %rdx, \off(%rsp)
     .endr
+    test $4, %eax
+    jz .Lsave_sse
+    # cpu::xstate validated the standard 576:256 YMM_Hi128 layout and
+    # enabled exactly x87, SSE and AVX. Write every component, including
+    # initial state. The resulting image is also valid for XRSTOR on a
+    # different CPU after a broker stop, migration, clone or signal.
+    fxsave64 (%rsp)
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    vextractf128 $1, %ymm\n, 576+16*\n(%rsp)
+    .endr
+    movq $7, 512(%rsp)
+    vzeroall
+    jmp 3f
+.Lsave_sse:
     xsave64 (%rsp)
     jmp 3f
 2:  fxsave64 (%rsp)
-3:  fninit
-    ldmxcsr kernel_mxcsr(%rip)
+    # Reset the complete x87 environment, MXCSR and all low XMMs.
+    # The full caller image above remains untouched.
+3:  fxrstor64 kernel_clean_fx(%rip)
     mov %rsp, %rsi
     call rust_user_interrupt_handler
     mov %gs:40, %eax
     test %eax, %eax
     jz 4f
+    # A newly prepared context can have an empty XSTATE_BV. XRSTOR
+    # supplies architectural initial state for any absent components.
+    cmp $7, %eax
+    jne .Lrestore_xsave
+    cmpq $7, 512(%rsp)
+    jne .Lrestore_xsave
+    fxrstor64 (%rsp)
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    vinsertf128 $1, 576+16*\n(%rsp), %ymm\n, %ymm\n
+    .endr
+    jmp 5f
+.Lrestore_xsave:
     xor %edx, %edx
     xrstor64 (%rsp)
     jmp 5f
@@ -198,6 +231,35 @@ isr_restore:
     addq $16, %rsp
     iretq
 
+# Optional power registers may trap even after CPUID qualification.
+# Only the annotated instructions can return through power_msr_failed.
+.global power_read_msr, power_read_instruction
+.type power_read_msr, @function
+power_read_msr:
+    mov %edi, %ecx
+power_read_instruction:
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, (%rsi)
+    mov $1, %eax
+    ret
+
+.global power_write_request, power_write_instruction, power_msr_failed
+.type power_write_request, @function
+power_write_request:
+    mov $0x774, %ecx
+    mov %edi, %eax
+    mov %rdi, %rdx
+    shr $32, %rdx
+power_write_instruction:
+    wrmsr
+    mov $1, %eax
+    ret
+power_msr_failed:
+    xor %eax, %eax
+    ret
+
 # Cooperative context switch:
 #   rdi = *mut u64 where the outgoing stack pointer is stored
 #   rsi = incoming stack pointer
@@ -221,7 +283,12 @@ switch_context:
     ret
 
 .section .rodata
-.balign 4
+.balign 64
+.global kernel_clean_fx
+kernel_clean_fx:
+    .word 0x037f
+    .zero 22
 .global kernel_mxcsr
 kernel_mxcsr: .long 0x1f80
+    .zero 804
 .section .note.GNU-stack,"",@progbits

@@ -7,7 +7,9 @@ pub(super) const WIDTH: usize = 1 << ORDER;
 pub(super) struct Zone {
     base: usize,
     tree: [u8; 2 * WIDTH],
-    references: [u8; WIDTH],
+    // Sharing a read-only executable or a COW image must not stop at the
+    // 255th process. Overflow is still a fallible, checked operation.
+    references: [u16; WIDTH],
 }
 
 impl Zone {
@@ -47,7 +49,7 @@ impl<'a> Buddy<'a> {
 
     pub(super) fn capacity(&self) -> usize { self.zones.len() }
 
-    pub(super) fn refs(&mut self, zone: usize, page: usize) -> &mut u8 {
+    pub(super) fn refs(&mut self, zone: usize, page: usize) -> &mut u16 {
         let zone = &mut self.zones[zone];
         &mut zone.references[page - zone.base]
     }
@@ -97,6 +99,24 @@ impl<'a> Buddy<'a> {
         zone.set(node, order, 0);
         self.free -= 1 << order;
         Some((index, page))
+    }
+
+    /// Break an exclusively allocated compound block into allocated leaves.
+    /// Taking a whole block hid its children without updating them. Clear
+    /// every level first so releasing one leaf can never expose its siblings.
+    /// No pages change hands and neither free count nor cursors move.
+    pub(super) fn split(&mut self, index: usize, page: usize, order: usize) {
+        let zone = &mut self.zones[index];
+        let offset = page - zone.base;
+        let count = 1 << order;
+        assert!(order > 0 && offset.is_multiple_of(count));
+        assert_eq!(zone.tree[(WIDTH + offset) >> order], 0);
+        assert_eq!(zone.references[offset], 1);
+        for level in 0..order {
+            let first = (WIDTH + offset) >> level;
+            zone.tree[first..first + (count >> level)].fill(0);
+        }
+        zone.references[offset..offset + count].fill(1);
     }
 
     /// Caller supplies the unique token, base and order from `take`.

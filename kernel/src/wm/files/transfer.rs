@@ -1,15 +1,17 @@
-//! Copy or move marked entries between folders. Each completed operation is
-//! one FS transaction. Stop at the first error and retain the remaining items.
+//! Copy or move marked entries between folders. Stop at the first error
+//! and retain the remaining items.
 use super::*;
 use alloc::collections::VecDeque;
+use voryael_storage::vfs::FileIdentity;
 
 pub(super) struct Transfer {
     cut: bool,
-    pending: VecDeque<(String, u32)>,
+    pending: VecDeque<(String, FileIdentity)>,
 }
 pub(super) struct Job {
-    remaining: VecDeque<(String, u32)>,
+    done: usize,
     destination: String,
+    directory: FileIdentity,
     next: u64,
 }
 
@@ -37,13 +39,16 @@ impl Files {
         };
         let result = volume(|fs| {
             let mut pending = VecDeque::new();
+            pending
+                .try_reserve_exact(names.len())
+                .map_err(|_| FsError::IoError)?;
             for name in names {
                 let path = format!("{}/{}", self.tab.dir, name);
                 let id = fs.resolve(&path)?;
                 if !cut && fs.stat(id)?.1 {
                     return Err(FsError::InvalidPath);
                 }
-                pending.push_back((path, id));
+                pending.push_back((path, fs.identity(id)?));
             }
             Ok(pending)
         });
@@ -64,19 +69,30 @@ impl Files {
     }
 
     pub(super) fn paste_selection(&mut self) {
-        let Some(transfer) = &self.transfer else {
+        if self.transfer.is_none() {
             self.status = "No entries on the file clipboard".into();
+            return;
+        }
+        let Ok(directory) = volume(|fs| {
+            let id = fs.resolve(&self.tab.dir)?;
+            if !fs.stat(id)?.1 {
+                return Err(FsError::InvalidPath);
+            }
+            fs.identity(id)
+        }) else {
+            self.status = "Destination unavailable".into();
             return;
         };
         self.job = Some(Job {
-            remaining: transfer.pending.clone(),
+            done: 0,
             destination: self.tab.dir.clone(),
+            directory,
             next: 0,
         });
         self.step_transfer(timer::ticks(), false);
     }
 
-    /// One filesystem transaction per step. Keep source identity checks on
+    /// One file per step. Keep source identity checks on
     /// every item; cancellation and errors leave only unfinished entries queued.
     pub(in crate::wm) fn step_transfer(&mut self, now: u64, cancel: bool) {
         let Some(job) = self.job.as_mut() else { return };
@@ -88,51 +104,43 @@ impl Files {
             return;
         };
         let total = transfer.pending.len();
-        let mut error =
-            cancel.then(|| format!("Stopped after {} of {total}", total - job.remaining.len()));
-        if let Some((path, expected)) = job.remaining.front().filter(|_| !cancel) {
+        let mut error = cancel.then(|| format!("Stopped after {} of {total}", job.done));
+        if let Some((path, expected)) = transfer.pending.get(job.done).filter(|_| !cancel) {
             let result = volume(|fs| {
+                let dir = fs.resolve(&job.destination)?;
+                if fs.identity(dir)? != job.directory {
+                    return Err(FsError::FileNotFound);
+                }
                 let id = fs.resolve(path)?;
-                if id != *expected {
+                if fs.identity(id)? != *expected {
                     return Err(FsError::FileNotFound);
                 }
                 if transfer.cut {
                     return fs.move_into(path, &job.destination);
                 }
-                if fs.stat(id)?.0 > 256 * 1024 {
-                    return Err(FsError::DiskFull);
-                }
-                let data = fs.contents(id)?;
                 let name = path.rsplit('/').next().ok_or(FsError::InvalidPath)?;
-                fs.create_with_data(&format!("{}/{}", job.destination, name), &data)?;
-                Ok(())
+                fs.copy_file(id, &format!("{}/{}", job.destination, name))
             });
             if let Err(e) = result {
-                error = Some(format!(
-                    "{} of {total} done; {path}: {e}",
-                    total - job.remaining.len()
-                ));
+                error = Some(format!("{} of {total} done; {path}: {e}", job.done));
             } else {
-                job.remaining.pop_front();
+                job.done += 1;
             }
         }
         invalidate();
-        if error.is_none() && !job.remaining.is_empty() {
+        if error.is_none() && job.done < total {
             job.next = now + 5;
-            self.status = format!(
-                "{} of {total} transferred   /   Esc to stop",
-                total - job.remaining.len()
-            );
+            self.status = format!("{} of {total} transferred   /   Esc to stop", job.done);
             return;
         }
-        let remaining = self.job.take().unwrap().remaining;
+        let done = self.job.take().unwrap().done;
         let mut transfer = self.transfer.take().unwrap();
         self.tab.query.clear();
         self.refresh();
         self.status = error.unwrap_or_else(|| format!("{total} entries transferred"));
         crate::notifications::post("Explorer", &self.status);
-        if !remaining.is_empty() {
-            transfer.pending = remaining;
+        if done < total {
+            transfer.pending.drain(..done);
             self.transfer = Some(transfer);
         } else if !transfer.cut {
             self.transfer = Some(transfer);
@@ -141,6 +149,6 @@ impl Files {
 
     pub(super) fn progress(&self) -> Option<(usize, usize)> {
         let total = self.transfer.as_ref()?.pending.len();
-        Some((total - self.job.as_ref()?.remaining.len(), total))
+        Some((self.job.as_ref()?.done, total))
     }
 }

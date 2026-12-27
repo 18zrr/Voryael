@@ -66,8 +66,10 @@ struct Idtr {
 
 /// Boot IDT, immutable after publication. APs load private copies.
 pub static mut IDT: [IdtEntry; 256] = [IdtEntry::new(0, 0, 0); 256];
-static mut AP_IDTS: [[IdtEntry; 256]; crate::cpu::LIMIT - 1] =
-    [[IdtEntry::new(0, 0, 0); 256]; crate::cpu::LIMIT - 1];
+type PrivateIdt = crate::sync::SpinLock<Option<crate::paging::PageRun>>;
+static AP_IDTS: [PrivateIdt; crate::cpu::LIMIT - 1] =
+    [const { PrivateIdt::new(None) }; crate::cpu::LIMIT - 1];
+const _: () = assert!(size_of::<[IdtEntry; 256]>() == crate::paging::PAGE_SIZE);
 
 extern "C" {
     fn isr0();
@@ -122,8 +124,11 @@ extern "C" {
     fn isr80();
     fn isr81();
     fn isr82();
+    fn isr83();
     fn isr241();
     fn isr242();
+    fn isr243();
+    fn isr244();
     fn isr255();
 }
 
@@ -159,7 +164,8 @@ pub fn init() {
             IDT[8].ist_flags |= 1; // private emergency stack in this CPU's TSS
         }
         for (vector, handler) in [(240, isr240 as unsafe extern "C" fn()), (241, isr241),
-                                   (242, isr242), (255, isr255), (80,isr80), (81,isr81), (82,isr82)] {
+                                   (242, isr242), (243, isr243), (244, isr244), (255, isr255),
+                                   (80,isr80), (81,isr81), (82,isr82), (83,isr83)] {
             IDT[vector] = IdtEntry::new(handler as usize as u64, selector, GATE_FLAGS);
         }
         load_idt(0);
@@ -170,17 +176,34 @@ pub fn init() {
     diagnostics::debug("IDT and PIC initialized");
 }
 
-/// Load after installing this core's GDT, before enabling interrupts. Each
-/// AP owns a unique index and copies the published boot table exactly once.
-pub(crate) unsafe fn load_idt(index: usize) {
-    let mut base = core::ptr::addr_of!(IDT);
-    if index != 0 {
-        let dst = core::ptr::addr_of_mut!(AP_IDTS[index - 1]);
-        dst.copy_from_nonoverlapping(base, 1);
-        base = dst;
+/// BSP only, after boot IDT initialization and before releasing this AP.
+/// The supervisor direct map is present in every root. Retain ownership
+/// for the lifetime of the CPU, including while it runs userspace.
+pub(crate) fn prepare_idt(index: usize) -> bool {
+    let Some(page) = crate::paging::PageRun::take(
+        crate::paging::PAGE_SIZE, usize::MAX, crate::allocator::RESERVE,
+    ) else { return false };
+    let mut slot = AP_IDTS[index - 1].lock();
+    assert!(slot.is_none());
+    // SAFETY: the boot table is immutable by this stage. The freshly
+    // allocated, page-aligned run is exclusive and holds exactly one IDT.
+    unsafe {
+        let dst = page.pointer().cast::<[IdtEntry; 256]>();
+        dst.copy_from_nonoverlapping(core::ptr::addr_of!(IDT), 1);
     }
+    *slot = Some(page);
+    true
+}
+
+/// Load after installing this core's GDT, before enabling interrupts.
+pub(crate) unsafe fn load_idt(index: usize) {
+    let base = if index == 0 {
+        core::ptr::addr_of!(IDT) as u64
+    } else {
+        AP_IDTS[index - 1].lock().as_ref().expect("unprepared AP IDT").pointer() as u64
+    };
     let idtr = Idtr { limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
-                      base: base as u64 };
+                      base };
     core::arch::asm!("lidt [{}]", in(reg) &idtr, options(nostack));
 }
 
@@ -232,17 +255,26 @@ where
 #[no_mangle]
 pub extern "C" fn rust_interrupt_handler(frame: &mut InterruptFrame) {
     crate::crash::stop_if_fatal();
-    if frame.vector >= 32 { diagnostics::trace::count(diagnostics::trace::Counter::Irq); }
+    if frame.vector >= 32 {
+        crate::smp::idle::wake(frame.vector);
+        diagnostics::trace::count(diagnostics::trace::Counter::Irq);
+    }
     match frame.vector {
+        13 => {
+            if !crate::smp::frequency::recover(frame) { crate::crash::exception(frame); }
+        }
         14 => page_fault(frame),
         0..=31 => crate::crash::exception(frame),
         32 => timer::tick(),
         33 => keyboard::irq(),
         44 => crate::mouse::irq(),
-        240..=242 => crate::smp::irq(frame.vector),
-        80..=82 => {
-            DEVICE_IRQS[(frame.vector-80) as usize].fetch_add(1,core::sync::atomic::Ordering::Relaxed);
+        240..=244 => crate::smp::irq(frame.vector),
+        80..=83 => {
+            let index = (frame.vector - 80) as usize;
+            DEVICE_IRQS[index].fetch_add(1, core::sync::atomic::Ordering::Release);
+            if frame.vector == 83 { crate::net::notify(); }
             crate::smp::device_eoi();
+            crate::pci::device::notify(index);
         }
         255 => {} // APIC spurious interrupts have no EOI.
         _ => {}
@@ -271,8 +303,8 @@ pub(crate) fn eoi(vector: u64) {
     }
 }
 
-pub(crate) static DEVICE_IRQS:[core::sync::atomic::AtomicUsize;3]=
-    [const {core::sync::atomic::AtomicUsize::new(0)};3];
+pub(crate) static DEVICE_IRQS:[core::sync::atomic::AtomicUsize;4]=
+    [const {core::sync::atomic::AtomicUsize::new(0)};4];
 
 /// Hardware pushes the user stack and SS after RFLAGS on a privilege change.
 #[derive(Clone, Copy, Default)]
@@ -288,7 +320,6 @@ pub extern "C" fn rust_user_interrupt_handler(frame: &mut UserFrame, _fx: &mut c
     crate::crash::stop_if_fatal();
     use diagnostics::trace::{count, record, Counter, Event};
     match frame.regs.vector {
-        256 => count(Counter::Syscall),
         32 | 242 => count(Counter::Irq),
         v @ 0..=31 => {
             count(Counter::Fault);

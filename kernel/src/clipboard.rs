@@ -1,16 +1,24 @@
 //! Session-local text clipboard shared by the editor and shell.
 use crate::sync::SpinLock;
-use alloc::string::String;
+use arrayvec::ArrayString;
+use zeroize::Zeroize;
 
-static TEXT: SpinLock<String> = SpinLock::new(String::new());
+pub(crate) const LIMIT: usize = 4096;
+static TEXT: SpinLock<ArrayString<LIMIT>> = SpinLock::new(ArrayString::new_const());
 
-/// Both producers are bounded ASCII text fields (4 KiB or less).
+/// Producers use the editor's ASCII/LF repertoire. Cursor offsets in
+/// the shell and editor are byte offsets, including after a paste.
 pub(crate) fn set(text: &str) {
+    if text.len() > LIMIT || !text.bytes().all(|b| matches!(b, b'\n' | 32..=126)) {
+        return;
+    }
     let mut current = TEXT.lock();
-    current.clear();
+    current.zeroize();
     current.push_str(text);
 }
 
-pub(crate) fn text() -> String {
-    TEXT.lock().clone()
+/// Copy into an already reserved destination. Do not call UI or I/O
+/// callbacks while borrowing the clipboard.
+pub(crate) fn read<R>(copy: impl FnOnce(&str) -> R) -> R {
+    copy(&TEXT.lock())
 }

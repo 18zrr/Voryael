@@ -1,4 +1,4 @@
-"""Interrupt an installed Browser request on a dual-NAT QEMU/KVM snapshot.
+"""Interrupt an installed Browser request on a dual-NAT QEMU snapshot.
 
 Two independent NAT networks expose the same loopback HTTP endpoint.
 Check both the rendered pages and the request paths on the two virtual
@@ -49,6 +49,7 @@ def navigate(vm, work, server):
     vm.enter("alice")
     vm.enter(FIRST_PASSWORD)
     wait(work, "voryael> ")
+    vm.keys("meta_l-ret")
     wait(work, "DHCP lease acquired", 2, timeout=15)
     vm.enter("net list")
     vm.launch("browser")
@@ -65,9 +66,11 @@ def navigate(vm, work, server):
     page("again", (126, 65, 83))
 
 
-def verify(disk, work):
+def verify(disk, work, tcg=False):
+    if not disk.is_file() or disk.is_symlink() or "," in str(disk):
+        raise ValueError("use a regular, stopped QA image")
     work.mkdir(parents=True)
-    args = ["-m", "2048", "-snapshot", "-accel", "kvm", "-cpu", "host"]
+    args = ["-m", "2048", "-snapshot", "-accel", "tcg" if tcg else "kvm", "-cpu", "max" if tcg else "host"]
     captures = {}
     for i, model in enumerate(["e1000e", "virtio-net-pci"]):
         captures[model] = work / (model + ".pcap")
@@ -121,5 +124,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("disk", type=Path)
     parser.add_argument("work", type=Path)
+    parser.add_argument("--tcg", action="store_true")
     opts = parser.parse_args()
-    verify(opts.disk, opts.work)
+    verify(opts.disk, opts.work, opts.tcg)

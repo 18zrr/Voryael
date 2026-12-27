@@ -128,6 +128,7 @@ mb2_valid:    .long 0
 .global limine_hhdm_request
 .global limine_kernel_address_request
 .global limine_executable_cmdline_request
+.global limine_entropy_request
 .global limine_module_request
 .global limine_mp_request
 limine_mp_request: .quad 0,0,0,0,0,0,0
@@ -139,6 +140,7 @@ limine_memmap_request:      .quad 0,0,0,0,0,0
 limine_hhdm_request:        .quad 0,0,0,0,0,0
 limine_kernel_address_request: .quad 0,0,0,0,0,0
 limine_executable_cmdline_request: .quad 0,0,0,0,0,0
+limine_entropy_request: .quad 0,0,0,0,0,0,0
 .balign 2
 .global limine_cs
 limine_cs: .word 0x18
@@ -179,6 +181,9 @@ pd:
 
 .section .bss.boot_stack,"aw",@nobits
 .balign 4096
+.global boot_stack_guard
+boot_stack_guard:
+    .skip 4096
     .skip 512 * 1024
 boot_stack_top:
 

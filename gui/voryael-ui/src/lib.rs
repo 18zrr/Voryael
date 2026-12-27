@@ -14,6 +14,7 @@ pub mod dock;
 pub mod motion;
 pub mod paint;
 pub mod search;
+pub mod scene;
 
 use alloc::string::{String, ToString};
 use alloc::vec;

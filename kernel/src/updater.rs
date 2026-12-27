@@ -1,12 +1,12 @@
 //! Owner-only desired-set transactions. The two independent receipt sectors
-//! select a signed bank on the system root (legacy images use raw banks).
+//! select a signed bank on the system root.
 use crate::{block as ata, rtc, setup, sync::SpinLock};
 use alloc::{
     format,
     string::{String, ToString},
     vec::Vec,
 };
-use voryael_fs::{
+use voryael_storage::{
     vfs::{FileSystem, VfsFile},
     FsError,
 };
@@ -140,15 +140,17 @@ static UI: SpinLock<Ui> = SpinLock::new(Ui {
 });
 
 fn commits() -> Result<[(u32, Option<[u8; 512]>); 2]> {
-    let mut records = [(HEADER, None), (OTHER_HEADER, None)];
-    for (lba, record) in &mut records {
-        let mut h = [0; 512];
-        ata::read_sector(*lba, &mut h)?;
+    let lbas = [HEADER, OTHER_HEADER];
+    let mut sectors = [[0; 512]; 2];
+    ata::read_at(&lbas, &mut sectors)?;
+    Ok(core::array::from_fn(|i| {
+        let h = sectors[i];
         if &h[..8] == MAGIC && h[8] <= 1 && hash(&h[..480]) == h[480..] {
-            *record = Some(h);
+            (lbas[i], Some(h))
+        } else {
+            (lbas[i], None)
         }
-    }
-    Ok(records)
+    }))
 }
 fn current() -> Result<(u32, [u8; 512])> {
     commits()?
@@ -185,31 +187,29 @@ fn select(h: &mut [u8; 512], mask: u32) {
 fn system_disabled(h:&[u8;512])->u32{
     u32::from_le_bytes(h[92..96].try_into().unwrap())
 }
-pub(crate) fn system_enabled(index:usize)->Result<bool>{
-    Ok(system_disabled(&header()?) & (1<<index)==0)
-}
-#[cfg(not(feature="ext4-qualification"))]
-fn bank(h: &[u8; 512]) -> u32 {
-    HEADER + 1 + u32::from(h[8]) * BANK
+/// Receipt selection for one synchronous pipeline construction. The BSP
+/// serializes commits with job creation. Never retain this across commands.
+#[derive(Default)]
+pub(crate) struct SystemApps(Option<u32>);
+
+impl SystemApps {
+    /// Read both receipts on the first bundled stage. A signed-only job
+    /// uses the mounted package view and needs no bundled-app receipt.
+    pub(crate) fn enabled(&mut self, index: usize) -> Result<bool> {
+        let disabled = match self.0 {
+            Some(mask) => mask,
+            None => *self.0.insert(system_disabled(&header()?)),
+        };
+        Ok(disabled & (1 << index) == 0)
+    }
 }
 fn contents(h: &[u8; 512]) -> Result<Vec<u8>> {
     let size = u32::from_le_bytes(h[32..36].try_into().unwrap()) as usize;
     if size == 0 || size > MAX_PACK {
         return Err("Invalid bank length");
     }
-    #[cfg(feature="ext4-qualification")]
     let bytes=crate::fs::system(|root|root.package(h[8],size))
         .map_err(|_|"Cannot read ext4 package bank")?;
-    #[cfg(not(feature="ext4-qualification"))]
-    let bytes = {
-        let mut bytes = Vec::with_capacity(size);
-        for i in 0..size.div_ceil(512) {
-            let mut sector = [0; 512];
-            ata::read_sector(bank(h) + i as u32, &mut sector)?;
-            bytes.extend_from_slice(&sector[..(size - bytes.len()).min(512)]);
-        }
-        bytes
-    };
     if hash(&bytes) != h[36..68] {
         return Err("Bank readback failed");
     }
@@ -282,19 +282,11 @@ pub(crate) fn poll() {
     let Some(mut job) = ui.job.take() else { return };
     let mut step = || -> Result<()> {
         let end = (job.written + 8192).min(job.data.len());
-        #[cfg(feature="ext4-qualification")]
         {
             if header()?!=job.review.base {return Err("Active set changed");}
             crate::fs::system(|root|root.stage(job.review.next[8],job.written,&job.data[job.written..end]))
                 .map_err(|_|"Cannot stage ext4 package bank")?;
             job.written=end;
-        }
-        #[cfg(not(feature="ext4-qualification"))]
-        for chunk in job.data[job.written..end].chunks(512) {
-            let mut sector = [0; 512];
-            sector[..chunk.len()].copy_from_slice(chunk);
-            ata::write_sector(bank(&job.review.next) + (job.written / 512) as u32, &sector)?;
-            job.written += chunk.len();
         }
         Ok(())
     };
@@ -540,16 +532,16 @@ fn profile_bundle(path: &str) -> Result<Vec<u8>> {
     crate::fs::at(path, false, |fs, path| {
         let f = fs.open(path)?;
         if f.is_directory || f.size > MAX_PACK as u64 {
-            return Err(voryael_fs::FsError::InvalidPath);
+            return Err(voryael_storage::FsError::InvalidPath);
         }
         fs.read(&f)
     })
     .map_err(|_| "Cannot read selected update.vup")
 }
 fn auto_enabled() -> bool {
-    crate::fs::at("/.update-auto", false, |fs, path| {
-        let f = fs.open(path)?;
-        Ok(f.size == 11 && !f.is_directory && fs.read(&f)? == b"VUP-CHECK-1")
+    crate::fs::volume(|fs| {
+        let id = fs.resolve_unique("/.update-auto")?;
+        Ok(fs.stat(id)? == (11, false) && fs.contents(id)? == b"VUP-CHECK-1")
     })
     .unwrap_or(false)
 }

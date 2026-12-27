@@ -8,7 +8,12 @@ pub(super) struct Member<'a> {
 /// Look up a slash-prefixed short ustar name. Never follow links or interpret
 /// archive members as commands or host paths.
 pub(super) fn find<'a>(tar: &'a [u8], path: &str) -> Option<Member<'a>> {
-    let path = path.strip_prefix('/')?.as_bytes();
+    named(tar, path.strip_prefix('/')?)
+}
+
+/// Look up a bundled tool whose name was already checked by the launcher.
+pub(super) fn named<'a>(tar: &'a [u8], name: &str) -> Option<Member<'a>> {
+    let path = name.as_bytes();
     let mut offset = 0usize;
     loop {
         let start = offset.checked_add(512)?;

@@ -1,15 +1,15 @@
 # Voryael Wiki
 
-Current development identity is **Voryael v0.7.0 — Pulsar**.
+Current development identity is **Voryael v0.7.1 — Pulsar**.
 
-Published release: **[Voryael v0.6.0 — Eclipse](https://github.com/18zrr/Voryael/releases/tag/v0.6.0)** (previous: ZenithOS v0.5.0 — Nebula). Release identity is derived
+Published release: **[Voryael v0.7.1 — Pulsar](https://github.com/18zrr/Voryael/releases/tag/v0.7.1)** (previous: [Voryael v0.7.0 — Pulsar](https://github.com/18zrr/Voryael/releases/tag/v0.7.0); earlier: Voryael v0.6.0 — Eclipse). Release identity is derived
 from the workspace manifest and `release-codenames.txt`. See
 [release identity](Release-Identity.md) for naming and artifact conventions.
 
 Welcome to the Voryael developer wiki. Voryael is an independent x86_64
 operating system written primarily in Rust, with assembly for the boot path.
-It uses a custom monolithic kernel, its own filesystem, and its own graphical
-environment.
+It uses a custom monolithic kernel, native ext4/JBD2 storage and its own
+graphical environment.
 
 ## Project status
 
@@ -32,7 +32,7 @@ for changes since Aurora.
 - [Drivers](Drivers.md) — PCI, ATA, ACPI, Ethernet, USB, NVIDIA probing.
 - [Network guide](../wifi.md) — virtual Ethernet, experimental Intel Wi-Fi,
   profile transfer, diagnostics and measured results.
-- [Filesystems](Filesystems.md) — Voryael FS, FAT32, NTFS, ext4, VFS.
+- [Filesystems](Filesystems.md) — ext4/JBD2, Live persistence, FAT32, NTFS, VFS.
 - [Graphics](Graphics.md) — framebuffer desktop and consoles.
 - [Display Settings](Display-Settings.md) — live VM resolution, presets and refresh limits.
 - [Userland](Userland.md) — application libraries and host harnesses.
@@ -62,7 +62,7 @@ Boot paths: PVH direct load (text), Limine BIOS image, Limine UEFI image, bootab
 boot/           Limine bootloader configurations
 kernel/         Rust kernel + x86_64 assembly + linker scripts
 drivers/        Driver framework, HID and networking libraries
-filesystem/voryael-fs/  Voryael FS v5, FAT32, NTFS, ext4, VFS
+filesystem/storage/     ext4/JBD2, FAT32, NTFS, VFS
 gui/voryael-ui/  Voryael UI Surface/theme model
 userland/       Native applications, Browser, SDK, libraries and host binaries
 tools/          Image builders and filesystem image generators

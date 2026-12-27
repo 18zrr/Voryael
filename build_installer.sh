@@ -12,7 +12,7 @@ doc=${LIMINE_DOC_DIR:-$limine/../doc/limine}
 python3 tools/test_stylo_port.py --iso-browser "$@"
 browser=$(python3 tools/test_stylo_port.py --bundle-path)
 make -C kernel image-limine "BUILD_DIR=$stage/objects" "LIMINE_IMAGE=$stage/system.bin" \
-    'CARGO_BUILD_FLAGS=--locked --features installed-system,ext4-qualification'
+    'CARGO_BUILD_FLAGS=--locked --features installed-system'
 
 # Leave the system and profile slots blank. Setup formats them with fresh
 # ext4 UUIDs and journals only after the user confirms the target disk.
@@ -34,6 +34,8 @@ cat >"$stage/installed.conf" <<'MENU'
 timeout: 2
 /Voryael
     protocol: limine
+    kaslr: yes
+    randomise_hhdm_base: yes
     kernel_path: boot():/system.bin
     cmdline: installed browser-app zenapp-document ax211-fw disk=ata
     module_path: boot():/browser.elf
@@ -43,6 +45,8 @@ timeout: 2
     resolution: 1024x768x32
 /Voryael (safe graphics)
     protocol: limine
+    kaslr: yes
+    randomise_hhdm_base: yes
     kernel_path: boot():/system.bin
     cmdline: installed safe browser-app zenapp-document ax211-fw disk=ata
     module_path: boot():/browser.elf
@@ -63,6 +67,7 @@ mcopy -i "$stage/esp" boot/firmware/iwlwifi-so-a0-gf-a0.pnvm ::ax211.pnvm
 mcopy -i "$stage/esp" boot/firmware/LICENCE.iwlwifi_firmware ::iwl-license.txt
 mcopy -i "$stage/esp" LICENSES/anyOS-MIT.txt ::anyos-mit.txt
 mcopy -i "$stage/esp" LICENSES/Noctalia-MIT.txt ::noctalia.txt
+mcopy -i "$stage/esp" LICENSES/wallpapers.txt ::
 mcopy -i "$stage/esp" LICENSES/RustOS.md ::rustos.txt
 mcopy -i "$stage/esp" LICENSES/GPL-3.0.txt LICENSES/RustOS-GPL-2.0.txt ::
 mcopy -i "$stage/esp" LICENSES/chromium-oobe.txt installer/slint/COPYING installer/slint/assets/fonts/LICENSE.liberation ::
@@ -76,11 +81,13 @@ sfdisk --verify "$stage/disk.img"
 python3 -c 'from pathlib import Path; import sys; from tools.system_update import provision_template; provision_template(Path(sys.argv[1]))' "$stage/disk.img"
 export VORYAEL_INSTALL_SHA256=$(sha256sum "$stage/disk.img" | cut -d' ' -f1)
 make -C kernel image-limine "BUILD_DIR=$stage/objects" "LIMINE_IMAGE=$stage/kernel.bin" \
-    'CARGO_BUILD_FLAGS=--locked --features installer-media,ext4-qualification'
+    'CARGO_BUILD_FLAGS=--locked --features installer-media'
 cat >"$stage/limine.conf" <<'MENU'
 timeout: 0
 /Voryael Installer
     protocol: limine
+    kaslr: yes
+    randomise_hhdm_base: yes
     kernel_path: boot():/kernel.bin
     cmdline: installer ax211-fw
     module_path: boot():/disk.img
@@ -89,6 +96,8 @@ timeout: 0
     resolution: 1280x720x32
 /Voryael Installer (safe graphics)
     protocol: limine
+    kaslr: yes
+    randomise_hhdm_base: yes
     kernel_path: boot():/kernel.bin
     cmdline: installer safe ax211-fw
     module_path: boot():/disk.img
@@ -97,6 +106,8 @@ timeout: 0
     resolution: 800x600x32
 /Read-only diagnostics
     protocol: limine
+    kaslr: yes
+    randomise_hhdm_base: yes
     kernel_path: boot():/kernel.bin
     cmdline: installer diagnostics
     resolution: 800x600x32
@@ -107,6 +118,7 @@ python3 tools/make_iso.py "$stage/$output" "limine.conf=$stage/limine.conf" \
     "rustos.txt=LICENSES/RustOS.md" \
     "chromium-oobe.txt=LICENSES/chromium-oobe.txt" \
     "noctalia.txt=LICENSES/Noctalia-MIT.txt" \
+    "wallpapers.txt=LICENSES/wallpapers.txt" \
     "kernel.bin=$stage/kernel.bin" "disk.img=$stage/disk.img" "accounts.zip=$stage/accounts.zip" \
     "ax211.ucode=boot/firmware/iwlwifi-so-a0-gf-a0-89.ucode" "ax211.pnvm=boot/firmware/iwlwifi-so-a0-gf-a0.pnvm" \
     "iwl-license.txt=boot/firmware/LICENCE.iwlwifi_firmware" "anyos-mit.txt=LICENSES/anyOS-MIT.txt" \

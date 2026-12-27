@@ -1,4 +1,4 @@
-"""Install a staged ISO and its aliases, preserving earlier development builds."""
+"""Install a staged ISO and its aliases, replacing development builds in place."""
 from contextlib import ExitStack
 import fcntl
 import hashlib
@@ -46,12 +46,6 @@ def archive(source, destination):
                     continue
                 if published and path.name != "voryael.iso":
                     raise FileExistsError(f"Protected release: {path}")
-                backup = path.with_name(f"{path.stem}-{previous[:16]}.iso")
-                if not backup.exists():
-                    with path.open("rb") as src, backup.open("xb") as dst:
-                        shutil.copyfileobj(src, dst)
-                if digest(backup) != previous:
-                    raise OSError(f"Could not preserve {path}")
             stage = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=path.parent)))
             copy = stage / path.name
             shutil.copyfile(source, copy)

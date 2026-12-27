@@ -1,6 +1,6 @@
 # Voryael Kernel
 
-**Voryael v0.7.0 — Pulsar** is an x86_64 `no_std` monolithic kernel.
+**Voryael v0.7.1 — Pulsar** is an x86_64 `no_std` monolithic kernel.
 Rust owns subsystem policy. The assembly in `src/arch/x86_64/` provides
 boot, interrupts, context switching and privilege transitions. Drivers are
 linked into the image. See the [source map](../docs/wiki/Kernel.md) and

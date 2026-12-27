@@ -1,6 +1,7 @@
 """Pulsar installed desktop gates on a snapshot of test_installer's fixture."""
 import argparse
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import re
@@ -10,7 +11,7 @@ import time
 import system_update
 from qemu_cpu import CpuTime
 
-from test_desktop_polish import boot
+from test_desktop_polish import boot, installed_drive
 from test_graphics_stage import head, serial
 from test_installer import wait
 import test_installer
@@ -53,15 +54,25 @@ def install(iso, work, uefi, disk_bytes=SIZE):
 
 
 @contextmanager
-def desktop(disk, work, extra=(), snapshot=True, nic="none"):
+def desktop(disk, work, extra=(), snapshot=True, nic="none", *, cpus=None,
+            nvme=False, kvm=False, terminal=True):
     work.mkdir(parents=True, exist_ok=True)
-    args = ["-m", "1024", "-cpu", "max", *(["-snapshot"] if snapshot else []), "-drive",
-            f"file={disk},id=dest,format=raw,if=none", "-device",
-            "ide-hd,drive=dest,bus=ide.0,unit=0,serial=target01", *extra]
+    if not disk.is_file() or disk.is_symlink() or "," in str(disk):
+        raise ValueError("use a regular, stopped QA image")
+    drive = installed_drive(disk, True) if nvme else [
+        "-drive", f"file={disk},id=dest,format=raw,if=none", "-device",
+        "ide-hd,drive=dest,bus=ide.0,unit=0,serial=target01"]
+    cpu = ["-accel", "kvm", "-cpu", "host"] if kvm else ["-cpu", "max"]
+    args = ["-m", "2048" if kvm else "1024", *cpu, *(["-snapshot"] if snapshot else []),
+            *(["-smp", str(cpus)] if cpus else []), *drive, *extra]
     with boot(None, work, None, args, nic=nic, boot_media=["-boot", "c"], prompt=b"Voryael Login") as vm:
         vm.enter("alice")
         vm.enter(test_installer.FIRST_PASSWORD)
         wait(work, "voryael> ")
+        if cpus:
+            assert f"[smp] online={cpus}\n" in serial(vm)
+        if terminal:
+            vm.keys("meta_l-ret")
         yield vm
 
 
@@ -160,11 +171,34 @@ def modes(disk, work):
         print("PASS: std VGA modes, 4K lock and owner recovery")
 
 
-def latency(disk, work):
+def latency(disk, work, *, cpus=None, nvme=False, kvm=False):
     """Measure until QMP shows a change away from cursor, clock and caret."""
     from PIL import Image, ImageChops
-    with desktop(disk, work) as vm:
+    samples, raw = {}, {}
+    with desktop(disk, work, cpus=cpus, nvme=nvme, kvm=kvm, terminal=False) as vm:
         path = work / "probe.ppm"
+        # Exclude first paint, the login notification and any Terminal animation.
+        wait(work, "[sched] tick=", count=5, timeout=30)
+        initial = vm.shot()
+        initial.save(work / "desktop.png")
+        assert max(dock_indicator(initial, 0)) < 100
+        cpu = CpuTime(vm)
+        for mode in ("idle", "pointer"):
+            before = cpu.sample()
+            started = time.monotonic()
+            for i in range(180):
+                if mode == "pointer":
+                    vm.hmp(f"mouse_move {2 if i % 2 else -2} 0")
+                time.sleep(max(0, started + (i + 1) / 60 - time.monotonic()))
+            wall = time.monotonic() - started
+            delta = [round(y-x, 4) for x, y in zip(before, cpu.sample())]
+            raw[mode] = {"wall_s": wall, "vcpu_s": delta, "source": cpu.source}
+            samples[mode + "_vcpu_s"] = [round(sum(delta), 4)]
+        vm.keys("meta_l-ret")
+        time.sleep(.6)
+        terminal = vm.shot()
+        terminal.save(work / "terminal.png")
+        assert max(dock_indicator(terminal, 0)) > 160
 
         def capture(box):
             vm.cmd("screendump", filename=str(path))
@@ -186,6 +220,7 @@ def latency(disk, work):
             for command in commands:
                 time.sleep(.45)
                 times.append(sample(command, box))
+            samples[name + "_ms"] = times
             print(name, "ms", times, "median", sorted(times)[len(times)//2])
 
         for name, point, box in [
@@ -208,10 +243,22 @@ def latency(disk, work):
         time.sleep(.4)
         vm.hmp("mouse_button 1")
         time.sleep(.08)
-        print("settings launch via panel ms",
-              sample("mouse_button 0", (260, 120, 795, 430)))
+        samples["settings_ms"] = [sample("mouse_button 0", (260, 120, 795, 430))]
+        print("settings launch via panel ms", samples["settings_ms"][0])
         time.sleep(.6)
         vm.shot().save(work / "settings.png")
+        vm.keys("meta_l-ret")
+        vm.enter("tasks")
+        vm.enter("frames")
+        wait(work, " frames=", timeout=10)
+        text = serial(vm)
+        live, committed = map(int, re.findall(r"Kernel heap bytes: (\d+) / (\d+)", text)[-1])
+        samples.update(heap_live_bytes=[live], heap_capacity_bytes=[committed])
+        raw["frames"] = list(map(int, re.findall(
+            r"ticks=(\d+) frames=(\d+) cursor=(\d+) pixels=(\d+)", text)[-1]))
+        (work / "measurements.json").write_text(json.dumps(dict(samples=samples, raw=raw),
+                                                           indent=2) + "\n")
+    return samples
 
 
 def swipe(vm, count, dy=0, dx=0, spread=0):
@@ -305,6 +352,58 @@ def dock_indicator(frame, index):
     """Sample the center of the default running line at rest."""
     x, y = dock_cells(frame)[index]
     return frame.getpixel((x, y + 20))
+
+
+def startup(iso, work):
+    """Check the default Live desktop before sending any launch shortcut."""
+    work.mkdir(parents=True, exist_ok=True)
+    with boot(iso, work, None, ["-m", "1024", "-cpu", "max"], open_terminal=False) as vm:
+        initial = vm.shot()
+        initial.save(work / "desktop.png")
+        assert max(dock_indicator(initial, 0)) < 100
+        vm.keys("alt-tab")
+        vm.enter("version")
+        assert serial(vm).count("voryael> ") == 1
+        vm.click(*dock_cells(initial)[0])
+        vm.move(40, 40)  # Let the dock return to its resting size.
+        vm.enter("version")
+        wait(work, "(x86_64, Limine)", timeout=10)
+        opened = vm.shot()
+        opened.save(work / "terminal.png")
+        assert max(dock_indicator(opened, 0)) > 160
+        print("PASS: Terminal starts closed, ignores typing and opens from the dock")
+
+
+def wallpapers(iso, work):
+    """Compare the default Live desktop and a full Style cycle with the source JPEGs."""
+    from PIL import Image, ImageChops, ImageOps, ImageStat
+
+    sources = Path(__file__).resolve().parents[1] / "kernel/src/wm/wallpapers"
+    names = ("lone-pine", "dunes", "frost", "city-rain", "peaks", "onyx")
+    work.mkdir(parents=True, exist_ok=True)
+    with boot(iso, work, None, ["-m", "1024", "-cpu", "max"], open_terminal=False) as vm:
+        initial = vm.shot()
+        width, height = initial.size
+        settings = dock_cells(initial)[3]
+        for i, name in enumerate((*names, names[0])):
+            if i:
+                vm.click(*settings)
+                if i == 1:
+                    vm.keys("tab", "tab")  # System → Display → Style
+                # The first window is centered in the area above the dock.
+                vm.click(width // 2 + 26, (height - 84 - 580) // 2 + 161)
+                vm.click(*settings)  # Minimize to expose the entire image.
+                vm.move(20, 24)
+            frame = vm.shot() if i else initial
+            frame.save(work / f"{i}-{name}.png")
+            with Image.open(sources / (name + ".jpg")) as source:
+                ref = ImageOps.fit(source, frame.size, method=Image.Resampling.BILINEAR)
+            # Ignore the dock. Allow for JPEG rounding, resampling and the pointer.
+            diff = ImageChops.difference(frame, ref).crop((0, 0, width, height - 92))
+            error = ImageStat.Stat(diff).mean
+            assert max(error) < 3, (name, error)
+        assert "could not render built-in wallpaper" not in serial(vm)
+        print("PASS: six wallpaper matches and wraparound to Lone Pine")
 
 
 def dock_hover_frames(vm, box, count, interval):
@@ -765,14 +864,17 @@ def panel(disk, work):
         vm.hmp("mouse_button 0")
         after = vm.shot()
         after.save(work / "moved.png")
-        # Compare opaque title pixels, not the changing glass backdrop.
+        # Compare the accent glyph mask. On the enrolled Dunes background
+        # luminance changes through the glass as the card crosses the sky.
         def title(image, x, y):
             return {(u, v) for u in range(140) for v in range(24)
-                    if image.getpixel((x + u, y + v))[1] > 200}
+                    for red, green, _ in [image.getpixel((x + u, y + v))]
+                    if green - red > 50}
 
         original = title(before, 40, 80)
-        assert len(original) > 30 and original == title(after, 390, 280)
+        assert len(original) > 80 and original == title(after, 390, 280)
         assert not title(after, 40, 80)
+        assert "[scene] local layout:" not in serial(vm)
         print("PASS: right panel reveal/hide, storage card drag")
 
 
@@ -785,11 +887,14 @@ def outputs(disk, work):
         assert "VirtIO desktop 1664x480" in serial(vm)
         def check_dock(primary, scaled, edge):
             # At 2x the last 72 logical pixels of the tray used to spill
-            # onto the other head. Check the glyphs on both scanouts.
+            # onto the other head. Count the exact opaque clock and date
+            # colors: bright ridges in Dunes also pass a luminance test.
             def ink(frame, box):
-                return sum(frame.crop(box).convert("L").histogram()[155:])
-            assert ink(primary, (666, 416, 748, 466)) > 120
-            assert ink(scaled, (edge, 820, edge + 144, 936)) < 30
+                colors = {(246, 244, 255), (193, 189, 212)}
+                return sum(n for n, rgb in frame.crop(box).getcolors(1 << 16) if rgb in colors)
+            assert ink(primary, (666, 416, 748, 466)) > 80
+            assert ink(scaled, (edge, 820, edge + 144, 936)) == 0
+            assert "[scene] CPL3 layout" in serial(vm) and "[scene] local layout:" not in serial(vm)
 
         vm.enter("gpu left")
         time.sleep(.6)
@@ -839,10 +944,19 @@ def outputs(disk, work):
             assert revoked != second and len(revoked.getcolors(1<<24)) < 100
         vm.enter("alice")
         vm.enter(test_installer.FIRST_PASSWORD)
-        time.sleep(2)
+        wait(work, "[lock] desktop restored", timeout=15)
         vm.keys("meta_l-ret")
         vm.enter("gpu status")
-        wait(work,"CPU firmware output",timeout=10)
+        # A confirmed reset restores the original owner's displays. The
+        # firmware-only path is reserved for failures and explicit gpu off.
+        wait(work, "GPU head 0 1280x960 at 2x, EDID true", timeout=10)
+        restored = head(vm)
+        restored.save(work / "restored.png")
+        assert restored.size == second.size and len(restored.getcolors(1 << 24)) > 100
+        check_dock(vm.shot(), restored, 0)
+        assert serial(vm).count("[scene] CPL3 layout") == 2
+        assert serial(vm).count("[scene] retired pid=") == 1
+        assert "[scene] local layout:" not in serial(vm)
         print("PASS: 2D mixed-scale output, lock revocation and owner recovery")
 
     # Start with a floating Terminal and the second head to the right.
@@ -872,6 +986,7 @@ def outputs(disk, work):
         vm.keys("meta_l-f")
         time.sleep(.8)
         assert head(vm).crop(right) == blank.crop(right)
+        assert "[scene] CPL3 layout" in serial(vm) and "[scene] local layout:" not in serial(vm)
         print("PASS: cross-seam pointer snap, secondary fullscreen and restore")
 
 
@@ -1183,15 +1298,24 @@ def interactions(source, work):
     profile, _ = stopped_profile(disk,work,"result")
     record = profile_file(profile,"voryael.prefs")
     # Rectangles follow window rule order: Files, Browser, Terminal, ...
-    assert record[127]==1 and int.from_bytes(record[156:158],"little")==171,record
+    expected_bounds = (171, 106, 760, 500)
+    assert record[127] == 1 and tuple(int.from_bytes(record[i:i+2], "little")
+                                      for i in range(156, 164, 2)) == expected_bounds, record
     for i in range(8):
         stat = subprocess.check_output(["debugfs","-R",f"stat /profile/batch/a{i}",profile])
         assert b"Type: regular" in stat
     with desktop(disk,work/"reboot") as vm:
-        time.sleep(.65)
-        rebooted = vm.shot()
+        # The opening animation starts eight pixels below the saved bounds.
+        # Require the exact final title and focus pixels, including under TCG.
+        until = time.monotonic() + 5
+        while True:
+            rebooted = vm.shot()
+            if rebooted.crop(title) == moved.crop(title):
+                break
+            if time.monotonic() >= until:
+                rebooted.save(work/"reboot-failure.png")
+                raise AssertionError("Terminal did not settle at its saved position")
         rebooted.save(work/"reboot.png")
-        assert rebooted.crop(title) == moved.crop(title)
         vm.keys(*"echo","spc",*"first","ctrl-shift-t")
         vm.enter("echo second")
         wait(vm.work,"\nsecond\n",timeout=8)
@@ -1269,6 +1393,8 @@ if __name__ == "__main__":
     parser.add_argument("--dock-cost", action="store_true")
     parser.add_argument("--dock-policy", action="store_true")
     parser.add_argument("--browser", action="store_true")
+    parser.add_argument("--startup", action="store_true", help="first argument is a Live ISO")
+    parser.add_argument("--wallpapers", action="store_true", help="first argument is a Live ISO")
     parser.add_argument("--install", choices=["bios","uefi"], help="first argument is an installer ISO")
     capacity = parser.add_mutually_exclusive_group()
     capacity.add_argument("--disk-mib", type=int, default=SIZE >> 20, help="blank installer target in MiB")
@@ -1279,6 +1405,10 @@ if __name__ == "__main__":
         if not SIZE <= size <= MAX_SIZE or size % 512:
             parser.error(f"target must be {SIZE >> 20}–{MAX_SIZE >> 20} MiB and sector-aligned")
         install(args.disk.resolve(), args.work.resolve(), args.install == "uefi", size)
+    elif args.startup:
+        startup(args.disk.resolve(), args.work.resolve())
+    elif args.wallpapers:
+        wallpapers(args.disk.resolve(), args.work.resolve())
     elif args.rendernode:
         virgl(args.disk.resolve(), args.work.resolve(), args.rendernode)
     elif args.browser:

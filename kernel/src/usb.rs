@@ -4,18 +4,23 @@
 //! head per device, and polls the shared interrupt chain from the shell loop.
 //! Mice are upgraded to the report protocol when their report descriptor parses,
 //! which unlocks wheels and side buttons; keyboards use the HID boot protocol.
-//! Port connect-change bits are serviced on every poll, so plugging a device in
-//! or out after boot works without restarting the machine.
+//! Port connect-change bits are serviced on every active poll. In S0 standby
+//! a completed transfer or the periodic controller check triggers a full poll.
 
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicU8, Ordering};
 
 use crate::diagnostics;
-use crate::io::{inw, outl, outw};
-use crate::pci;
-use crate::timer;
-
-const CLASS_SERIAL: u8 = 0x0C;
-const SUBCLASS_USB: u8 = 0x03;
+use crate::io::{inl, inw, outb, outl, outw};
+use crate::pci::{
+    self,
+    device::{wait, Function, Identity, Result},
+    dma::DmaBuffer,
+};
+use crate::{sync::SpinLock, timer};
+pub(crate) mod descriptors;
+mod schedule;
+pub(crate) use schedule::MAX_DEVICES;
+use schedule::*;
 
 const USBCMD: u16 = 0x00;
 const USBSTS: u16 = 0x02;
@@ -31,6 +36,7 @@ const CMD_RUN: u16 = 1 << 0;
 const CMD_HCRESET: u16 = 1 << 1;
 
 const STS_HCH: u16 = 1 << 5;
+const STS_FATAL: u16 = (1 << 3) | (1 << 4);
 
 const PORT_CCS: u16 = 1 << 0;
 const PORT_CSC: u16 = 1 << 1;
@@ -45,7 +51,7 @@ const TD_DEPTH: u32 = 1 << 2;
 const TD_ACTIVE: u32 = 1 << 23;
 const TD_LOW_SPEED: u32 = 1 << 26;
 const TD_NAK: u32 = 1 << 19;
-const TD_ERROR: u32 = (1 << 17) | (1 << 18) | (1 << 20) | (1 << 22);
+const TD_ERROR: u32 = (1 << 17) | (1 << 18) | (1 << 20) | (1 << 21) | (1 << 22);
 const TD_ACTUAL_LEN: u32 = 0x7FF;
 const TD_ERROR_COUNTER: u32 = 3 << 27;
 
@@ -53,86 +59,27 @@ const PID_IN: u32 = 0x69;
 const PID_OUT: u32 = 0xE1;
 const PID_SETUP: u32 = 0x2D;
 
-const MAX_TDS: usize = 40;
-const MAX_DATA: usize = 256;
-/// Number of interrupt endpoint slots tracked by the UHCI driver.
-pub(crate) const MAX_DEVICES: usize = 4;
 const MAX_INTERFACES: usize = 4;
 
-#[repr(C, align(16))]
-#[derive(Clone, Copy)]
-struct TransferDescriptor {
-    link: u32,
-    status: u32,
-    token: u32,
-    buffer: u32,
-}
+// Only the BSP boot/desktop owner submits work. Transfer the owner out of
+// the lock while waiting for ports and control transfers; presence queries
+// never borrow controller or DMA state (including from the xHCI driver).
+static HOST: SpinLock<Option<Host>> = SpinLock::new(None);
+static QUARANTINE: SpinLock<Option<DmaBuffer>> = SpinLock::new(None);
+static PRESENT: AtomicU8 = AtomicU8::new(0);
+const KEYBOARD: u8 = 1;
+const MOUSE: u8 = 2;
 
-const EMPTY_TD: TransferDescriptor = TransferDescriptor {
-    link: TD_TERMINATE,
-    status: 0,
-    token: 0,
-    buffer: 0,
-};
-
-#[repr(C, align(16))]
-#[derive(Clone, Copy)]
-struct QueueHead {
-    horizontal: u32,
-    element: u32,
-    // QEMU (and real hardware) mask link pointers with ~0xF, so queue heads
-    // must occupy a full 16 bytes or the next queue head aliases this one.
-    reserved: [u32; 2],
-}
-
-const EMPTY_QH: QueueHead = QueueHead {
-    horizontal: TD_TERMINATE,
-    element: TD_TERMINATE,
-    reserved: [0; 2],
-};
-
-#[repr(C, align(64))]
-struct Aligned8([u8; 8]);
-
-#[repr(C, align(64))]
-struct Aligned16([u8; 16]);
-
-impl Aligned8 {
-    const fn new() -> Self {
-        Aligned8([0; 8])
-    }
-}
-
-impl Aligned16 {
-    const fn new() -> Self {
-        Aligned16([0; 16])
-    }
-}
-
-#[repr(C, align(4096))]
-struct ControllerData {
-    frame_list: [u32; 1024],
-    control_qh: QueueHead,
-    interrupt_qh: [QueueHead; MAX_DEVICES],
-    control_tds: [TransferDescriptor; MAX_TDS],
-    interrupt_tds: [TransferDescriptor; MAX_DEVICES],
-    reports: [Aligned16; MAX_DEVICES],
-    setup: Aligned8,
-    status: Aligned8,
+struct Host {
+    endpoint: Identity,
+    base: u16,
+    dma: DmaBuffer,
+    schedule: Schedule,
+    devices: [UsbDevice; MAX_DEVICES],
+    next_address: u8,
     data: [u8; MAX_DATA],
+    failed: bool,
 }
-
-static mut CONTROLLER: ControllerData = ControllerData {
-    frame_list: [TD_TERMINATE; 1024],
-    control_qh: EMPTY_QH,
-    interrupt_qh: [EMPTY_QH; MAX_DEVICES],
-    control_tds: [EMPTY_TD; MAX_TDS],
-    interrupt_tds: [EMPTY_TD; MAX_DEVICES],
-    reports: [Aligned16::new(), Aligned16::new(), Aligned16::new(), Aligned16::new()],
-    setup: Aligned8::new(),
-    status: Aligned8::new(),
-    data: [0; MAX_DATA],
-};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeviceKind {
@@ -143,7 +90,6 @@ enum DeviceKind {
 struct UsbDevice {
     used: bool,
     kind: DeviceKind,
-    base: u16,
     port: u8,
     address: u8,
     endpoint: u8,
@@ -152,6 +98,7 @@ struct UsbDevice {
     interval: u8,
     low_speed: bool,
     toggle: bool,
+    consumed: usize,
     pending_error: bool,
     reports: u32,
     report_protocol: bool,
@@ -164,7 +111,6 @@ impl UsbDevice {
         UsbDevice {
             used: false,
             kind: DeviceKind::Mouse,
-            base: 0,
             port: 0,
             address: 0,
             endpoint: 0,
@@ -173,6 +119,7 @@ impl UsbDevice {
             interval: 0,
             low_speed: false,
             toggle: false,
+            consumed: 0,
             pending_error: false,
             reports: 0,
             report_protocol: false,
@@ -181,29 +128,30 @@ impl UsbDevice {
                 has_report_id: false,
                 buttons: 0,
                 button_offset: 0,
-                x: voryael_hid::Field { offset: 0, size: 0, signed: false },
-                y: voryael_hid::Field { offset: 0, size: 0, signed: false },
-                wheel: voryael_hid::Field { offset: 0, size: 0, signed: false },
-                pan: voryael_hid::Field { offset: 0, size: 0, signed: false },
+                x: voryael_hid::Field {
+                    offset: 0,
+                    size: 0,
+                    signed: false,
+                },
+                y: voryael_hid::Field {
+                    offset: 0,
+                    size: 0,
+                    signed: false,
+                },
+                wheel: voryael_hid::Field {
+                    offset: 0,
+                    size: 0,
+                    signed: false,
+                },
+                pan: voryael_hid::Field {
+                    offset: 0,
+                    size: 0,
+                    signed: false,
+                },
             },
             last_leds: 0,
         }
     }
-}
-
-static mut DEVICES: [UsbDevice; MAX_DEVICES] = [
-    UsbDevice::new(),
-    UsbDevice::new(),
-    UsbDevice::new(),
-    UsbDevice::new(),
-];
-
-static mut CONTROLLER_COUNT: u32 = 0;
-static mut CONTROLLER_BASE: u16 = 0;
-static mut NEXT_ADDRESS: u8 = 1;
-
-fn physical(address: usize) -> u64 {
-    crate::limine::physical(address)
 }
 
 fn class_name(prog_if: u8) -> &'static str {
@@ -216,139 +164,218 @@ fn class_name(prog_if: u8) -> &'static str {
     }
 }
 
-unsafe fn wait_ticks(count: u64) {
-    let target = timer::ticks() + count;
-    while timer::ticks() < target {
-        core::hint::spin_loop();
+fn wait_ticks(count: u64) {
+    let start = timer::ticks();
+    while timer::ticks().wrapping_sub(start) < count {
+        crate::task::idle_until_event(|| timer::ticks().wrapping_sub(start) >= count);
     }
 }
 
-fn device(index: usize) -> *mut UsbDevice {
-    unsafe { core::ptr::addr_of_mut!(DEVICES[index]) }
-}
-
-fn controller() -> *mut ControllerData {
-    core::ptr::addr_of_mut!(CONTROLLER)
-}
-
-/// Scan all PCI functions for USB controllers and initialise the first UHCI
-/// controller. Devices present at boot are enumerated immediately.
+/// Claim the first supported root controller. Never enable bus mastering
+/// on an ignored function or before checking the complete DMA schedule.
 pub fn detect() {
     let mut count = 0u32;
-    for slot in 0..32u8 {
-        for function in 0..8u8 {
-            let ids = pci::read(0, slot, function, 0);
-            if ids == 0xFFFF_FFFF || ids & 0xFFFF == 0xFFFF {
-                continue;
-            }
-            let class_reg = pci::read(0, slot, function, 8);
-            let class = (class_reg >> 24) as u8;
-            let subclass = (class_reg >> 16) as u8;
-            let prog_if = (class_reg >> 8) as u8;
-            if class != CLASS_SERIAL || subclass != SUBCLASS_USB {
-                continue;
-            }
-
-            count += 1;
-            diagnostics::puts("[usb] controller ");
-            diagnostics::put_hex(slot as u64);
-            diagnostics::puts(".");
-            diagnostics::put_hex(function as u64);
-            diagnostics::puts(" ");
-            diagnostics::puts(class_name(prog_if));
-
-            if prog_if == 0x00 {
-                // Enable I/O space and bus mastering; both are required for
-                // the UHCI register window and DMA transfers.
-                let command = pci::read(0, slot, function, 4) & 0xFFFF;
-                pci::write(0, slot, function, 4, command | 0x07);
-                pci::registry::master(pci::device::Function(0, slot, function), true);
-                // Disable PS/2 legacy emulation so HID reports reach the
-                // driver. Bits 0-3 enable legacy routing; the upper bits are
-                // write-1-to-clear status flags.
-                let legsup = pci::read16(0, slot, function, 0xC0);
-                pci::write16(0, slot, function, 0xC0, (legsup & !0x000F) | 0x8F00);
-                let io_base = (pci::read(0, slot, function, 0x20) & 0xFFE0) as u16;
-                diagnostics::puts(" io=");
-                diagnostics::put_hex(io_base as u64);
-                diagnostics::puts("\n");
-                if io_base != 0 {
-                    let initialized = unsafe { init_uhci(io_base) };
-                    if initialized {
-                        diagnostics::println("[usb] UHCI controller running");
-                    }
+    let mut chosen = None;
+    pci::enumerate(|bus, slot, function, ids, class| {
+        if bus != 0 || class >> 16 != 0x0c03 {
+            return;
+        }
+        count += 1;
+        let kind = (class >> 8) as u8;
+        diagnostics::record(
+            format_args!(
+                "[usb] controller {slot:#x}.{function:#x} {}\n",
+                class_name(kind)
+            ),
+            false,
+        );
+        if kind != 0 {
+            return;
+        }
+        let dev = Function(bus, slot, function);
+        let Some(endpoint) = Identity::read(dev) else {
+            return;
+        };
+        if endpoint.ids != ids
+            || endpoint.class != class
+            || !matches!(ids, 0x7020_8086 | 0x7112_8086)
+        {
+            return;
+        }
+        // Even a second supported controller can still be fetching its
+        // firmware frame list. Fence it without assigning another schedule.
+        if !endpoint.drain() {
+            diagnostics::println("[usb] UHCI PCI drain failed");
+            return;
+        }
+        if chosen.is_some() || QUARANTINE.lock().is_some() {
+            diagnostics::println("[usb] extra UHCI controller ignored");
+            return;
+        }
+        match Host::prepare(endpoint) {
+            Ok(mut host) => {
+                if host.start() {
+                    diagnostics::println("[usb] UHCI controller running");
+                    chosen = Some(host);
+                } else {
+                    diagnostics::println("[usb] UHCI start failed");
+                    host.retire();
                 }
-            } else {
-                diagnostics::puts("\n");
             }
+            Err(e) => diagnostics::record(format_args!("[usb] UHCI: {e}\n"), false),
         }
-    }
-
-    diagnostics::puts("[usb] controllers found: ");
-    diagnostics::put_hex(count as u64);
-    diagnostics::puts("\n");
-
-    let base = unsafe { CONTROLLER_BASE };
-    if base != 0 {
-        for (index, port) in PORTS.iter().enumerate() {
-            unsafe { service_port(base, index, *port, true) };
-        }
+    });
+    diagnostics::record(format_args!("[usb] controllers found: {count:#x}\n"), false);
+    if let Some(host) = chosen {
+        host.service(true);
     }
 }
 
-/// Reset and initialise a UHCI controller.
-unsafe fn init_uhci(base: u16) -> bool {
-    if CONTROLLER_COUNT != 0 {
-        diagnostics::println("[usb] extra UHCI controller ignored");
-        return false;
-    }
-
-    // Host controller reset (USBCMD bit 1; bit 2 is a global port reset).
-    outw(base + USBCMD, 0);
-    outw(base + USBCMD, CMD_HCRESET);
-    for _ in 0..100 {
-        if inw(base + USBCMD) & CMD_HCRESET == 0 {
-            break;
+impl Host {
+    fn prepare(endpoint: Identity) -> Result<Self> {
+        let dev = endpoint.function;
+        dev.power_up()?;
+        let base = window(endpoint.bars[4], endpoint.port_mask(4)?).ok_or("invalid I/O BAR4")?;
+        if !crate::acpi::permits_io(base, 32) {
+            return Err("PM register overlap");
         }
-        wait_ticks(1);
+        let mut alias = false;
+        pci::enumerate(|b, s, f, _, _| {
+            let Some(other) = Identity::read(Function(b, s, f)) else {
+                return;
+            };
+            if other.function == dev {
+                return;
+            }
+            alias |= other.port_conflict(base, 32);
+        });
+        if alias || !endpoint.present() {
+            return Err("I/O assignment unavailable");
+        }
+        dev.enable_io(false)?;
+        if !endpoint.io_enabled() {
+            return Err("I/O decode disabled");
+        }
+        let Function(b, s, f) = dev;
+        pci::write16(b, s, f, 0xc0, 0x8f00); // USBLEGSUP: W1C, PIRQ and SMI off.
+        if pci::read16(b, s, f, 0xc0) & !(0x5040 | 0x8f00) != 0 {
+            return Err("legacy handoff failed");
+        }
+        if !Self::reset(endpoint, base) {
+            return Err("reset timeout");
+        }
+        let dma = DmaBuffer::below_4g(dev, BYTES).ok_or("no 32-bit DMA schedule")?;
+        let schedule = Schedule::new(dma.phys()).ok_or("DMA address overflow")?;
+        diagnostics::record(
+            format_args!(
+                "[usb] UHCI io={base:#x} schedule={:#x} bytes={BYTES}\n",
+                dma.phys()
+            ),
+            false,
+        );
+        Ok(Self {
+            endpoint,
+            base,
+            dma,
+            schedule,
+            next_address: 1,
+            data: [0; MAX_DATA],
+            devices: [const { UsbDevice::new() }; MAX_DEVICES],
+            failed: false,
+        })
     }
-    outw(base + USBCMD, 0);
-    outw(base + USBINTR, 0);
-    outw(base + USBSTS, 0xFFFF);
 
-    let data = controller();
-    let control_qh_phys = physical(core::ptr::addr_of_mut!((*data).control_qh) as usize) as u32;
-    let list_phys = physical(core::ptr::addr_of_mut!((*data).frame_list) as usize);
-
-    for entry in core::ptr::addr_of_mut!((*data).frame_list)
-        .as_mut()
-        .unwrap()
-        .iter_mut()
-    {
-        *entry = control_qh_phys | 0x2; // queue head
-    }
-    (*data).control_qh.horizontal = TD_TERMINATE;
-    (*data).control_qh.element = TD_TERMINATE;
-    for index in 0..MAX_DEVICES {
-        (*data).interrupt_qh[index] = EMPTY_QH;
+    fn halt(endpoint: Identity, base: u16) -> bool {
+        if !endpoint.io_enabled() {
+            return false;
+        }
+        // SAFETY: the live BAR4 identity matches the qualified port bank.
+        unsafe {
+            outw(base + USBINTR, 0);
+            outw(base + USBCMD, 0);
+            wait(10, || {
+                let status = inw(base + USBSTS);
+                status != u16::MAX && status & STS_HCH != 0 && inw(base + USBCMD) & CMD_RUN == 0
+            })
+            .is_ok()
+        }
     }
 
-    outw(base + FRNUM, 0);
-    outl(base + FRBASEADD, list_phys as u32);
-    outw(base + SOFMOD, 0x40);
-    outw(base + USBCMD, CMD_RUN);
-    wait_ticks(2);
-
-    CONTROLLER_COUNT = 1;
-    CONTROLLER_BASE = base;
-
-    let status = inw(base + USBSTS);
-    if status & STS_HCH != 0 {
-        diagnostics::puts("[usb] controller halted, status=");
-        diagnostics::put_hex(status as u64);
-        diagnostics::puts("\n");
+    fn reset(endpoint: Identity, base: u16) -> bool {
+        if !Self::halt(endpoint, base) {
+            return false;
+        }
+        unsafe {
+            outw(base + USBCMD, CMD_HCRESET);
+            wait(20, || {
+                let status = inw(base + USBSTS);
+                inw(base + USBCMD) & (CMD_RUN | CMD_HCRESET) == 0
+                    && status != u16::MAX
+                    && status & STS_HCH != 0
+            })
+            .is_ok()
+        }
     }
-    status & STS_HCH == 0
+
+    fn start(&mut self) -> bool {
+        let control = self.schedule.address(CONTROL) | 2;
+        for i in 0..1024 {
+            self.dma.write(i * 4, control);
+        }
+        for offset in core::iter::once(CONTROL).chain((0..MAX_DEVICES).map(head)) {
+            self.dma.write(offset, TD_TERMINATE);
+            self.dma.write(offset + 4, TD_TERMINATE);
+        }
+        if !self.endpoint.io_enabled() {
+            return false;
+        }
+        let base = self.base;
+        let list = self.schedule.address(0);
+        fence(Ordering::Release);
+        unsafe {
+            outw(base + USBINTR, 0);
+            outw(base + USBSTS, 0x1f);
+            outw(base + FRNUM, 0);
+            outl(base + FRBASEADD, list);
+            outb(base + SOFMOD, 0x40);
+            if inl(base + FRBASEADD) != list {
+                return false;
+            }
+        }
+        self.endpoint.function.enable_io(true).is_ok() && self.run()
+    }
+
+    fn run(&mut self) -> bool {
+        fence(Ordering::Release);
+        let ok = self.endpoint.io_mastering()
+            && unsafe {
+                outw(self.base + USBCMD, CMD_RUN);
+                wait(10, || {
+                    inw(self.base + USBCMD) & CMD_RUN != 0
+                        && inw(self.base + USBSTS) & (STS_FATAL | STS_HCH) == 0
+                })
+                .is_ok()
+            };
+        self.failed |= !ok;
+        ok
+    }
+
+    fn retire(mut self) {
+        for i in 0..MAX_DEVICES {
+            self.remove(i);
+        }
+        PRESENT.store(0, Ordering::Release);
+        refresh_presence();
+        let reset = Self::reset(self.endpoint, self.base);
+        let drained = self.endpoint.drain();
+        if reset && drained {
+            drop(self.dma);
+            diagnostics::serial_puts("[usb] UHCI stopped, DMA retired\n");
+        } else {
+            *QUARANTINE.lock() = Some(self.dma);
+            diagnostics::serial_puts("[usb] UHCI stop uncertain; DMA retained\n");
+        }
+    }
 }
 
 /// Clear write-1-to-clear port bits, preserving the rest.
@@ -367,18 +394,12 @@ unsafe fn port_clr(base: u16, port: u16, bits: u16) {
     outw(base + port, status);
 }
 
-unsafe fn port_clear_change(base: u16, port: u16) {
-    let status = inw(base + port);
-    outw(base + port, (status & !PORT_RWC) | (status & PORT_RWC));
-}
-
 /// Reset a root port and wait for it to enable.
 unsafe fn reset_port(base: u16, port: u16) -> Option<u16> {
     let status = inw(base + port);
-    if status & PORT_CCS == 0 {
+    if status & (PORT_CCS | PORT_CSC) != PORT_CCS {
         return None;
     }
-    port_clear_change(base, port);
 
     port_set(base, port, PORT_PR);
     wait_ticks(5); // 50 ms reset
@@ -387,11 +408,11 @@ unsafe fn reset_port(base: u16, port: u16) -> Option<u16> {
 
     let mut status = inw(base + port);
     for _ in 0..10 {
-        if status & PORT_CCS == 0 {
+        if status & (PORT_CCS | PORT_CSC) != PORT_CCS {
             return None;
         }
-        if status & PORT_RWC != 0 {
-            port_clear_change(base, port);
+        if status & PORT_PEDC != 0 {
+            port_clr(base, port, PORT_PEDC);
         }
         if status & PORT_PED != 0 {
             return Some(status);
@@ -402,7 +423,7 @@ unsafe fn reset_port(base: u16, port: u16) -> Option<u16> {
         status = inw(base + port);
     }
 
-    if status & PORT_PED != 0 {
+    if status & (PORT_CCS | PORT_CSC | PORT_PED) == PORT_CCS | PORT_PED {
         Some(status)
     } else {
         diagnostics::puts("[usb] port reset did not enable, status=");
@@ -412,276 +433,253 @@ unsafe fn reset_port(base: u16, port: u16) -> Option<u16> {
     }
 }
 
-unsafe fn td_ptr(index: usize) -> *mut TransferDescriptor {
-    core::ptr::addr_of_mut!(CONTROLLER.control_tds[index])
-}
-
-unsafe fn interrupt_td_ptr(index: usize) -> *mut TransferDescriptor {
-    core::ptr::addr_of_mut!(CONTROLLER.interrupt_tds[index])
-}
-
-unsafe fn report_ptr(index: usize) -> *mut u8 {
-    core::ptr::addr_of_mut!(CONTROLLER.reports[index].0) as *mut u8
-}
-
-unsafe fn init_td(
-    index: usize,
-    pid: u32,
-    address: u8,
-    endpoint: u8,
-    toggle: bool,
-    length: usize,
-    buffer: u64,
-    low_speed: bool,
-) {
-    let td = td_ptr(index);
-    let encoded_length = if length == 0 {
-        0x7FF
-    } else {
-        (length - 1) as u32
-    };
-    core::ptr::write_volatile(core::ptr::addr_of_mut!((*td).link), TD_TERMINATE);
-    core::ptr::write_volatile(
-        core::ptr::addr_of_mut!((*td).status),
-        TD_ERROR_COUNTER | TD_ACTIVE | if low_speed { TD_LOW_SPEED } else { 0 },
-    );
-    core::ptr::write_volatile(
-        core::ptr::addr_of_mut!((*td).token),
-        pid | ((address as u32) << 8)
-            | ((endpoint as u32) << 15)
-            | ((toggle as u32) << 19)
-            | (encoded_length << 21),
-    );
-    core::ptr::write_volatile(core::ptr::addr_of_mut!((*td).buffer), buffer as u32);
-}
-
-unsafe fn link_td(previous: usize, next: usize) {
-    let next_phys = physical(td_ptr(next) as usize) as u32;
-    let td = td_ptr(previous);
-    core::ptr::write_volatile(core::ptr::addr_of_mut!((*td).link), next_phys | TD_DEPTH);
-}
-
-/// Submit a control transfer on endpoint 0. Data always travels through the
-/// shared `CONTROLLER.data` buffer, so callers fill it for OUT stages and read
-/// it after IN stages.
-unsafe fn control_transfer(
-    _base: u16,
-    address: u8,
-    low_speed: bool,
-    setup: &[u8; 8],
-    data_in: bool,
-    data_len: usize,
-    ep0_max: usize,
-) -> Option<usize> {
-    if data_len > MAX_DATA {
-        return None;
+impl Host {
+    fn init_td(
+        &self,
+        td: usize,
+        pid: u32,
+        address: u8,
+        endpoint: u8,
+        toggle: bool,
+        length: usize,
+        buffer: usize,
+        low_speed: bool,
+    ) {
+        let encoded_length = (length as u32).wrapping_sub(1) & TD_ACTUAL_LEN;
+        self.dma.write(td, TD_TERMINATE);
+        self.dma.write(
+            td + 8,
+            pid | ((address as u32) << 8)
+                | ((endpoint as u32) << 15)
+                | ((toggle as u32) << 19)
+                | (encoded_length << 21),
+        );
+        self.dma.write(td + 12, self.schedule.address(buffer));
+        fence(Ordering::Release);
+        self.dma.write(
+            td + 4,
+            TD_ERROR_COUNTER | TD_ACTIVE | if low_speed { TD_LOW_SPEED } else { 0 },
+        );
     }
 
-    for (index, byte) in setup.iter().enumerate() {
-        *core::ptr::addr_of_mut!(CONTROLLER.setup.0[index]) = *byte;
-    }
-    let setup_phys = physical(core::ptr::addr_of_mut!(CONTROLLER.setup.0) as usize);
-    let data_phys = physical(core::ptr::addr_of_mut!(CONTROLLER.data) as usize);
-    let status_phys = physical(core::ptr::addr_of_mut!(CONTROLLER.status.0) as usize);
-
-    let mut index = 0usize;
-    init_td(index, PID_SETUP, address, 0, false, 8, setup_phys, low_speed);
-    let setup_index = index;
-    let mut previous = setup_index;
-    index += 1;
-
-    let packet = ep0_max.clamp(8, 64);
-    let mut offset = 0usize;
-    let mut toggle = true;
-    while offset < data_len {
-        if index + 1 >= MAX_TDS {
+    /// Endpoint zero uses a private DMA buffer. Parse only the completed
+    /// transfer snapshot, never a descriptor still accessible to the device.
+    fn control_transfer(
+        &mut self,
+        address: u8,
+        low_speed: bool,
+        setup: &[u8; 8],
+        data_in: bool,
+        data_len: usize,
+        ep0_max: usize,
+    ) -> Option<usize> {
+        if self.failed || data_len > MAX_DATA || !matches!(ep0_max, 8 | 16 | 32 | 64) {
             return None;
         }
-        let chunk = (data_len - offset).min(packet);
-        init_td(
-            index,
-            if data_in { PID_IN } else { PID_OUT },
+        if !self.endpoint.io_mastering() {
+            self.failed = true;
+            return None;
+        }
+        self.dma.store(SETUP, setup);
+        if !data_in {
+            self.dma.store(DATA, &self.data[..data_len]);
+        }
+        let last = 1 + data_len.div_ceil(ep0_max);
+        self.init_td(
+            transfer(0),
+            PID_SETUP,
             address,
             0,
-            toggle,
-            chunk,
-            data_phys + offset as u64,
+            false,
+            8,
+            SETUP,
             low_speed,
         );
-        link_td(previous, index);
-        previous = index;
-        index += 1;
-        offset += chunk;
-        toggle = !toggle;
-    }
-
-    if index >= MAX_TDS {
-        return None;
-    }
-    // The status stage runs in the opposite direction to the data stage. A
-    // control transfer with no data stage uses an IN status stage.
-    let status_pid = if data_in { PID_OUT } else { PID_IN };
-    init_td(index, status_pid, address, 0, true, 0, status_phys, low_speed);
-    link_td(previous, index);
-    let status_index = index;
-
-    let control_qh = core::ptr::addr_of_mut!(CONTROLLER.control_qh);
-    core::ptr::write_volatile(
-        core::ptr::addr_of_mut!((*control_qh).element),
-        physical(td_ptr(setup_index) as usize) as u32,
-    );
-    fence(Ordering::SeqCst);
-
-    let deadline = timer::ticks() + 200;
-    loop {
-        let status = core::ptr::read_volatile(core::ptr::addr_of!((*td_ptr(status_index)).status));
-        if status & TD_ACTIVE == 0 {
-            break;
+        for i in 1..last {
+            let offset = (i - 1) * ep0_max;
+            self.init_td(
+                transfer(i),
+                if data_in { PID_IN } else { PID_OUT },
+                address,
+                0,
+                i & 1 != 0,
+                (data_len - offset).min(ep0_max),
+                DATA + offset,
+                low_speed,
+            );
         }
-        // A stall or a timeout stops the queue at the failing TD, leaving the
-        // status TD active. Detect that instead of waiting for the timeout.
-        let mut stopped = false;
-        for td_index in setup_index..status_index {
-            let status =
-                core::ptr::read_volatile(core::ptr::addr_of!((*td_ptr(td_index)).status));
-            if status & TD_ERROR != 0 && status & TD_NAK == 0 {
-                stopped = true;
+        let status_pid = if data_in { PID_OUT } else { PID_IN };
+        self.init_td(
+            transfer(last),
+            status_pid,
+            address,
+            0,
+            true,
+            0,
+            STATUS,
+            low_speed,
+        );
+        for i in 0..last {
+            self.dma.write(
+                transfer(i),
+                self.schedule.address(transfer(i + 1)) | TD_DEPTH,
+            );
+        }
+        fence(Ordering::Release);
+        self.dma
+            .write(CONTROL + 4, self.schedule.address(transfer(0)));
+
+        // The controller writes TD status *before* advancing the queue head.
+        // Reusing the chain in that window loses the next SETUP transaction.
+        let status = |i| self.dma.read::<u32>(transfer(i) + 4);
+        let complete = wait(200, || {
+            self.dma.read::<u32>(CONTROL + 4) & TD_TERMINATE != 0
+                || (0..=last).any(|i| {
+                    let s = status(i);
+                    s & TD_ACTIVE == 0 && s & TD_ERROR != 0
+                })
+        })
+        .is_ok();
+        fence(Ordering::Acquire);
+        if !complete
+            || self.dma.read::<u32>(CONTROL + 4) & TD_TERMINATE == 0
+            || (0..=last).any(|i| status(i) & (TD_ACTIVE | TD_ERROR) != 0)
+        {
+            diagnostics::record(
+                format_args!("[usb] control transfer failed status={:#x}\n", status(last)),
+                false,
+            );
+            // A stall may leave the QH pointing at a live chain. Halt the
+            // schedule before unlinking, including for optional HID requests.
+            if Self::halt(self.endpoint, self.base) {
+                self.dma.write(CONTROL + 4, TD_TERMINATE);
+                self.run();
+            } else {
+                self.failed = true;
+            }
+            return None;
+        }
+        let actual_len = |i| (status(i).wrapping_add(1) & TD_ACTUAL_LEN) as usize;
+        if actual_len(0) != 8 || actual_len(last) != 0 {
+            return None;
+        }
+        let mut actual = 0;
+        for i in 1..last {
+            let count = actual_len(i);
+            let expected = ep0_max.min(data_len - actual);
+            if count > expected || (!data_in && count != expected) {
+                return None;
+            }
+            actual += count;
+            if count < expected {
                 break;
             }
         }
-        if stopped || timer::ticks() >= deadline {
-            break;
+        if data_in {
+            self.dma.load(DATA, &mut self.data[..actual]);
         }
-        core::hint::spin_loop();
+        Some(actual)
     }
 
-    let status_td_status =
-        core::ptr::read_volatile(core::ptr::addr_of!((*td_ptr(status_index)).status));
-    let mut failed = status_td_status & TD_ACTIVE != 0 || status_td_status & TD_ERROR != 0;
-    let mut actual = 0usize;
-    for td_index in setup_index..=status_index {
-        let status = core::ptr::read_volatile(core::ptr::addr_of!((*td_ptr(td_index)).status));
-        if status & TD_ERROR != 0 {
-            failed = true;
-        }
-        if td_index > setup_index && td_index < status_index && data_in {
-            // UHCI stores (actual length - 1) in the status field.
-            actual += ((status + 1) & TD_ACTUAL_LEN) as usize;
-        }
+    fn get_descriptor(
+        &mut self,
+        address: u8,
+        low_speed: bool,
+        kind: u8,
+        length: usize,
+        ep0_max: usize,
+    ) -> Option<usize> {
+        // wValue holds the descriptor type in the high byte and the descriptor
+        // index in the low byte.
+        let setup = [
+            0x80,
+            0x06,
+            0x00,
+            kind,
+            0x00,
+            0x00,
+            (length & 0xFF) as u8,
+            ((length >> 8) & 0xFF) as u8,
+        ];
+        self.control_transfer(address, low_speed, &setup, true, length, ep0_max)
     }
 
-    core::ptr::write_volatile(
-        core::ptr::addr_of_mut!((*control_qh).element),
-        TD_TERMINATE,
-    );
-    fence(Ordering::SeqCst);
-
-    if failed {
-        diagnostics::puts("[usb] control transfer failed status=");
-        diagnostics::put_hex(status_td_status as u64);
-        diagnostics::puts("\n");
-        None
-    } else if data_in {
-        Some(actual.min(data_len))
-    } else {
-        Some(data_len)
+    fn get_report_descriptor(
+        &mut self,
+        address: u8,
+        low_speed: bool,
+        interface: u8,
+        length: usize,
+        ep0_max: usize,
+    ) -> Option<usize> {
+        let setup = [
+            0x81,
+            0x06,
+            0x00,
+            0x22,
+            interface,
+            0x00,
+            (length & 0xFF) as u8,
+            ((length >> 8) & 0xFF) as u8,
+        ];
+        self.control_transfer(address, low_speed, &setup, true, length, ep0_max)
     }
-}
 
-unsafe fn get_descriptor(
-    base: u16,
-    address: u8,
-    low_speed: bool,
-    kind: u8,
-    length: usize,
-    ep0_max: usize,
-) -> Option<usize> {
-    // wValue holds the descriptor type in the high byte and the descriptor
-    // index in the low byte.
-    let setup = [
-        0x80,
-        0x06,
-        0x00,
-        kind,
-        0x00,
-        0x00,
-        (length & 0xFF) as u8,
-        ((length >> 8) & 0xFF) as u8,
-    ];
-    control_transfer(base, address, low_speed, &setup, true, length, ep0_max)
-}
+    fn set_address(&mut self, address: u8, low_speed: bool, ep0_max: usize) -> bool {
+        let setup = [0x00, 0x05, address, 0x00, 0x00, 0x00, 0x00, 0x00];
+        self.control_transfer(0, low_speed, &setup, false, 0, ep0_max)
+            .is_some()
+    }
 
-unsafe fn get_report_descriptor(
-    base: u16,
-    address: u8,
-    low_speed: bool,
-    interface: u8,
-    length: usize,
-    ep0_max: usize,
-) -> Option<usize> {
-    let setup = [
-        0x81,
-        0x06,
-        0x00,
-        0x22,
-        interface,
-        0x00,
-        (length & 0xFF) as u8,
-        ((length >> 8) & 0xFF) as u8,
-    ];
-    control_transfer(base, address, low_speed, &setup, true, length, ep0_max)
-}
+    fn set_configuration(
+        &mut self,
+        address: u8,
+        low_speed: bool,
+        value: u8,
+        ep0_max: usize,
+    ) -> bool {
+        let setup = [0x00, 0x09, value, 0x00, 0x00, 0x00, 0x00, 0x00];
+        self.control_transfer(address, low_speed, &setup, false, 0, ep0_max)
+            .is_some()
+    }
 
-unsafe fn set_address(base: u16, address: u8, low_speed: bool, ep0_max: usize) -> bool {
-    let setup = [0x00, 0x05, address, 0x00, 0x00, 0x00, 0x00, 0x00];
-    control_transfer(base, 0, low_speed, &setup, false, 0, ep0_max).is_some()
-}
+    fn hid_request(
+        &mut self,
+        address: u8,
+        low_speed: bool,
+        interface: u8,
+        request: u8,
+        value: u16,
+        ep0_max: usize,
+    ) -> bool {
+        let setup = [
+            0x21,
+            request,
+            (value & 0xFF) as u8,
+            ((value >> 8) & 0xFF) as u8,
+            interface,
+            0x00,
+            0x00,
+            0x00,
+        ];
+        self.control_transfer(address, low_speed, &setup, false, 0, ep0_max)
+            .is_some()
+    }
 
-unsafe fn set_configuration(
-    base: u16,
-    address: u8,
-    low_speed: bool,
-    value: u8,
-    ep0_max: usize,
-) -> bool {
-    let setup = [0x00, 0x09, value, 0x00, 0x00, 0x00, 0x00, 0x00];
-    control_transfer(base, address, low_speed, &setup, false, 0, ep0_max).is_some()
-}
-
-unsafe fn hid_request(
-    base: u16,
-    address: u8,
-    low_speed: bool,
-    interface: u8,
-    request: u8,
-    value: u16,
-    ep0_max: usize,
-) -> bool {
-    let setup = [
-        0x21,
-        request,
-        (value & 0xFF) as u8,
-        ((value >> 8) & 0xFF) as u8,
-        interface,
-        0x00,
-        0x00,
-        0x00,
-    ];
-    control_transfer(base, address, low_speed, &setup, false, 0, ep0_max).is_some()
-}
-
-/// SET_REPORT(Output) with a one-byte LED bitmap for a boot keyboard.
-unsafe fn set_keyboard_leds(
-    base: u16,
-    address: u8,
-    low_speed: bool,
-    interface: u8,
-    mask: u8,
-    ep0_max: usize,
-) -> bool {
-    *core::ptr::addr_of_mut!(CONTROLLER.data[0]) = mask;
-    let setup = [0x21, 0x09, 0x00, 0x02, interface, 0x00, 0x01, 0x00];
-    control_transfer(base, address, low_speed, &setup, false, 1, ep0_max).is_some()
+    /// SET_REPORT(Output) with a one-byte LED bitmap for a boot keyboard.
+    fn set_keyboard_leds(
+        &mut self,
+        address: u8,
+        low_speed: bool,
+        interface: u8,
+        mask: u8,
+        ep0_max: usize,
+    ) -> bool {
+        self.data[0] = mask;
+        let setup = [0x21, 0x09, 0x00, 0x02, interface, 0x00, 0x01, 0x00];
+        self.control_transfer(address, low_speed, &setup, false, 1, ep0_max)
+            .is_some()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -715,519 +713,597 @@ impl InterfaceInfo {
     }
 }
 
-fn has_usage(descriptor: &[u8], page: u8, usage: u8) -> bool {
-    let mut index = 0usize;
-    while index + 3 < descriptor.len() {
-        if descriptor[index] == 0x05
-            && descriptor[index + 1] == page
-            && descriptor[index + 2] == 0x09
-            && descriptor[index + 3] == usage
-        {
-            return true;
-        }
-        index += 1;
-    }
-    false
-}
-
-fn allocate_address() -> u8 {
-    unsafe {
+impl Host {
+    fn allocate_address(&mut self) -> Option<u8> {
         for _ in 0..127 {
-            let address = NEXT_ADDRESS;
-            NEXT_ADDRESS = if NEXT_ADDRESS >= 127 { 1 } else { NEXT_ADDRESS + 1 };
-            let mut used = false;
-            for index in 0..MAX_DEVICES {
-                if (*device(index)).used && (*device(index)).address == address {
-                    used = true;
-                    break;
-                }
-            }
-            if !used {
-                return address;
+            let address = self.next_address;
+            self.next_address = address % 127 + 1;
+            if !self.devices.iter().any(|d| d.used && d.address == address) {
+                return Some(address);
             }
         }
+        None
     }
-    1
-}
 
-fn has_device_on_port(port: usize) -> bool {
-    unsafe {
-        for index in 0..MAX_DEVICES {
-            let device = &*device(index);
-            if device.used && device.port as usize == port {
-                return true;
-            }
+    fn remove(&mut self, index: usize) {
+        let d = &mut self.devices[index];
+        if !d.used {
+            return;
         }
+        match d.kind {
+            DeviceKind::Keyboard => crate::keyboard::usb_disconnected(index),
+            DeviceKind::Mouse => crate::mouse::usb_disconnected(index),
+        }
+        d.used = false;
     }
-    false
-}
 
-fn remove_devices_on_port(base: u16, port: usize) {
-    unsafe {
+    fn remove_devices_on_port(&mut self, port: usize) {
         let mut removed = false;
         for index in 0..MAX_DEVICES {
-            let device = &mut *device(index);
-            if device.used && device.base == base && device.port as usize == port {
-                if device.kind == DeviceKind::Keyboard {
-                    crate::keyboard::usb_disconnected(index);
-                }
-                device.used = false;
+            let device = &self.devices[index];
+            if device.used && device.port as usize == port {
+                self.remove(index);
                 removed = true;
             }
         }
         if removed {
-            diagnostics::puts("[usb] device removed from port ");
-            diagnostics::put_dec(port as u64);
-            diagnostics::puts("\n");
-            rebuild_interrupt_chain(base);
-            refresh_presence();
+            diagnostics::record(
+                format_args!("[usb] device removed from port {port}\n"),
+                false,
+            );
+            self.rebuild_interrupt_chain();
         }
     }
-}
 
-unsafe fn rebuild_interrupt_chain(base: u16) {
-    // Stop the controller while the queue-head chain is edited so a frame
-    // cannot walk a half-written link.
-    let command = inw(base + USBCMD);
-    outw(base + USBCMD, command & !CMD_RUN);
-    for _ in 0..100 {
-        if inw(base + USBSTS) & STS_HCH != 0 {
-            break;
+    fn rebuild_interrupt_chain(&mut self) -> bool {
+        // Stop the controller while the queue-head chain is edited so a frame
+        // cannot walk a half-written link.
+        if self.failed || !Self::halt(self.endpoint, self.base) {
+            self.failed = true;
+            return false;
+        }
+        let mut first = TD_TERMINATE;
+        for index in (0..MAX_DEVICES).rev() {
+            let qh = head(index);
+            if self.devices[index].used {
+                // Preserve each active descriptor while editing horizontal links.
+                self.dma.write(qh, first);
+                first = self.schedule.address(qh) | 2;
+            } else {
+                self.dma.write(qh, TD_TERMINATE);
+                self.dma.write(qh + 4, TD_TERMINATE);
+            }
+        }
+        self.dma.write(CONTROL, first);
+        self.run()
+    }
+
+    /// Queue a finite batch so the host can collect input during a long
+    /// render or disk wait. Breadth-first links give every other endpoint
+    /// time on each frame. Never recycle part of a live chain.
+    fn arm_device(&mut self, index: usize) {
+        let device = &self.devices[index];
+        if self.failed || !device.used {
+            return;
+        }
+        for n in 0..HID_DEPTH {
+            let td = interrupt(index, n);
+            self.init_td(
+                td,
+                PID_IN,
+                device.address,
+                device.endpoint,
+                device.toggle ^ (n & 1 != 0),
+                device.max_packet,
+                schedule::report(index, n),
+                device.low_speed,
+            );
+            if n + 1 < HID_DEPTH {
+                self.dma
+                    .write(td, self.schedule.address(interrupt(index, n + 1)));
+            }
+        }
+        self.devices[index].consumed = 0;
+        fence(Ordering::Release);
+        self.dma
+            .write(head(index) + 4, self.schedule.address(interrupt(index, 0)));
+    }
+
+    fn enqueue_device(
+        &mut self,
+        port: usize,
+        address: u8,
+        endpoint: u8,
+        interface: u8,
+        max_packet: usize,
+        interval: u8,
+        low_speed: bool,
+        kind: DeviceKind,
+        report_protocol: bool,
+        layout: voryael_hid::MouseLayout,
+    ) -> bool {
+        if self.failed {
+            return false;
+        }
+        let slot = self.devices.iter().position(|d| !d.used);
+        let Some(slot) = slot else {
+            diagnostics::println("[usb] no free device slot");
+            return false;
+        };
+
+        let leds = crate::keyboard::led_mask();
+        let device = &mut self.devices[slot];
+        device.used = true;
+        device.kind = kind;
+        device.port = port as u8;
+        device.address = address;
+        device.endpoint = endpoint;
+        device.interface = interface;
+        device.max_packet = max_packet.clamp(1, 16);
+        device.interval = interval;
+        device.low_speed = low_speed;
+        device.toggle = false;
+        device.pending_error = false;
+        device.reports = 0;
+        device.report_protocol = report_protocol;
+        device.layout = layout;
+        device.last_leds = leds;
+
+        self.arm_device(slot);
+        if !self.rebuild_interrupt_chain() {
+            return false;
+        }
+        if kind == DeviceKind::Keyboard {
+            let _ = self.set_keyboard_leds(address, low_speed, interface, leds, 8);
+            if self.failed {
+                return false;
+            }
+        }
+
+        diagnostics::puts("[usb] HID ");
+        diagnostics::puts(match kind {
+            DeviceKind::Mouse => "mouse",
+            DeviceKind::Keyboard => "keyboard",
+        });
+        diagnostics::puts(" ready ep=");
+        diagnostics::put_hex((0x80 | endpoint) as u64);
+        diagnostics::puts(" packet=");
+        diagnostics::put_dec(self.devices[slot].max_packet as u64);
+        diagnostics::puts(" interval=");
+        diagnostics::put_dec(interval as u64);
+        diagnostics::puts(" addr=");
+        diagnostics::put_dec(address as u64);
+        diagnostics::puts(" protocol=");
+        diagnostics::puts(if report_protocol { "report" } else { "boot" });
+        diagnostics::puts("\n");
+        true
+    }
+
+    fn enumerate_device(&mut self, port: usize, address: u8, low_speed: bool) -> bool {
+        // First read the 8-byte prefix to learn the endpoint-0 packet size.
+        let Some(prefix_len) = self.get_descriptor(0, low_speed, 0x01, 8, 8) else {
+            diagnostics::println("[usb] device descriptor failed");
+            return false;
+        };
+        if prefix_len != 8 || self.data[..2] != [18, 1] {
+            diagnostics::println("[usb] short device descriptor");
+            return false;
+        }
+        let prefix: [u8; 8] = self.data[..8].try_into().unwrap();
+        let ep0_max = self.data[7] as usize;
+        let speed = if low_speed { 2 } else { 1 };
+        if !descriptors::ep0(speed, self.data[7]) {
+            return false;
+        }
+
+        let Some(device_len) = self.get_descriptor(0, low_speed, 0x01, 18, ep0_max) else {
+            diagnostics::println("[usb] full device descriptor failed");
+            return false;
+        };
+        if device_len != 18 || self.data[..8] != prefix || self.data[17] == 0 {
+            diagnostics::println("[usb] inconsistent device descriptor");
+            return false;
+        }
+        let device_class = self.data[4];
+        let vendor = u16::from_le_bytes([self.data[8], self.data[9]]);
+        let product = u16::from_le_bytes([self.data[10], self.data[11]]);
+        diagnostics::puts("[usb] device ");
+        diagnostics::put_hex(vendor as u64);
+        diagnostics::puts(":");
+        diagnostics::put_hex(product as u64);
+        diagnostics::puts(" ep0=");
+        diagnostics::put_dec(ep0_max as u64);
+        diagnostics::puts("\n");
+
+        if device_class == 0x09 {
+            diagnostics::println("[usb] hub ignored (hubs are not supported)");
+            return false;
+        }
+
+        if !self.set_address(address, low_speed, ep0_max) {
+            diagnostics::println("[usb] SET_ADDRESS failed");
+            return false;
         }
         wait_ticks(1);
-    }
 
-    let data = controller();
-    for index in 0..MAX_DEVICES {
-        // Preserve the active TD of every attached endpoint when relinking
-        // queue heads (including the descriptor just armed by enqueue_device).
-        if !(*device(index)).used {
-            (*data).interrupt_qh[index].element = TD_TERMINATE;
+        let Some(config_len) = self.get_descriptor(address, low_speed, 0x02, 9, ep0_max) else {
+            diagnostics::println("[usb] configuration prefix failed");
+            return false;
+        };
+        if config_len != 9 || self.data[..2] != [9, 2] {
+            diagnostics::println("[usb] short configuration prefix");
+            return false;
         }
-        (*data).interrupt_qh[index].horizontal = TD_TERMINATE;
-    }
-
-    let mut first = TD_TERMINATE;
-    let mut previous: Option<usize> = None;
-    for index in 0..MAX_DEVICES {
-        if !(*device(index)).used {
-            continue;
+        let total = u16::from_le_bytes([self.data[2], self.data[3]]) as usize;
+        if !(9..=MAX_DATA).contains(&total) {
+            diagnostics::println("[usb] unsupported configuration size");
+            return false;
         }
-        let qh_phys =
-            physical(core::ptr::addr_of_mut!((*data).interrupt_qh[index]) as usize) as u32 | 0x2;
-        if let Some(previous) = previous {
-            (*data).interrupt_qh[previous].horizontal = qh_phys;
-        } else {
-            first = qh_phys;
+        let prefix: [u8; 9] = self.data[..9].try_into().unwrap();
+        let Some(full_len) = self.get_descriptor(address, low_speed, 0x02, total, ep0_max) else {
+            diagnostics::println("[usb] full configuration failed");
+            return false;
+        };
+        if full_len != total
+            || self.data[..9] != prefix
+            || !descriptors::configuration(&self.data[..full_len])
+        {
+            diagnostics::println("[usb] invalid configuration");
+            return false;
         }
-        previous = Some(index);
-    }
-    (*data).control_qh.horizontal = first;
-    fence(Ordering::SeqCst);
 
-    outw(base + USBCMD, CMD_RUN);
-    wait_ticks(1);
-}
+        let config_value = self.data[5];
+        let mut offset = 0usize;
+        let mut current = InterfaceInfo::new();
+        let mut interfaces = [InterfaceInfo::new(); MAX_INTERFACES];
+        let mut interface_count = 0usize;
 
-/// Program the interrupt TD for one device and publish its queue head.
-unsafe fn arm_device(index: usize) {
-    let device = &mut *device(index);
-    let td = interrupt_td_ptr(index);
-    let report_phys = physical(report_ptr(index) as usize);
-    let packet = device.max_packet.clamp(1, 16);
-
-    core::ptr::write_volatile(core::ptr::addr_of_mut!((*td).link), TD_TERMINATE);
-    core::ptr::write_volatile(
-        core::ptr::addr_of_mut!((*td).status),
-        TD_ERROR_COUNTER | TD_ACTIVE | if device.low_speed { TD_LOW_SPEED } else { 0 },
-    );
-    core::ptr::write_volatile(
-        core::ptr::addr_of_mut!((*td).token),
-        PID_IN
-            | ((device.address as u32) << 8)
-            | ((device.endpoint as u32) << 15)
-            | ((device.toggle as u32) << 19)
-            | (((packet - 1) as u32) << 21),
-    );
-    core::ptr::write_volatile(core::ptr::addr_of_mut!((*td).buffer), report_phys as u32);
-
-    let qh = core::ptr::addr_of_mut!(CONTROLLER.interrupt_qh[index]);
-    core::ptr::write_volatile(
-        core::ptr::addr_of_mut!((*qh).element),
-        physical(td as usize) as u32,
-    );
-    fence(Ordering::SeqCst);
-}
-
-unsafe fn enqueue_device(
-    base: u16,
-    port: usize,
-    address: u8,
-    endpoint: u8,
-    interface: u8,
-    max_packet: usize,
-    interval: u8,
-    low_speed: bool,
-    kind: DeviceKind,
-    report_protocol: bool,
-    layout: voryael_hid::MouseLayout,
-) -> bool {
-    let slot = (0..MAX_DEVICES).find(|index| !(*device(*index)).used);
-    let Some(slot) = slot else {
-        diagnostics::println("[usb] no free device slot");
-        return false;
-    };
-
-    let leds = crate::keyboard::led_mask();
-    let device = &mut *device(slot);
-    device.used = true;
-    device.kind = kind;
-    device.base = base;
-    device.port = port as u8;
-    device.address = address;
-    device.endpoint = endpoint;
-    device.interface = interface;
-    device.max_packet = max_packet.clamp(1, 16);
-    device.interval = interval;
-    device.low_speed = low_speed;
-    device.toggle = false;
-    device.pending_error = false;
-    device.reports = 0;
-    device.report_protocol = report_protocol;
-    device.layout = layout;
-    device.last_leds = leds;
-
-    arm_device(slot);
-    rebuild_interrupt_chain(base);
-
-    match kind {
-        DeviceKind::Mouse => crate::mouse::set_usb_present(true),
-        DeviceKind::Keyboard => {
-            crate::keyboard::set_usb_present(true);
-            let _ = set_keyboard_leds(
-                base,
-                address,
-                low_speed,
-                interface,
-                leds,
-                8,
-            );
-        }
-    }
-
-    diagnostics::puts("[usb] HID ");
-    diagnostics::puts(match kind {
-        DeviceKind::Mouse => "mouse",
-        DeviceKind::Keyboard => "keyboard",
-    });
-    diagnostics::puts(" ready ep=");
-    diagnostics::put_hex((0x80 | endpoint) as u64);
-    diagnostics::puts(" packet=");
-    diagnostics::put_dec(device.max_packet as u64);
-    diagnostics::puts(" interval=");
-    diagnostics::put_dec(interval as u64);
-    diagnostics::puts(" addr=");
-    diagnostics::put_dec(address as u64);
-    diagnostics::puts(" protocol=");
-    diagnostics::puts(if report_protocol { "report" } else { "boot" });
-    diagnostics::puts("\n");
-    true
-}
-
-unsafe fn enumerate_device(base: u16, port: usize, address: u8, low_speed: bool) -> bool {
-    // First read the 8-byte prefix to learn the endpoint-0 packet size.
-    let Some(prefix_len) = get_descriptor(base, 0, low_speed, 0x01, 8, 8) else {
-        diagnostics::println("[usb] device descriptor failed");
-        return false;
-    };
-    if prefix_len < 8 {
-        diagnostics::println("[usb] short device descriptor");
-        return false;
-    }
-    let ep0_max = (CONTROLLER.data[7] as usize).clamp(8, 64);
-
-    let Some(device_len) = get_descriptor(base, 0, low_speed, 0x01, 18, ep0_max) else {
-        diagnostics::println("[usb] full device descriptor failed");
-        return false;
-    };
-    if device_len < 18 {
-        diagnostics::println("[usb] short full device descriptor");
-        return false;
-    }
-    let device_class = CONTROLLER.data[4];
-    let vendor = CONTROLLER.data[8] as u16 | ((CONTROLLER.data[9] as u16) << 8);
-    let product = CONTROLLER.data[10] as u16 | ((CONTROLLER.data[11] as u16) << 8);
-    diagnostics::puts("[usb] device ");
-    diagnostics::put_hex(vendor as u64);
-    diagnostics::puts(":");
-    diagnostics::put_hex(product as u64);
-    diagnostics::puts(" ep0=");
-    diagnostics::put_dec(ep0_max as u64);
-    diagnostics::puts("\n");
-
-    if device_class == 0x09 {
-        diagnostics::println("[usb] hub ignored (hubs are not supported)");
-        return false;
-    }
-
-    if !set_address(base, address, low_speed, ep0_max) {
-        diagnostics::println("[usb] SET_ADDRESS failed");
-        return false;
-    }
-    wait_ticks(1);
-
-    let Some(config_len) = get_descriptor(base, address, low_speed, 0x02, 9, ep0_max) else {
-        diagnostics::println("[usb] configuration prefix failed");
-        return false;
-    };
-    if config_len < 9 {
-        diagnostics::println("[usb] short configuration prefix");
-        return false;
-    }
-    let total = (CONTROLLER.data[2] as usize) | ((CONTROLLER.data[3] as usize) << 8);
-    let total = total.clamp(9, MAX_DATA);
-    let Some(full_len) = get_descriptor(base, address, low_speed, 0x02, total, ep0_max) else {
-        diagnostics::println("[usb] full configuration failed");
-        return false;
-    };
-    if full_len < 9 {
-        diagnostics::println("[usb] short configuration");
-        return false;
-    }
-
-    let config_value = CONTROLLER.data[5];
-    let mut offset = 0usize;
-    let mut current = InterfaceInfo::new();
-    let mut interfaces = [InterfaceInfo::new(); MAX_INTERFACES];
-    let mut interface_count = 0usize;
-
-    while offset + 2 <= total && offset + 2 <= full_len {
-        let length = CONTROLLER.data[offset] as usize;
-        if length < 2 || offset + length > total || offset + length > full_len {
-            break;
-        }
-        let kind = CONTROLLER.data[offset + 1];
-        match kind {
-            0x04 if length >= 9 => {
-                if current.hid && interface_count < MAX_INTERFACES {
-                    interfaces[interface_count] = current;
-                    interface_count += 1;
-                }
-                current = InterfaceInfo::new();
-                let class = CONTROLLER.data[offset + 5];
-                let protocol = CONTROLLER.data[offset + 7];
-                current.number = CONTROLLER.data[offset + 2];
-                current.protocol = protocol;
-                current.boot = CONTROLLER.data[offset + 6] == 1;
-                current.hid = class == 0x03;
+        while offset + 2 <= total && offset + 2 <= full_len {
+            let length = self.data[offset] as usize;
+            if length < 2 || offset + length > total || offset + length > full_len {
+                break;
             }
-            0x21 if current.hid && length >= 9 => {
-                for descriptor in CONTROLLER.data[offset + 6..offset + length].chunks_exact(3) {
-                    if descriptor[0] == 0x22 {
-                        current.report_len = u16::from_le_bytes([descriptor[1], descriptor[2]]) as usize;
+            let kind = self.data[offset + 1];
+            match kind {
+                0x04 if length >= 9 => {
+                    if current.hid && interface_count < MAX_INTERFACES {
+                        interfaces[interface_count] = current;
+                        interface_count += 1;
+                    }
+                    current = InterfaceInfo::new();
+                    let class = self.data[offset + 5];
+                    let protocol = self.data[offset + 7];
+                    current.number = self.data[offset + 2];
+                    current.protocol = protocol;
+                    current.boot = self.data[offset + 6] == 1;
+                    current.hid = class == 0x03 && self.data[offset + 3] == 0;
+                }
+                0x21 if current.hid && length >= 9 => {
+                    for descriptor in self.data[offset + 6..offset + length].chunks_exact(3) {
+                        if descriptor[0] == 0x22 {
+                            current.report_len =
+                                u16::from_le_bytes([descriptor[1], descriptor[2]]) as usize;
+                        }
+                    }
+                }
+                0x05 if length >= 7 && current.hid => {
+                    let address = self.data[offset + 2];
+                    let attributes = self.data[offset + 3];
+                    let packet =
+                        u16::from_le_bytes([self.data[offset + 4], self.data[offset + 5]]) as usize;
+                    if address & 0xf0 == 0x80
+                        && attributes == 0x03
+                        && descriptors::interrupt_packet(
+                            speed,
+                            packet as u16,
+                            self.data[offset + 6],
+                        )
+                    {
+                        current.endpoint = address & 0x0F;
+                        current.max_packet = packet.min(16);
+                        current.interval = self.data[offset + 6];
+                    }
+                }
+                _ => {}
+            }
+            offset += length;
+        }
+        if current.hid && interface_count < MAX_INTERFACES {
+            interfaces[interface_count] = current;
+            interface_count += 1;
+        }
+
+        if interface_count == 0 {
+            diagnostics::println("[usb] no HID interface found");
+            return false;
+        }
+
+        if !self.set_configuration(address, low_speed, config_value, ep0_max) {
+            diagnostics::println("[usb] SET_CONFIGURATION failed");
+            return false;
+        }
+        let mut chosen: Option<(InterfaceInfo, DeviceKind, bool, voryael_hid::MouseLayout)> = None;
+        for candidate in interfaces.iter().take(interface_count) {
+            if !candidate.valid() {
+                continue;
+            }
+            let mut kind = match (candidate.boot, candidate.protocol) {
+                (true, 1) if candidate.max_packet >= 8 => Some(DeviceKind::Keyboard),
+                (true, 2) if candidate.max_packet >= 3 => Some(DeviceKind::Mouse),
+                _ => None,
+            };
+            let mut report_protocol = false;
+            let mut layout = UsbDevice::new().layout;
+
+            if (kind.is_none() || kind == Some(DeviceKind::Mouse))
+                && (1..=MAX_DATA).contains(&candidate.report_len)
+            {
+                if let Some(length) = self.get_report_descriptor(
+                    address,
+                    low_speed,
+                    candidate.number,
+                    candidate.report_len,
+                    ep0_max,
+                ) {
+                    if length != candidate.report_len {
+                        continue;
+                    }
+                    let descriptor = &self.data[..length];
+                    if let Some(parsed) = voryael_hid::parse_mouse(descriptor) {
+                        kind = Some(DeviceKind::Mouse);
+                        report_protocol = true;
+                        layout = parsed;
+                    } else if kind.is_none()
+                        && candidate.max_packet >= 8
+                        && voryael_hid::boot_keyboard_layout(descriptor)
+                    {
+                        kind = Some(DeviceKind::Keyboard);
                     }
                 }
             }
-            0x05 if length >= 7 && current.hid => {
-                let address = CONTROLLER.data[offset + 2];
-                let attributes = CONTROLLER.data[offset + 3];
-                let packet = (CONTROLLER.data[offset + 4] as usize)
-                    | ((CONTROLLER.data[offset + 5] as usize) << 8);
-                if address & 0x80 != 0 && attributes & 0x03 == 0x03 {
-                    current.endpoint = address & 0x0F;
-                    current.max_packet = (packet & 0x7FF).clamp(1, 16);
-                    current.interval = CONTROLLER.data[offset + 6];
+
+            let Some(kind) = kind else {
+                continue;
+            };
+            // Prefer an explicit mouse, then a keyboard, then anything usable.
+            let better = match chosen {
+                None => true,
+                Some((_, existing, _, _)) => {
+                    (existing != DeviceKind::Mouse && kind == DeviceKind::Mouse)
+                        || (existing == DeviceKind::Keyboard
+                            && kind == DeviceKind::Keyboard
+                            && candidate.protocol == 1)
                 }
-            }
-            _ => {}
-        }
-        offset += length;
-    }
-    if current.hid && interface_count < MAX_INTERFACES {
-        interfaces[interface_count] = current;
-        interface_count += 1;
-    }
-
-    if interface_count == 0 {
-        diagnostics::println("[usb] no HID interface found");
-        return false;
-    }
-
-    if !set_configuration(base, address, low_speed, config_value, ep0_max) {
-        diagnostics::println("[usb] SET_CONFIGURATION failed");
-        return false;
-    }
-    let mut chosen: Option<(InterfaceInfo, DeviceKind, bool, voryael_hid::MouseLayout)> = None;
-    for candidate in interfaces.iter().take(interface_count) {
-        if !candidate.valid() {
-            continue;
-        }
-        let mut kind = match candidate.protocol {
-            1 => Some(DeviceKind::Keyboard),
-            2 => Some(DeviceKind::Mouse),
-            _ => None,
-        };
-        let mut report_protocol = false;
-        let mut layout = UsbDevice::new().layout;
-
-        if (kind.is_none() || kind == Some(DeviceKind::Mouse)) && (1..=MAX_DATA).contains(&candidate.report_len) {
-            if let Some(length) =
-                get_report_descriptor(base, address, low_speed, candidate.number, candidate.report_len, ep0_max)
-            {
-                let descriptor = &CONTROLLER.data[..length.min(MAX_DATA)];
-                if let Some(parsed) = voryael_hid::parse_mouse(descriptor) {
-                    kind = Some(DeviceKind::Mouse);
-                    report_protocol = true;
-                    layout = parsed;
-                } else if kind.is_none() && has_usage(descriptor, 0x01, 0x06) {
-                    kind = Some(DeviceKind::Keyboard);
-                }
+            };
+            if better {
+                chosen = Some((*candidate, kind, report_protocol, layout));
             }
         }
 
-        let Some(kind) = kind else {
-            continue;
+        let Some((candidate, kind, report_protocol, layout)) = chosen else {
+            diagnostics::println("[usb] no supported HID keyboard or mouse found");
+            return false;
         };
-        // Prefer an explicit mouse, then a keyboard, then anything usable.
-        let better = match chosen {
-            None => true,
-            Some((_, existing, _, _)) => {
-                (existing != DeviceKind::Mouse && kind == DeviceKind::Mouse)
-                    || (existing == DeviceKind::Keyboard && kind == DeviceKind::Keyboard && candidate.protocol == 1)
-            }
-        };
-        if better {
-            chosen = Some((*candidate, kind, report_protocol, layout));
+
+        let _ = self.hid_request(address, low_speed, candidate.number, 0x0A, 0, ep0_max); // SET_IDLE(0)
+        let protocol = u16::from(report_protocol);
+        if candidate.boot
+            && !self.hid_request(
+                address,
+                low_speed,
+                candidate.number,
+                0x0B,
+                protocol,
+                ep0_max,
+            )
+        {
+            diagnostics::println("[usb] SET_PROTOCOL failed");
+            return false;
+        }
+
+        self.enqueue_device(
+            port,
+            address,
+            candidate.endpoint,
+            candidate.number,
+            candidate.max_packet,
+            candidate.interval,
+            low_speed,
+            kind,
+            report_protocol,
+            layout,
+        )
+    }
+
+    /// Keep a rejected device from responding at address zero (or at an
+    /// address we might reuse). Never clear a pending connection change.
+    unsafe fn disable_port(&mut self, port: u16) {
+        if self.failed || !self.endpoint.io_mastering() {
+            self.failed = true;
+            return;
+        }
+        port_clr(self.base, port, PORT_PED);
+        let status = inw(self.base + port);
+        if status & PORT_PED != 0 {
+            self.failed = true;
+        } else if status & PORT_PEDC != 0 {
+            port_clr(self.base, port, PORT_PEDC);
         }
     }
 
-    let Some((candidate, kind, report_protocol, layout)) = chosen else {
-        diagnostics::println("[usb] no supported HID keyboard or mouse found");
-        return false;
-    };
+    unsafe fn service_port(&mut self, port_index: usize, port: u16, force: bool) {
+        let base = self.base;
+        let status = inw(base + port);
+        if status == u16::MAX {
+            self.failed = true;
+            return;
+        }
+        let changed = status & (PORT_CSC | PORT_PEDC) != 0;
+        if !changed && !force {
+            return;
+        }
+        if changed {
+            port_clr(base, port, status & PORT_RWC);
+        }
 
-    let _ = hid_request(base, address, low_speed, candidate.number, 0x0A, 0, ep0_max); // SET_IDLE(0)
-    let protocol = u16::from(report_protocol);
-    if candidate.boot && !hid_request(base, address, low_speed, candidate.number, 0x0B, protocol, ep0_max) {
-        diagnostics::println("[usb] SET_PROTOCOL failed");
-        return false;
-    }
+        // Disconnect and reconnect can both have happened between polls.
+        // A surviving address must never be attributed to the replacement.
+        if status & PORT_CSC != 0 || status & (PORT_CCS | PORT_PED) != PORT_CCS | PORT_PED {
+            self.remove_devices_on_port(port_index);
+        }
+        if self.failed
+            || inw(base + port) & PORT_CCS == 0
+            || self
+                .devices
+                .iter()
+                .any(|d| d.used && d.port as usize == port_index)
+        {
+            return;
+        }
 
-    enqueue_device(
-        base,
-        port,
-        address,
-        candidate.endpoint,
-        candidate.number,
-        candidate.max_packet,
-        candidate.interval,
-        low_speed,
-        kind,
-        report_protocol,
-        layout,
-    )
-}
-
-unsafe fn service_port(base: u16, port_index: usize, port: u16, force: bool) {
-    let status = inw(base + port);
-    let changed = status & (PORT_CSC | PORT_PEDC) != 0;
-    if !changed && !force {
-        return;
-    }
-    if changed {
-        port_clear_change(base, port);
-    }
-
-    let status = inw(base + port);
-    if status & PORT_CCS == 0 {
-        remove_devices_on_port(base, port_index);
-        return;
-    }
-    if has_device_on_port(port_index) {
-        return;
-    }
-
-    let Some(status) = reset_port(base, port) else {
+        let Some(status) = reset_port(base, port) else {
+            self.disable_port(port);
+            diagnostics::puts("[usb] port ");
+            diagnostics::put_dec(port_index as u64);
+            diagnostics::puts(" did not enumerate\n");
+            return;
+        };
+        let low_speed = status & PORT_LSDA != 0;
         diagnostics::puts("[usb] port ");
         diagnostics::put_dec(port_index as u64);
-        diagnostics::puts(" did not enumerate\n");
-        return;
-    };
-    let low_speed = status & PORT_LSDA != 0;
-    diagnostics::puts("[usb] port ");
-    diagnostics::put_dec(port_index as u64);
-    diagnostics::puts(" enabled status=");
-    diagnostics::put_hex(status as u64);
-    diagnostics::puts(" speed=");
-    diagnostics::puts(if low_speed { "low" } else { "full" });
-    diagnostics::puts("\n");
+        diagnostics::puts(" enabled status=");
+        diagnostics::put_hex(status as u64);
+        diagnostics::puts(" speed=");
+        diagnostics::puts(if low_speed { "low" } else { "full" });
+        diagnostics::puts("\n");
 
-    let address = allocate_address();
-    let _ = enumerate_device(base, port_index, address, low_speed);
-    // The reset above raises connect-change again; clear it so an unsupported
-    // device (for example a hub) is not reset on every poll.
-    port_clear_change(base, port);
-}
-
-/// Poll interrupt endpoints and service hotplug. Called from the shell loop.
-pub fn poll() {
-    crate::xhci::poll();
-    let base = unsafe { CONTROLLER_BASE };
-    if base == 0 {
-        return;
-    }
-
-    for index in 0..MAX_DEVICES {
-        poll_device(index);
-    }
-
-    for (port_index, port) in PORTS.iter().enumerate() {
-        let status = unsafe { inw(base + *port) };
-        if status & (PORT_CSC | PORT_PEDC) != 0 {
-            unsafe { service_port(base, port_index, *port, false) };
+        let accepted = self
+            .allocate_address()
+            .is_some_and(|address| self.enumerate_device(port_index, address, low_speed));
+        if self.failed || !self.endpoint.io_mastering() {
+            self.failed = true;
+            return;
+        }
+        let after = inw(base + port);
+        if after == u16::MAX {
+            self.failed = true;
+            return;
+        }
+        // Never acknowledge a connect change that arrived during the
+        // transfer waits. The next pass must enumerate the new device.
+        if !accepted || after & (PORT_CCS | PORT_CSC | PORT_PED) != PORT_CCS | PORT_PED {
+            self.remove_devices_on_port(port_index);
+            self.disable_port(port);
         }
     }
-}
 
-fn poll_device(index: usize) {
-    unsafe {
-        let device = &mut *device(index);
+    fn service(mut self, force: bool) {
+        if !self.endpoint.io_mastering()
+            || unsafe { inw(self.base + USBSTS) } & (STS_FATAL | STS_HCH) != 0
+        {
+            self.failed = true;
+        }
+        for (index, port) in PORTS.into_iter().enumerate() {
+            if self.failed {
+                break;
+            }
+            // SAFETY: this task has the only controller owner and checked its
+            // live PCI assignment before servicing either root port.
+            unsafe {
+                self.service_port(index, port, force);
+            }
+        }
+        for index in 0..MAX_DEVICES {
+            if self.failed {
+                break;
+            }
+            self.poll_device(index);
+        }
+        if self.failed {
+            self.retire();
+        } else {
+            let mut flags = 0;
+            for d in self.devices.iter().filter(|d| d.used) {
+                flags |= if d.kind == DeviceKind::Keyboard {
+                    KEYBOARD
+                } else {
+                    MOUSE
+                };
+            }
+            *HOST.lock() = Some(self);
+            if PRESENT.swap(flags, Ordering::AcqRel) != flags {
+                refresh_presence();
+            }
+        }
+    }
+
+    fn poll_device(&mut self, index: usize) {
+        let device = &mut self.devices[index];
         if !device.used {
             return;
         }
-        let td = interrupt_td_ptr(index);
-        let status = core::ptr::read_volatile(core::ptr::addr_of!((*td).status));
-        if status & TD_ACTIVE != 0 {
-            return;
-        }
-
-        let nak = status & TD_NAK != 0;
-        let error = status & TD_ERROR != 0;
-        if error || nak {
-            if error && !device.pending_error {
-                device.pending_error = true;
-                diagnostics::puts("[usb] transfer error status=");
-                diagnostics::put_hex(status as u64);
-                diagnostics::puts("\n");
+        while device.consumed < HID_DEPTH {
+            let n = device.consumed;
+            let td = interrupt(index, n);
+            let status = self.dma.read::<u32>(td + 4);
+            if status & TD_ACTIVE != 0 {
+                break;
             }
-            // A NAK is normal for an idle interrupt endpoint and must not
-            // advance the data toggle.
-            rearm(index, !nak);
-            return;
-        }
-
-        device.pending_error = false;
-        let length = ((status + 1) & TD_ACTUAL_LEN) as usize;
-        let report_len = length.min(device.max_packet).min(16);
-        if report_len > 0 {
-            let report = &*core::ptr::addr_of!(CONTROLLER.reports[index].0);
+            if status & (TD_ERROR | TD_NAK) != 0 {
+                if status & TD_ERROR != 0 && !device.pending_error {
+                    device.pending_error = true;
+                    diagnostics::record(
+                        format_args!("[usb] transfer error status={status:#x}\n"),
+                        false,
+                    );
+                }
+                // Halt before replacing a stalled batch. The failing packet
+                // did not consume a toggle; preceding reports already did.
+                if !Self::halt(self.endpoint, self.base) {
+                    self.failed = true;
+                    return;
+                }
+                self.arm_device(index);
+                self.run();
+                return;
+            }
+            let link = self.dma.read::<u32>(head(index) + 4);
+            if link == self.schedule.address(td) {
+                break; // Status writeback precedes queue head advancement.
+            }
+            if link != TD_TERMINATE
+                && !(n + 1..HID_DEPTH)
+                    .any(|later| self.schedule.address(interrupt(index, later)) == link)
+            {
+                self.failed = true;
+                return;
+            }
+            fence(Ordering::Acquire);
+            device.pending_error = false;
+            let report_len = (status.wrapping_add(1) & TD_ACTUAL_LEN) as usize;
+            if report_len > device.max_packet {
+                self.failed = true;
+                return;
+            }
+            device.toggle = !device.toggle;
+            device.consumed += 1;
+            if report_len == 0 {
+                continue;
+            }
+            let mut bytes = [0; 16];
+            self.dma
+                .load(schedule::report(index, n), &mut bytes[..report_len]);
+            let report = &bytes;
             match device.kind {
                 DeviceKind::Keyboard => {
                     crate::keyboard::usb_report(index, report, report_len);
                 }
                 DeviceKind::Mouse if device.report_protocol => {
-                    if let Some(decoded) = voryael_hid::decode_mouse(&device.layout, &report[..report_len]) {
+                    if let Some(decoded) =
+                        voryael_hid::decode_mouse(&device.layout, &report[..report_len])
+                    {
                         crate::mouse::usb_input(
+                            index,
                             decoded.buttons,
                             decoded.dx,
                             decoded.dy,
@@ -1236,89 +1312,98 @@ fn poll_device(index: usize) {
                         );
                     }
                 }
-                DeviceKind::Mouse => crate::mouse::usb_report(report, report_len),
+                DeviceKind::Mouse => crate::mouse::usb_report(index, report, report_len),
             }
-            device.reports += 1;
+            device.reports = device.reports.saturating_add(1);
         }
 
+        if self.devices[index].consumed == HID_DEPTH {
+            self.arm_device(index);
+        }
+        let device = &self.devices[index];
         if device.kind == DeviceKind::Keyboard {
             let leds = crate::keyboard::led_mask();
             if leds != device.last_leds {
-                let base = device.base;
                 let address = device.address;
                 let low_speed = device.low_speed;
                 let interface = device.interface;
-                if set_keyboard_leds(base, address, low_speed, interface, leds, 8) {
-                    device.last_leds = leds;
+                if self.set_keyboard_leds(address, low_speed, interface, leds, 8) {
+                    self.devices[index].last_leds = leds;
                 }
             }
         }
-
-        rearm(index, true);
     }
 }
 
-unsafe fn rearm(index: usize, advance_toggle: bool) {
-    let device = &mut *device(index);
-    if !device.used {
-        return;
+/// Poll interrupt endpoints and service hotplug on the BSP.
+pub fn poll() {
+    crate::xhci::poll();
+    let host = HOST.lock().take();
+    if let Some(host) = host {
+        host.service(false);
     }
-    if advance_toggle {
-        device.toggle = !device.toggle;
+}
+
+/// Inspect owned DMA memory on every S0 wake. When the queues are quiet,
+/// check controller health and port changes every 250 ms. Always return to
+/// the regular driver for PCI validation before consuming a completion.
+pub(crate) fn poll_standby(next_check: &mut u64) -> bool {
+    let now = timer::ticks();
+    if now >= *next_check {
+        *next_check = now.saturating_add(25);
+    } else if !crate::xhci::wake_pending() {
+        let ready = HOST.lock().as_ref().is_some_and(|host| {
+            host.devices.iter().enumerate().any(|(i, device)| {
+                device.used && (device.consumed >= HID_DEPTH
+                    || host.dma.read::<u32>(interrupt(i, device.consumed) + 4) & TD_ACTIVE == 0)
+            })
+        });
+        if !ready { return false; }
     }
-    let td = interrupt_td_ptr(index);
-    let report_phys = physical(report_ptr(index) as usize);
-    let packet = device.max_packet.clamp(1, 16);
-    core::ptr::write_volatile(
-        core::ptr::addr_of_mut!((*td).status),
-        TD_ERROR_COUNTER | TD_ACTIVE | if device.low_speed { TD_LOW_SPEED } else { 0 },
-    );
-    core::ptr::write_volatile(
-        core::ptr::addr_of_mut!((*td).token),
-        PID_IN
-            | ((device.address as u32) << 8)
-            | ((device.endpoint as u32) << 15)
-            | ((device.toggle as u32) << 19)
-            | (((packet - 1) as u32) << 21),
-    );
-    core::ptr::write_volatile(core::ptr::addr_of_mut!((*td).buffer), report_phys as u32);
-    let qh = core::ptr::addr_of_mut!(CONTROLLER.interrupt_qh[index]);
-    core::ptr::write_volatile(
-        core::ptr::addr_of_mut!((*qh).element),
-        physical(td as usize) as u32,
-    );
-    fence(Ordering::SeqCst);
+    poll();
+    true
+}
+
+pub(crate) fn check_suspend() -> Result<()> {
+    if QUARANTINE.lock().is_some() {
+        return Err("UHCI DMA ownership uncertain; restart required");
+    }
+    Ok(())
+}
+
+pub(crate) fn shutdown() {
+    let host = HOST.lock().take();
+    if let Some(host) = host {
+        host.retire();
+    }
+}
+
+/// Snapshot the active HID counters without holding a driver lock while
+/// writing the serial console.
+pub(crate) fn report() {
+    let slots = HOST.lock().as_ref().map(|h| {
+        h.devices
+            .each_ref()
+            .map(|d| d.used.then_some((d.port, d.reports)))
+    });
+    if let Some(slots) = slots {
+        for (port, reports) in slots.into_iter().flatten() {
+            diagnostics::record(format_args!("[usb] port={port} reports={reports}\n"), false);
+        }
+    }
 }
 
 /// Whether a USB HID mouse has been enumerated and is being polled.
 pub fn present() -> bool {
-    if crate::xhci::mouse() {return true;}
-    unsafe {
-        for index in 0..MAX_DEVICES {
-            let device = &*device(index);
-            if device.used && device.kind == DeviceKind::Mouse {
-                return true;
-            }
-        }
-    }
-    false
+    crate::xhci::mouse() || PRESENT.load(Ordering::Acquire) & MOUSE != 0
 }
 
 /// Whether a USB HID keyboard has been enumerated and is being polled.
 pub fn keyboard_present() -> bool {
-    if crate::xhci::keyboard() {return true;}
-    unsafe {
-        for index in 0..MAX_DEVICES {
-            let device = &*device(index);
-            if device.used && device.kind == DeviceKind::Keyboard {
-                return true;
-            }
-        }
-    }
-    false
+    crate::xhci::keyboard() || PRESENT.load(Ordering::Acquire) & KEYBOARD != 0
 }
 
-pub(crate) fn refresh_presence(){
+pub(crate) fn refresh_presence() {
     crate::keyboard::set_usb_present(keyboard_present());
     crate::mouse::set_usb_present(present());
 }

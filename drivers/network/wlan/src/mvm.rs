@@ -73,39 +73,40 @@ pub const MGMT_TID: u8 = 15;
 /// Reorder-data BAID meaning "no block-ack session".
 pub const INVALID_BAID: u8 = 0x7F;
 
-/// Little-endian command builder.
-#[derive(Default)]
-pub struct Cmd(pub Vec<u8>);
+/// MAC_CONTEXT is the longest fixed MVM command. The only variable
+/// commands, scan and TX, reserve their checked size before encoding.
+pub type Command = arrayvec::ArrayVec<u8, 148>;
+struct Cmd<B = Command>(B);
 
 impl Cmd {
-    pub fn new() -> Cmd {
-        Cmd(Vec::with_capacity(64))
+    fn new() -> Self {
+        Self(Command::new())
     }
-    pub fn u8(&mut self, v: u8) -> &mut Self {
-        self.0.push(v);
+}
+
+impl<B: Default + Extend<u8>> Cmd<B> {
+    fn u8(&mut self, v: u8) -> &mut Self {
+        self.0.extend([v]);
         self
     }
-    pub fn u16(&mut self, v: u16) -> &mut Self {
-        self.0.extend_from_slice(&v.to_le_bytes());
+    fn u16(&mut self, v: u16) -> &mut Self {
+        self.bytes(&v.to_le_bytes())
+    }
+    fn u32(&mut self, v: u32) -> &mut Self {
+        self.bytes(&v.to_le_bytes())
+    }
+    fn u64(&mut self, v: u64) -> &mut Self {
+        self.bytes(&v.to_le_bytes())
+    }
+    fn bytes(&mut self, b: &[u8]) -> &mut Self {
+        self.0.extend(b.iter().copied());
         self
     }
-    pub fn u32(&mut self, v: u32) -> &mut Self {
-        self.0.extend_from_slice(&v.to_le_bytes());
+    fn zeros(&mut self, n: usize) -> &mut Self {
+        self.0.extend(core::iter::repeat_n(0, n));
         self
     }
-    pub fn u64(&mut self, v: u64) -> &mut Self {
-        self.0.extend_from_slice(&v.to_le_bytes());
-        self
-    }
-    pub fn bytes(&mut self, b: &[u8]) -> &mut Self {
-        self.0.extend_from_slice(b);
-        self
-    }
-    pub fn zeros(&mut self, n: usize) -> &mut Self {
-        self.0.resize(self.0.len() + n, 0);
-        self
-    }
-    pub fn done(&mut self) -> Vec<u8> {
+    fn done(&mut self) -> B {
         core::mem::take(&mut self.0)
     }
 }
@@ -135,7 +136,7 @@ pub fn phy_context(
     width: u8,
     ctrl_pos: u8,
     rx_ant: u32,
-) -> Vec<u8> {
+) -> Command {
     let chains = (rx_ant & 3).count_ones();
     let rxchain = ((rx_ant & 3) << 1) | (chains << 10) | (chains << 12);
     Cmd::new()
@@ -154,7 +155,7 @@ pub fn phy_context(
 }
 
 /// BINDING_CONTEXT_CMD v2 (with lmac id).
-pub fn binding(action: u32) -> Vec<u8> {
+pub fn binding(action: u32) -> Command {
     Cmd::new()
         .u32(id_color(PHY_ID))
         .u32(action)
@@ -191,7 +192,7 @@ pub struct MacParams<'a> {
 }
 
 /// MAC_CONTEXT_CMD for a BSS station.
-pub fn mac_context(p: &MacParams) -> Vec<u8> {
+pub fn mac_context(p: &MacParams) -> Command {
     const FILTER_ACCEPT_GRP: u32 = 1 << 2;
     const FILTER_IN_BEACON: u32 = 1 << 6;
     let mut c = Cmd::new();
@@ -306,7 +307,7 @@ pub fn add_sta(
     flags: (u32, u32),
     tid_disable: u16,
     uapsd: bool,
-) -> Vec<u8> {
+) -> Command {
     const MODIFY_UAPSD_ACS: u8 = 1 << 2;
     Cmd::new()
         .u8(modify as u8)
@@ -337,7 +338,7 @@ pub fn add_sta(
 
 /// ADD_STA modify of only the per-TID TX aggregation mask
 /// (STA_MODIFY_TID_DISABLE_TX), as `iwl_mvm_sta_tx_agg` sends it.
-pub fn add_sta_tid_disable(tid_disable: u16) -> Vec<u8> {
+pub fn add_sta_tid_disable(tid_disable: u16) -> Command {
     let mut c = add_sta(true, [0; 6], 0, (0, 0), tid_disable, false);
     c[17] = 1 << 1; // modify mask
     c
@@ -345,7 +346,7 @@ pub fn add_sta_tid_disable(tid_disable: u16) -> Vec<u8> {
 
 /// ADD_STA modify starting (or stopping) a receive block-ack session
 /// (`iwl_mvm_fw_baid_op_sta`). The response status carries the BAID.
-pub fn add_sta_rx_ba(start: bool, tid: u8, ssn: u16, win: u16) -> Vec<u8> {
+pub fn add_sta_rx_ba(start: bool, tid: u8, ssn: u16, win: u16) -> Command {
     const MODIFY_ADD_BA_TID: u8 = 1 << 3;
     const MODIFY_REMOVE_BA_TID: u8 = 1 << 4;
     let mut c = add_sta(true, [0; 6], 0, (0, 0), 0, false);
@@ -375,7 +376,7 @@ const BAID_ACTION_REMOVE: u32 = 2;
 /// RX_BAID_ALLOCATION_CONFIG_CMD alloc (`iwl_rx_baid_cfg_cmd`, 16 bytes):
 /// action, sta_id_mask, tid, 3 reserved, ssn, win_size. The response is
 /// the BAID as a u32.
-pub fn rx_baid_alloc(tid: u8, ssn: u16, win: u16) -> Vec<u8> {
+pub fn rx_baid_alloc(tid: u8, ssn: u16, win: u16) -> Command {
     Cmd::new()
         .u32(BAID_ACTION_ALLOC)
         .u32(1 << AP_STA_ID)
@@ -388,7 +389,7 @@ pub fn rx_baid_alloc(tid: u8, ssn: u16, win: u16) -> Vec<u8> {
 
 /// RX_BAID_ALLOCATION_CONFIG_CMD remove: v1 names the BAID, v2 the
 /// station mask and TID. Padded to the 16-byte command size.
-pub fn rx_baid_remove(ver: u8, baid: u8, tid: u8) -> Vec<u8> {
+pub fn rx_baid_remove(ver: u8, baid: u8, tid: u8) -> Command {
     let mut c = Cmd::new();
     c.u32(BAID_ACTION_REMOVE);
     if ver >= 2 {
@@ -409,7 +410,7 @@ pub fn rx_baid_resp(r: &[u8]) -> Option<u8> {
 /// the antenna with the Bluetooth core of the same card (mode NW, the
 /// Linux default modules: MPLUT, sync to SCO, high-band retention);
 /// without, WiFi owns the antenna (mode WIFI).
-pub fn bt_coex(enabled: bool) -> Vec<u8> {
+pub fn bt_coex(enabled: bool) -> Command {
     const MODE_NW: u32 = 1;
     const MODE_WIFI: u32 = 3;
     const MPLUT: u32 = 1 << 0;
@@ -427,7 +428,7 @@ pub fn bt_coex(enabled: bool) -> Vec<u8> {
 
 /// SOC_CONFIGURATION v2. Bits 2..3 select the LTR apply delay; bit 1
 /// reports a low-latency crystal and bit 0 a discrete PCIe adapter.
-pub fn soc_configuration(platform: crate::fw::Platform) -> Vec<u8> {
+pub fn soc_configuration(platform: crate::fw::Platform) -> Command {
     use crate::fw::Platform;
     let (flags, stabilization) = match platform {
         Platform::Ty => (1, 500),
@@ -438,7 +439,7 @@ pub fn soc_configuration(platform: crate::fw::Platform) -> Vec<u8> {
 }
 
 /// POWER_TABLE_CMD (`iwl_device_power_cmd`): device-wide power save.
-pub fn device_power(ps: bool) -> Vec<u8> {
+pub fn device_power(ps: bool) -> Command {
     Cmd::new().u16(ps as u16).u16(0).done()
 }
 
@@ -446,7 +447,7 @@ pub fn device_power(ps: bool) -> Vec<u8> {
 /// MAC, as `iwl_mvm_power_build_cmd` fills it in the "balanced" scheme:
 /// power management always on, power save while associated, low-power RX,
 /// and 100 ms of traffic keeping the radio awake. uAPSD stays off.
-pub fn mac_power(ps: bool, beacon_int: u16, dtim: u8) -> Vec<u8> {
+pub fn mac_power(ps: bool, beacon_int: u16, dtim: u8) -> Command {
     const PM_ENA: u16 = 1 << 1;
     const PS_ENA: u16 = 1 << 0;
     const LPRX_ENA: u16 = 1 << 11;
@@ -484,7 +485,7 @@ pub fn mac_power(ps: bool, beacon_int: u16, dtim: u8) -> Vec<u8> {
 /// BEACON_FILTER_CONFIG_CMD (`iwl_beacon_filter_cmd`) with the Linux
 /// defaults: v3 is 11 words, v4 adds the absolute RSSI thresholds.
 /// Beacons that change nothing we track are dropped by the firmware.
-pub fn beacon_filter(ver: u8, enable: bool) -> Vec<u8> {
+pub fn beacon_filter(ver: u8, enable: bool) -> Command {
     let mut c = Cmd::new();
     c.u32(5) // bf_energy_delta
         .u32(1) // bf_roaming_energy_delta
@@ -503,12 +504,12 @@ pub fn beacon_filter(ver: u8, enable: bool) -> Vec<u8> {
     c.done()
 }
 
-pub fn remove_sta(sta_id: u8) -> Vec<u8> {
+pub fn remove_sta(sta_id: u8) -> Command {
     Cmd::new().u8(sta_id).zeros(3).done()
 }
 
 /// SCD_QUEUE_CFG v2: allocate a TX queue (response: queue id + write ptr).
-pub fn tx_queue_cfg(sta_id: u8, tid: u8, cb_size: u32, bc: u64, tfds: u64) -> Vec<u8> {
+pub fn tx_queue_cfg(sta_id: u8, tid: u8, cb_size: u32, bc: u64, tfds: u64) -> Command {
     Cmd::new()
         .u8(sta_id)
         .u8(tid)
@@ -520,7 +521,7 @@ pub fn tx_queue_cfg(sta_id: u8, tid: u8, cb_size: u32, bc: u64, tfds: u64) -> Ve
 }
 
 /// SESSION_PROTECTION_CMD: stay on channel for association.
-pub fn session_protection(action: u32, duration_tu: u32) -> Vec<u8> {
+pub fn session_protection(action: u32, duration_tu: u32) -> Command {
     Cmd::new()
         .u32(id_color(MAC_ID))
         .u32(action)
@@ -562,7 +563,7 @@ pub fn add_sta_key(
     mcast: bool,
     mfp: bool,
     rx_pn: [u8; 6],
-) -> Vec<u8> {
+) -> Command {
     const KEY_FLG_CCM: u16 = 2;
     const KEY_FLG_GCMP: u16 = 5;
     const KEY_FLG_WEP_KEY_MAP: u16 = 1 << 3;
@@ -584,9 +585,7 @@ pub fn add_sta_key(
     k[..key.len().min(32)].copy_from_slice(&key[..key.len().min(32)]);
     let mut seq = [0u8; 16];
     seq[..6].copy_from_slice(&rx_pn);
-    // Reserve the entire command before copying the key. Growing a Vec
-    // afterwards can leave an unzeroized copy in a released allocation.
-    Cmd(Vec::with_capacity(76))
+    Cmd::new()
         .u8(AP_STA_ID)
         .u8(offset)
         .u16(flags)
@@ -599,7 +598,7 @@ pub fn add_sta_key(
 }
 
 /// MGMT_MCAST_KEY: install the IGTK (BIP-CMAC-128) for PMF.
-pub fn igtk(key: &[u8], keyidx: u16, ipn: [u8; 6]) -> Vec<u8> {
+pub fn igtk(key: &[u8], keyidx: u16, ipn: [u8; 6]) -> Command {
     let mut k = zeroize::Zeroizing::new([0u8; 32]);
     k[..key.len().min(32)].copy_from_slice(&key[..key.len().min(32)]);
     let mut rsc = 0u64;
@@ -616,7 +615,7 @@ pub fn igtk(key: &[u8], keyidx: u16, ipn: [u8; 6]) -> Vec<u8> {
 }
 
 /// TLC_MNG_CONFIG_CMD v4: firmware rate scaling for the negotiated link.
-pub fn tlc_config(link: &wlan::caps::Link, band_5g: bool, chains: u8) -> Vec<u8> {
+pub fn tlc_config(link: &wlan::caps::Link, band_5g: bool, chains: u8) -> Command {
     use wlan::caps::Mode;
     // Legacy rate bitmap: bits 0-3 CCK, 4-11 OFDM.
     let non_ht: u16 = if band_5g { 0xFF0 } else { 0xFFF };
@@ -662,7 +661,7 @@ pub fn tlc_config(link: &wlan::caps::Link, band_5g: bool, chains: u8) -> Vec<u8>
 }
 
 /// STA_HE_CTXT_CMD v2 (88 bytes) or v3 (92 bytes) for the AP station.
-pub fn he_sta_context(version: u8, he: &wlan::caps::HeLink) -> Vec<u8> {
+pub fn he_sta_context(version: u8, he: &wlan::caps::HeLink) -> Command {
     const FLAG_BSS_COLOR_DIS: u32 = 1 << 5;
     const FLAG_PACKET_EXT: u32 = 1 << 8;
     const FLAG_ACK_ENABLED: u32 = 1 << 11;
@@ -718,7 +717,7 @@ pub fn he_sta_context(version: u8, he: &wlan::caps::HeLink) -> Vec<u8> {
 }
 
 /// SCAN_CFG v5.
-pub fn scan_config(tx_ant: u32, rx_ant: u32) -> Vec<u8> {
+pub fn scan_config(tx_ant: u32, rx_ant: u32) -> Command {
     Cmd::new()
         .u8(0)
         .u8(0)
@@ -761,11 +760,22 @@ pub fn scan_request(
     caps24: &[u8],
     caps5: &[u8],
     six: &Scan6g,
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
     const GEN_FLAGS_PASS_ALL: u16 = 1 << 1;
     const GEN_FLAGS_ADAPTIVE_DWELL: u16 = 1 << 7;
     const CHAN_FLAG_ENABLE_CHAN_ORDER: u8 = 1 << 5;
-    let mut c = Cmd::new();
+    // Firmware follows the offsets in the command even if the template
+    // was truncated. Reject oversized requests before writing any offsets.
+    let fixed = if six.caps.is_empty() { 55 } else { 65 };
+    let total = caps24
+        .len()
+        .checked_add(caps5.len())?
+        .checked_add(six.caps.len())?;
+    if ssid.len() > 32 || channels.is_empty() || channels.len() > 67 || total > 512 - fixed {
+        return None;
+    }
+    let mut c = Cmd(Vec::new());
+    c.0.try_reserve_exact(1940).ok()?;
     c.u32(0) // uid
         .u32(6); // ooc priority: EXT_6
     // General parameters (v11, 36 bytes).
@@ -831,6 +841,7 @@ pub fn scan_request(
     c.u16(0).u8(1).u8(0).u16(0).u8(0).u8(0).u16(0).u16(0);
     // Probe request template (iwl_scan_probe_req).
     let mut buf = Vec::new();
+    buf.try_reserve_exact(512).ok()?;
     buf.extend_from_slice(&[0x40, 0x00, 0, 0]); // probe request, duration
     buf.extend_from_slice(&[0xFF; 6]);
     buf.extend_from_slice(&own);
@@ -881,7 +892,8 @@ pub fn scan_request(
     for i in 0..16 {
         c.bytes(&bssids.get(i).map_or([0; 6], |b| b.1));
     }
-    c.done()
+    debug_assert_eq!(c.0.len(), 1940);
+    Some(c.done())
 }
 
 /// Rate for management frames and frames sent before rate scaling is
@@ -902,39 +914,47 @@ pub fn basic_rate(band_5g: bool, tx_ant: u32, v2: bool) -> u32 {
 }
 
 /// Describe a rate_n_flags value ("HE-MCS 11 2SS 80MHz", "54 Mb/s").
-pub fn describe_rate(r: u32, v2: bool) -> alloc::string::String {
-    use alloc::format;
+pub fn describe_rate(r: u32, v2: bool) -> crate::caps::Description {
     const CCK: [&str; 4] = ["1", "2", "5.5", "11"];
     const OFDM: [&str; 8] = ["6", "9", "12", "18", "24", "36", "48", "54"];
     const OFDM_PLCP: [u32; 8] = [13, 15, 5, 7, 9, 11, 1, 3];
     const CCK_PLCP: [u32; 4] = [10, 20, 55, 110];
+    let mut out = crate::caps::Description::new();
+    use core::fmt::Write;
     if v2 {
         let width = 20 << ((r >> 11) & 7);
         let nss = ((r >> 4) & 1) + 1;
         let idx = (r & 0xF) as usize;
-        return match (r >> 8) & 7 {
-            0 => format!("{} Mb/s", CCK.get(idx).unwrap_or(&"?")),
-            1 => format!("{} Mb/s", OFDM.get(idx).unwrap_or(&"?")),
-            2 => format!("HT-MCS {} {}MHz", (nss - 1) * 8 + (r & 7), width),
-            3 => format!("VHT-MCS {} {}SS {}MHz", idx, nss, width),
-            4 => format!("HE-MCS {} {}SS {}MHz", idx, nss, width),
-            _ => format!("EHT-MCS {} {}SS {}MHz", idx, nss, width),
+        let _ = match (r >> 8) & 7 {
+            0 => write!(out, "{} Mb/s", CCK.get(idx).unwrap_or(&"?")),
+            1 => write!(out, "{} Mb/s", OFDM.get(idx).unwrap_or(&"?")),
+            2 => write!(out, "HT-MCS {} {}MHz", (nss - 1) * 8 + (r & 7), width),
+            3 => write!(out, "VHT-MCS {idx} {nss}SS {width}MHz"),
+            4 => write!(out, "HE-MCS {idx} {nss}SS {width}MHz"),
+            _ => write!(out, "EHT-MCS {idx} {nss}SS {width}MHz"),
         };
+        return out;
     }
     let width = 20 << ((r >> 11) & 3);
-    if r & (1 << 26) != 0 {
-        return format!("VHT-MCS {} {}SS {}MHz", r & 0xF, ((r >> 4) & 3) + 1, width);
-    }
-    if r & (1 << 8) != 0 {
-        return format!("HT-MCS {} {}MHz", r & 0x3F, width);
-    }
     let plcp = r & 0xFF;
-    if r & (1 << 9) != 0 {
+    if r & (1 << 26) != 0 {
+        let _ = write!(
+            out,
+            "VHT-MCS {} {}SS {}MHz",
+            r & 0xF,
+            ((r >> 4) & 3) + 1,
+            width
+        );
+    } else if r & (1 << 8) != 0 {
+        let _ = write!(out, "HT-MCS {} {}MHz", r & 0x3F, width);
+    } else if r & (1 << 9) != 0 {
         let i = CCK_PLCP.iter().position(|&p| p == plcp);
-        return format!("{} Mb/s", i.map_or("?", |i| CCK[i]));
+        let _ = write!(out, "{} Mb/s", i.map_or("?", |i| CCK[i]));
+    } else {
+        let i = OFDM_PLCP.iter().position(|&p| p == plcp);
+        let _ = write!(out, "{} Mb/s", i.map_or("?", |i| OFDM[i]));
     }
-    let i = OFDM_PLCP.iter().position(|&p| p == plcp);
-    format!("{} Mb/s", i.map_or("?", |i| OFDM[i]))
+    out
 }
 
 /// Channels in the order of the firmware's NVM channel list (UHB devices:
@@ -1019,7 +1039,8 @@ pub fn parse_mcc_response(d: &[u8], version: u8) -> Option<([u8; 2], ChannelFlag
         _ => return None,
     };
     let he = cap & (1 << 10) == 0;
-    let mut chans = Vec::with_capacity(n);
+    let mut chans = Vec::new();
+    chans.try_reserve_exact(n).ok()?;
     for (i, word) in d[20..].chunks_exact(4).enumerate() {
         let (band, ch) = nvm_channel(i)?;
         let mut flags = u32::from_le_bytes(word.try_into().ok()?);
@@ -1113,10 +1134,17 @@ pub fn tx_command(
     rate: Option<u32>,
     encrypt: bool,
     high_pri: bool,
-) -> (Vec<u8>, usize) {
+) -> Option<(Vec<u8>, usize)> {
     const FLAGS_CMD_RATE: u16 = 1 << 0;
     const FLAGS_ENCRYPT_DIS: u16 = 1 << 1;
     const FLAGS_HIGH_PRI: u16 = 1 << 2;
+    if hdrlen > frame.len()
+        || !(10..=62).contains(&hdrlen)
+        || !hdrlen.is_multiple_of(2)
+        || frame.len() > 0x3fff
+    {
+        return None;
+    }
     let mut flags = 0;
     if rate.is_some() {
         flags |= FLAGS_CMD_RATE;
@@ -1132,7 +1160,9 @@ pub fn tx_command(
     if pad {
         offload |= 1 << 13;
     }
-    let mut c = Cmd::new();
+    let mut c = Cmd(Vec::new());
+    c.0.try_reserve_exact(32 + frame.len() + usize::from(pad) * 2)
+        .ok()?;
     // iwl_cmd_header: cmd, group, sequence (filled by the transport).
     c.u8(TX_CMD).u8(0).u16(0);
     c.u16(frame.len() as u16)
@@ -1149,7 +1179,53 @@ pub fn tx_command(
         tb1_end = aligned;
     }
     c.bytes(&frame[hdrlen..]);
-    (c.done(), tb1_end)
+    Some((c.done(), tb1_end))
+}
+
+#[test]
+fn gen3_rejects_truncation_before_describing_probe_or_tx_buffers() {
+    let channel = [(Band::B2G, 1)];
+    let scan = |caps: &[u8], six: &[u8]| {
+        scan_request(
+            [2; 6],
+            &channel,
+            b"example",
+            false,
+            caps,
+            &[],
+            &Scan6g {
+                caps: six,
+                ..Default::default()
+            },
+        )
+    };
+    let request = scan(&[7; 457], &[]).unwrap();
+    assert_eq!(request.len(), 1940);
+    assert_eq!(request[1117], 7);
+    assert_eq!(request[1127], 0x6c); // final 5 GHz rate after the 2.4 GHz elements
+    assert!(scan(&[7; 458], &[]).is_none());
+    assert!(scan(&[7; 446], &[9]).is_some());
+    assert!(scan(&[7; 447], &[9]).is_none());
+    assert!(
+        scan_request(
+            [2; 6],
+            &channel,
+            &[1; 33],
+            false,
+            &[],
+            &[],
+            &Scan6g::default()
+        )
+        .is_none()
+    );
+    for (len, header) in [(23, 24), (20, 11), (24, 0), (64, 64), (16384, 26)] {
+        assert!(tx_command(&alloc::vec![0; len], header, None, false, false).is_none());
+    }
+    let (b, split) = tx_command(&[0x5a; 38], 26, None, false, false).unwrap();
+    assert_eq!(split, 60);
+    assert_eq!(b.len(), 72);
+    assert_eq!(&b[58..60], &[0; 2]);
+    assert_eq!(&b[60..], &[0x5a; 12]);
 }
 
 /// 802.11 header length of a frame.
@@ -1271,5 +1347,15 @@ pub fn layout_checks() {
         edca: &DEFAULT_EDCA,
     });
     assert_eq!(m.len(), 148);
-    let _ = describe_rate(0, true);
+    assert_eq!(describe_rate(0, true).as_str(), "1 Mb/s");
+    assert_eq!(
+        describe_rate(u32::MAX, true).as_str(),
+        "EHT-MCS 15 2SS 2560MHz"
+    );
+    assert_eq!(describe_rate(3, false).as_str(), "54 Mb/s");
+    assert_eq!(
+        add_sta_key(&[1; 32], 1, 2, true, true, true, [3; 6]).len(),
+        76
+    );
+    assert_eq!(igtk(&[1; 16], 4, [3; 6]).len(), 52);
 }

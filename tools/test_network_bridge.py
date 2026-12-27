@@ -51,6 +51,7 @@ def verify(disk, work):
             vm.enter("alice")
             vm.enter(FIRST_PASSWORD)
             wait(log, "voryael> ")
+            vm.keys("meta_l-ret")
             vm.enter(f"net static 0 192.168.77.{i}/24 0.0.0.0 0.0.0.0")
             wait(log, f"192.168.77.{i}/24")
             vm.enter("ping 192.168.77.1")

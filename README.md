@@ -1,4 +1,4 @@
-# Voryael v0.7.0 — Pulsar
+# Voryael v0.7.1 — Pulsar
 
 **[Download Pulsar](#downloads)** · [System requirements](#pulsar-system-requirements) · [Installation](#install-voryael)
 
@@ -6,20 +6,23 @@
 Page Up/Down switches between nine pages, including palette and RGB editing,
 motion, two panels, widget placement, shortcuts and theme exchange.
 F3 opens Control Center; the dock clock opens the calendar.
+In Pulsar, **Settings → Style** cycles through six wallpapers, starting
+with **Lone Pine**. Click the current wallpaper name beside the accent
+colors.
 
 **Settings → Dock** previews placement, materials, motion, hiding and pins.
 Drag to reorder, use F6 for keyboard actions or middle-click Explorer for
 another window. See the [dock guide](docs/desktop_manual.md#dock).
 
-The [development media record](docs/filesystem-overhaul-progress.md#pulsar-kernel-media)
+The [media and verification record](docs/filesystem-overhaul-progress.md#pulsar-kernel-media)
 lists the current installer and Live builds and SHA-256 checksums.
 The offline installer prepares the disk. First boot
 creates local accounts; subsequent boots require authentication.
 Super+Tab shows workspaces and Ctrl+Alt+T switches between floating and
 scrollable layouts. See the [desktop guide](docs/desktop_manual.md),
 [Pulsar dock screenshots](docs/visual-overhaul-progress.md#pulsar-native-dock) and
-[verification log](docs/visual-overhaul-progress.md) for what is available
-in the working tree. Published artifacts below retain their original contents.
+[verification log](docs/visual-overhaul-progress.md) for QEMU results and
+remaining work.
 
 Voryael is an independent x86_64 operating system written in Rust, with assembly
 for the boot entry points. It has a custom monolithic kernel, native
@@ -28,34 +31,65 @@ filesystem drivers and a custom graphical environment
 layer: the desktop, the apps and the installer are native Voryael programs.
 
 **Pulsar kernel.** QEMU runs now bring up 1–32 logical CPUs, with
-preemptible weighted queues, thread affinity, concurrent foreground
-pipelines and reclaimable demand-paged memory. Open the system console
+preemptible weighted queues, thread affinity, concurrent foreground and
+[background pipelines](docs/terminal_manual.md#background-jobs), and
+reclaimable demand-paged memory. Open the system console
 with **Super+Enter** and use `kstats` for CPU, process and frame counters
-or `devices` for driver and DMA status. See the [kernel benchmarks and
-verification record](docs/overhaul-progress.md#pulsar-kernel-checkpoints).
+or `devices` for driver and DMA status. `cpustat` reports CPU topology
+and halt counters. See the [kernel verification record](docs/overhaul-progress.md#advanced-kernel-overhaul)
+and [paired performance results](docs/overhaul-progress.md#profile-access-and-application-launch).
 
 **Pulsar ext4 installer.** `./build_iso.sh` builds
-`voryael-v0.7.0-pulsar-x86_64-installer.iso`. For new installs, setup creates
+`voryael-v0.7.1-pulsar-x86_64-installer.iso`. For new installs, setup creates
 an ext4 system partition and a separate ext4 volume for each account, using
 the native Rust driver and JBD2 recovery. Limine uses the FAT32 boot partition.
-Existing v5 disks require separate copy-based migration.
+Older non-ext4 installations require a separate [offline conversion](docs/filesystem-overhaul-progress.md#offline-conversion-of-older-installations)
+on a verified backup. Keep the original disk, its matching boot media and
+any adjacent `.updates` directory together. Enrolled systems are excluded.
 See the [compatibility matrix, recovery instructions and verification record](docs/filesystem-overhaul-progress.md).
 
 ## Pulsar screenshots
 
-![Pulsar desktop with the Nightfall landscape, workspace selector and floating dock](docs/screenshots/pulsar/desktop.png)
+QEMU captures of **Voryael v0.7.1 — Pulsar** with the Lone Pine default,
+six wallpapers, the Afterglow dock and the native ext4 installer.
+
+![Pulsar desktop with the Lone Pine wallpaper and Afterglow dock](docs/screenshots/pulsar/v0.7.1/desktop.png)
+
+### Wallpapers
+
+| Lone Pine (default) | Dunes | Frost |
+|---|---|---|
+| ![Lone Pine wallpaper with the desktop dock](docs/screenshots/pulsar/v0.7.1/lone-pine.png) | ![Dunes wallpaper with the desktop dock](docs/screenshots/pulsar/v0.7.1/dunes.png) | ![Frost wallpaper with the desktop dock](docs/screenshots/pulsar/v0.7.1/frost.png) |
+| **City Rain** | **Peaks** | **Onyx** |
+| ![City Rain wallpaper with the desktop dock](docs/screenshots/pulsar/v0.7.1/city-rain.png) | ![Peaks wallpaper with the desktop dock](docs/screenshots/pulsar/v0.7.1/peaks.png) | ![Onyx wallpaper with the desktop dock](docs/screenshots/pulsar/v0.7.1/onyx.png) |
+
+### Desktop, applications and installation
+
+| Terminal | Browser |
+|---|---|
+| ![Pulsar interactive shell on Lone Pine](docs/screenshots/pulsar/v0.7.1/terminal.png) | ![Browser start page with the Afterglow dock](docs/screenshots/pulsar/v0.7.1/browser.png) |
+| **Tiled windows** | **Workspace overview** |
+| ![Terminal and Explorer tiled side by side](docs/screenshots/pulsar/v0.7.1/tiled.png) | ![Workspace overview with window cards](docs/screenshots/pulsar/v0.7.1/overview.png) |
+| **Dock pins** | **Shell tabs** |
+| ![Pinned apps in Settings → Dock](docs/screenshots/pulsar/v0.7.1/dock-pins.png) | ![Two independent shell tabs in Terminal](docs/screenshots/pulsar/v0.7.1/tabs.png) |
+| **Installer** | **Storage layout** |
+| ![Pulsar installer welcome screen](docs/screenshots/pulsar/v0.7.1/installer.png) | ![Disk partition layout in the installer](docs/screenshots/pulsar/v0.7.1/layout.png) |
+| **First run** | **Sign-in** |
+| ![First account setup](docs/screenshots/pulsar/v0.7.1/first-run.png) | ![Username prompt at login](docs/screenshots/pulsar/v0.7.1/login.png) |
+
+<details>
+<summary>Earlier v0.7.0 artwork and application screenshots</summary>
+
+These captures show the previous desktop artwork.
+
+![Pulsar v0.7.0 desktop with the Nightfall landscape, workspace selector and floating dock](docs/screenshots/pulsar/desktop.png)
 
 | Launchpad | Workspace overview |
 |---|---|
 | ![Launchpad app grid](docs/screenshots/pulsar/launchpad.png) | ![Five windows across two workspaces](docs/screenshots/pulsar/overview.png) |
 | **Explorer** | **Control Center** |
 | ![Explorer showing the ext4 home folder](docs/screenshots/pulsar/explorer.png) | ![Control Center with quick settings and notifications](docs/screenshots/pulsar/control.png) |
-
-<details>
-<summary>More screenshots: applications, installation and sign-in</summary>
-
-| Terminal | Search |
-|---|---|
+| **Terminal** | **Search** |
 | ![Pulsar interactive shell](docs/screenshots/pulsar/terminal.png) | ![Search matching Settings](docs/screenshots/pulsar/search.png) |
 | **Settings** | **System Monitor** |
 | ![System information in Settings](docs/screenshots/pulsar/settings.png) | ![CPU, memory and storage usage](docs/screenshots/pulsar/monitor.png) |
@@ -74,7 +108,15 @@ releases keep their series codename. See [release policy](AGENTS.md).
 
 ## Downloads
 
-**[Voryael v0.7.0 — Pulsar](https://github.com/18zrr/Voryael/releases/tag/v0.7.0)**
+**[Voryael v0.7.1 — Pulsar](https://github.com/18zrr/Voryael/releases/tag/v0.7.1)**
+
+| Download | Size | Purpose |
+|---|---|---|
+| [Installer ISO](https://github.com/18zrr/Voryael/releases/download/v0.7.1/voryael-v0.7.1-pulsar-x86_64-installer.iso) | 256 MiB | Offline installation on a blank disk |
+| [Live ISO](https://github.com/18zrr/Voryael/releases/download/v0.7.1/voryael-v0.7.1-pulsar-x86_64-live.iso) | 128 MiB | Try the desktop without installing |
+| [SHA256SUMS](https://github.com/18zrr/Voryael/releases/download/v0.7.1/voryael-v0.7.1-pulsar-SHA256SUMS) | 213 B | Checksums for both ISOs |
+
+### Previous release: Voryael v0.7.0 — Pulsar
 
 | Download | Size | Purpose |
 |---|---|---|
@@ -82,7 +124,7 @@ releases keep their series codename. See [release policy](AGENTS.md).
 | [Live ISO](https://github.com/18zrr/Voryael/releases/download/v0.7.0/voryael-v0.7.0-pulsar-x86_64-live.iso) | 128 MiB | Try the desktop without installing |
 | [SHA256SUMS](https://github.com/18zrr/Voryael/releases/download/v0.7.0/voryael-v0.7.0-pulsar-SHA256SUMS) | 213 B | Checksums for both ISOs |
 
-### Previous release: Voryael v0.6.0 — Eclipse
+### Earlier release: Voryael v0.6.0 — Eclipse
 
 | File | Size | Purpose |
 |---|---|---|
@@ -104,7 +146,7 @@ ATA disk, VGA and SeaBIOS**. Choose `-cpu max` so the guest sees RDRAND.
 |---|---|---|
 | Processor | 1 x86_64 CPU with RDRAND | 4 vCPUs |
 | Memory | 1 GiB for installation | 2–4 GiB |
-| Storage | Blank 192 MiB–50 GiB disk, 512-byte logical sectors | 8–16 GiB ATA primary master |
+| Storage | Blank 192 MiB–2 TiB disk, 512-byte logical sectors | 8–16 GiB, single NVMe controller or ATA primary master |
 | Firmware | BIOS or UEFI | SeaBIOS |
 | Graphics | Linear framebuffer | VGA |
 | Input | Keyboard and mouse | PS/2 |
@@ -119,19 +161,21 @@ limits](#requirements-and-limits) before choosing a disk.
 
 See the [installer and first-run screenshots](docs/visual-overhaul-progress.md#standalone-setup-and-first-run).
 
-The Pulsar ext4 installer needs a **blank 192 MiB to 50 GiB disk** with
+The v0.7.1 ext4 installer needs a **blank 192 MiB to 2 TiB disk** with
 a model and serial. Start with a disposable ATA primary master. The new
 NVMe namespace 1 and ICH9 AHCI port 0 paths require a stable PCI address.
 Setup gives the extra space to your
 account, or splits it between two accounts. For example, create a 1 GiB
-target and boot the local installer once. For the maximum size, replace
-`1024 << 20` with `50 << 30` in the disk creation command. A decimal
-50 GB disk also fits. The installer does not resize an existing installation.
+target and boot the installer once. For a decimal 2 TB test on a
+sparse-file host, replace `1024 << 20` with `2_000_000_000_000`. To try
+NVMe, replace the `-device` line with `-device nvme,drive=target,serial=target01`.
+The installer does not resize an existing installation. The earlier v0.7.0
+installer retains its 50 GiB limit.
 
 ```sh
 python3 -c 'with open("voryael-target.img", "xb") as f: f.truncate(1024 << 20)'
 qemu-system-x86_64 -m 1024 -cpu max -nic none -boot once=d \
-  -cdrom voryael-v0.7.0-pulsar-x86_64-installer.iso \
+  -cdrom voryael-v0.7.1-pulsar-x86_64-installer.iso \
   -drive if=none,id=target,file=voryael-target.img,format=raw \
   -device ide-hd,drive=target,bus=ide.0,unit=0,serial=target01
 ```
@@ -147,36 +191,42 @@ qemu-system-x86_64 -m 1024 -cpu max -nic none -boot once=d \
 4. Choose one or two private volumes. Manual mode sets the second volume's
    size in whole MiB. Both must be at least 16 MiB. Existing partitions
    cannot be resized, overwritten or used for a side-by-side installation.
-5. Review the target and layout, then type `ERASE` to confirm.
-6. Setup scans every sector for existing data, adjusts the GPT, verifies
-   the boot payload and provisions the ext4 volumes. Larger targets take
-   longer because setup reads the whole disk and rechecks the profiles.
-   The earlier, pre-OOBE 50 GB UEFI installation took about 51 minutes in QEMU.
+5. Review the model, serial, capacity and layout before confirming. Choose:
+   - `FRESH` **only for a disk you know is new and blank**, such as the file
+     just created above. Setup checks the installation areas. **Data elsewhere
+     can go undetected and be lost.**
+   - `ERASE` for a full blank check. It reads every sector and refuses existing
+     data. Its duration grows with disk size. Neither option securely erases a disk.
+6. Setup verifies the embedded image, prepares both GPT copies, reads back
+   the boot payload and creates the ext4 volumes. Progress and estimated
+   time remaining are per step. Cancel is available through verification.
 7. Remove the ISO and boot the disk. First run creates the local accounts
    (4–16 printable ASCII characters per new password), names the computer,
    previews wallpaper and accent, and sets automatic Ethernet after login.
    **Start Voryael** opens the owner's desktop. Later boots require login.
 
 The installer checks hardware entropy before writes. Interruptions during
-copy can be retried with the identical ISO, disk, split and fresh `ERASE`
-confirmation. Unrecognized or partially formatted disks are refused. See
+copy can be retried with the identical ISO, disk, split and confirmation
+word. An interrupted format requires a new blank target. See
 [recovery](docs/filesystem-overhaul-progress.md#installer-and-recovery-guide)
-and the [Chromium source and licensing record](installer/slint/README.md).
+and [installation times and I/O counts](docs/filesystem-overhaul-progress.md#installer-performance).
+The [source and licensing record](installer/slint/README.md) covers the Chromium inputs.
 Safe graphics (800×600) and read-only diagnostics remain Limine entries.
 
 ## Try the Live desktop
 
 ```sh
 qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -boot d \
-  -cdrom voryael-v0.7.0-pulsar-x86_64-live.iso
+  -cdrom voryael-v0.7.1-pulsar-x86_64-live.iso
 ```
 
 Choose **Start → Browser**, or type `browser` in Terminal. Use **Ctrl+L** to
-enter a URL. Attach a writable data disk for persistent bookmarks, history and
-downloads. Type `keybinds` in Terminal for the full
+enter a URL. Live uses a temporary ext4 profile by default. To retain data
+between QEMU sessions, [prepare a dedicated image and select the persistent
+USB entry](docs/wiki/Filesystems.md#live-profiles). Type `keybinds` in Terminal for the full
 [shortcut reference](docs/keybinds.txt).
 
-## What is in Eclipse
+## What is in Pulsar
 
 - **Desktop** — tiled and floating windows, Voryael Search (**Super+Space**),
   Control Center (**F3**), quick settings, notifications, a real-time clock and
@@ -186,8 +236,8 @@ downloads. Type `keybinds` in Terminal for the full
   runtimes, each in a private foreground process.
 - **Private profiles** — per-account documents, clipboard and history; session
   reset clears them without touching other accounts.
-- **Storage** — validated GPT, Voryael FS v5 with journaling and extents, plus
-  bounded read-only mounts for FAT32, NTFS and ext4.
+- **Storage** — validated GPT, native ext4 with extents and JBD2, bounded
+  FAT32 edits on provisioned media, read-only NTFS and external ext4.
 - **Updates** — signed system and package transactions over verified HTTPS,
   offline staging, explicit approval in Settings, key rotation, rollback and a
   replay floor. See the [Updater guide](docs/updater.md).
@@ -225,7 +275,8 @@ The full record, hashes and limits are in the
 
 - **Pulsar install target:** a blank ATA primary master, one NVMe controller
   with namespace 1, or Intel ICH9 AHCI port 0. Use 512-byte logical sectors,
-  a printable model and serial, and 192–51,200 MiB. Keep the PCI address
+  a printable model and serial, and 192 MiB–2 TiB for the v0.7.1
+  installer (up to 50 GiB for v0.7.0). Keep the PCI address
   stable between installation and boot. Manual mode changes the private
   profile split only. Published Eclipse requires a blank 192 MiB ATA disk.
 - **CPU:** QEMU tests brought up 1–32 logical CPUs. See the
@@ -242,6 +293,8 @@ The full record, hashes and limits are in the
   configuration. AMD IVRS and unsupported combinations report no OS isolation.
 - **Storage:** new installed profiles use writable ext4/JBD2. External
   inspection is read-only except for specifically provisioned writable media.
+  The [native audit](docs/filesystem-overhaul-progress.md#journal-cache-and-recovery)
+  is limited to 8,192 entries per directory and 32,768 across the volume.
 - **Networking** in Pulsar: QEMU VirtIO-Net, E1000 and E1000e passed DHCP,
   DNS, TCP and Browser HTTPS. Intel Gen3 association, WPA2/WPA3 and radio
   recovery still need [physical verification](docs/wifi.md).
@@ -258,8 +311,8 @@ cargo test --workspace --locked
 ./test_build.sh            # workspace + kernel verification
 ./build_image.sh           # BIOS disk image  -> voryael.img
 ./build_uefi_image.sh      # UEFI disk image  -> voryael-uefi.img
-./build_iso.sh             # installer ISO   -> voryael.iso
-./build_iso.sh --live      # Live desktop ISO
+./build_iso.sh             # voryael-v0.7.1-pulsar-x86_64-installer.iso
+./build_iso.sh --live      # voryael-v0.7.1-pulsar-x86_64-live.iso
 ```
 
 Prerequisites: a Rust toolchain, QEMU, NASM, GNU `ld`, the Limine bootloader
@@ -269,9 +322,11 @@ Build metadata tools need Python 3.11 or newer. The bare-metal target
 `x86_64-unknown-none` is used when installed; otherwise the scripts verify the
 sources on the host target and say so.
 
-ISO builds also copy the versioned image and its `voryael.iso` alias into
-`/mnt/data/Voryael-files/All-iso`. Set `VORYAEL_ISO_ARCHIVE_DIR` to use another
-destination.
+Each successful ISO build updates `voryael.iso` to that image. After both
+commands above it points to Live. The versioned `voryael-v0.7.1-pulsar-x86_64.iso`
+alias always refers to the installer. Both builds also copy their outputs
+to `/mnt/data/Voryael-files/All-iso` by default. `VORYAEL_ISO_ARCHIVE_DIR`
+selects the secondary archive; see the [verified paths and hashes](docs/filesystem-overhaul-progress.md#pulsar-kernel-media).
 
 Boot a disk image (add `-display gtk` to see it instead of a serial console):
 
@@ -293,8 +348,9 @@ VORYAEL_FB_FLIP=xy ./build_iso.sh     # 180-degree rotation (x, y or xy)
 
 ## Interactive shell
 
-The boot log goes to COM1 serial only; the screen shows the desktop with
-Terminal active. At `voryael> `, type `help` for the command list: `help`,
+The boot log goes to COM1 serial. Graphical sessions start with no windows
+open. Press **Super+Enter** or click **Terminal** in the dock to open the
+system console. At `voryael> `, type `help` for the command list: `help`,
 `browser`, `sysinfo`, `pci`, `mem`, `net`, `gpu`, `acpi`, `history`, `version`,
 `about`, `echo`, `uptime`, `clear`, `flip`, `display` and `pointer`. Line
 editing and command history work with the arrow keys and Backspace.
@@ -305,7 +361,7 @@ editing and command history work with the arrow keys and Backspace.
 boot/                    bootloader configuration
 kernel/                  kernel, x86_64 assembly, linker scripts
 drivers/                 driver framework and devices
-filesystem/voryael-fs/   Voryael FS v5 plus FAT32, NTFS, ext4 and the VFS
+filesystem/storage/      Native ext4/JBD2, FAT32, NTFS and the VFS
 gui/voryael-ui/          shared Surface and theme model
 installer/               graphical installer frontend and assets
 userland/                Terminal, Explorer, Code, Photos, Browser and SDK

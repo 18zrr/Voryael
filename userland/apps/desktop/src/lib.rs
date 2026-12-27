@@ -1,4 +1,4 @@
-//! Single-threaded CPL3 programs; only code referenced by an entry is linked.
+//! CPL3 programs; only code referenced by an entry is linked.
 #![no_std]
 extern crate alloc;
 use alloc::{format, vec::Vec};
@@ -6,6 +6,7 @@ use core::{
     alloc::{GlobalAlloc, Layout},
     cell::UnsafeCell,
     ptr::NonNull,
+    sync::atomic::{AtomicBool, Ordering},
 };
 use linked_list_allocator::Heap;
 use voryael_sdk as sdk;
@@ -14,26 +15,57 @@ mod photo;
 mod screen;
 mod terminal;
 
-struct Allocator(UnsafeCell<Heap>);
-// This ABI profile cannot create threads or receive asynchronous callbacks.
+/// Private desktop service. The broker supplies a single layout snapshot
+/// and accepts one plan per turn. No window surfaces or input grants.
+#[no_mangle]
+pub extern "C" fn scene_main() -> i32 {
+    use voryael_ui::scene::{Request, BYTES};
+    loop {
+        let mut input = [0; BYTES];
+        if sdk::read(None, 0, &mut input) != Ok(BYTES) { return 1; }
+        let Some(reply) = Request::reply(&mut input) else { return 2 };
+        if !sdk::write(&reply) { return 3; }
+    }
+}
+
+struct Allocator {
+    busy: AtomicBool,
+    heap: UnsafeCell<Heap>,
+}
+// SAFETY: the acquire/release pair grants unique access to this process's
+// private heap. No callback, allocation or syscall occurs while acquiring it.
 unsafe impl Sync for Allocator {}
+impl Allocator {
+    fn with<R>(&self, f: impl FnOnce(&mut Heap) -> R) -> R {
+        while self.busy.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            while self.busy.load(Ordering::Relaxed) { core::hint::spin_loop(); }
+        }
+        let result = f(unsafe { &mut *self.heap.get() });
+        self.busy.store(false, Ordering::Release);
+        result
+    }
+}
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         const SIZE: usize = 1024 * 1024;
         static mut ARENA: [u8; SIZE] = [0; SIZE];
-        let heap = &mut *self.0.get();
-        if heap.size() == 0 {
-            heap.init(core::ptr::addr_of_mut!(ARENA).cast(), SIZE)
-        }
-        heap.allocate_first_fit(l)
-            .map_or(core::ptr::null_mut(), NonNull::as_ptr)
+        self.with(|heap| {
+            if heap.size() == 0 {
+                heap.init(core::ptr::addr_of_mut!(ARENA).cast(), SIZE)
+            }
+            heap.allocate_first_fit(l)
+                .map_or(core::ptr::null_mut(), NonNull::as_ptr)
+        })
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        (*self.0.get()).deallocate(NonNull::new_unchecked(p), l)
+        self.with(|heap| heap.deallocate(NonNull::new_unchecked(p), l))
     }
 }
 #[global_allocator]
-static ALLOC: Allocator = Allocator(UnsafeCell::new(Heap::empty()));
+static ALLOC: Allocator = Allocator {
+    busy: AtomicBool::new(false),
+    heap: UnsafeCell::new(Heap::empty()),
+};
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     sdk::write(b"app resource or runtime error\n");

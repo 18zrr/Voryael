@@ -1,187 +1,152 @@
-//! Fixed ACPI hardware using System I/O registers and a literal DSDT _S5
-//! package. Unsupported AML methods and hardware-reduced platforms fall back.
-use crate::{diagnostics, io, limine, sync::SpinLock};
+//! Fixed ACPI hardware. No AML methods can choose an I/O target or issue
+//! commands. The desktop handles fixed button presses outside IRQ context.
+use super::fixed::{Decoder, Fixed, Reset};
+use crate::{diagnostics, io, pci, sync::SpinLock};
 
-#[derive(Clone, Copy, Default)]
+const PRESS: u16 = 1 << 8;
+
+#[derive(Clone, Copy)]
 struct Power {
-    a: u16,
-    b: u16,
-    types: [u16; 2],
-    reset: u16,
-    value: u8,
-    smi: u16,
-    enable: u8,
-    events: u16,
+    bank: Option<Fixed>,
+    sleep: Option<[u16; 2]>,
+    reset: Reset,
 }
+
 static POWER: SpinLock<Option<Power>> = SpinLock::new(None);
 
-fn word(buf: &[u8], i: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(buf.get(i..i + 4)?.try_into().ok()?))
-}
-fn quad(buf: &[u8], i: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(buf.get(i..i + 8)?.try_into().ok()?))
-}
-fn bytes(p: u64, n: usize) -> Option<&'static [u8]> {
-    // Both the legacy identity map and base-revision-zero Limine HHDM
-    // cover the low 4 GiB. Decline tables outside this supported range.
-    if p < 4096 || p.checked_add(n as u64)? > 1 << 32 {
-        return None;
+fn decoder() -> Decoder {
+    match pci::read(0, 0, 0, 0) {
+        0x1237_8086 if pci::read(0, 1, 3, 0) == 0x7113_8086 =>
+            Decoder::Piix4(pci::read(0, 1, 3, 0x40), pci::read(0, 1, 3, 0x80) & 1),
+        0x29c0_8086 if pci::read(0, 31, 0, 0) == 0x2918_8086 =>
+            Decoder::Ich9(pci::read(0, 31, 0, 0x40), pci::read(0, 31, 0, 0x44) & 128),
+        _ => Decoder::Other,
     }
-    Some(unsafe { core::slice::from_raw_parts((limine::hhdm_offset() + p) as *const u8, n) })
-}
-fn table(p: u64, sig: &[u8; 4]) -> Option<&'static [u8]> {
-    let header = bytes(p, 36)?;
-    if &header[..4] != sig {
-        return None;
-    }
-    let len = word(header, 4)? as usize;
-    if !(36..=1024 * 1024).contains(&len) {
-        return None;
-    }
-    let data = bytes(p, len)?;
-    (data.iter().fold(0u8, |s, b| s.wrapping_add(*b)) == 0).then_some(data)
-}
-fn integer(data: &mut &[u8]) -> Option<u16> {
-    let (&op, rest) = data.split_first()?;
-    let (v, used) = match op {
-        0 | 1 => (op, 0),
-        0x0a => (*rest.first()?, 1),
-        _ => return None,
-    };
-    *data = &rest[used..];
-    (v < 8).then_some((v as u16) << 10)
-}
-fn sleep_types(dsdt: &[u8]) -> Option<[u16; 2]> {
-    for (i, s) in dsdt.windows(5).enumerate() {
-        if s != b"_S5_\x12"
-            || !(i >= 1 && dsdt[i - 1] == 8 || i >= 2 && &dsdt[i - 2..i] == b"\x08\\")
-        {
-            continue;
-        }
-        let pkg = dsdt.get(i + 5..)?;
-        let lead = *pkg.first()?;
-        let follow = (lead >> 6) as usize;
-        let mut len = (lead & if follow == 0 { 63 } else { 15 }) as usize;
-        for j in 0..follow {
-            len |= (*pkg.get(1 + j)? as usize) << (4 + 8 * j);
-        }
-        let body = pkg.get(follow + 1..len)?;
-        let (&count, mut args) = body.split_first()?;
-        if count >= 2 {
-            return Some([integer(&mut args)?, integer(&mut args)?]);
-        }
-    }
-    None
-}
-pub(super) fn discover(rsdp: usize, rev: u8, rsdt: u32) {
-    let xsdt = if rev >= 2 && limine::is_active() {
-        let ext = unsafe { core::slice::from_raw_parts(rsdp as *const u8, 36) };
-        if word(ext, 20) == Some(36) && ext.iter().fold(0u8, |a, b| a.wrapping_add(*b)) == 0 {
-            quad(ext, 24).and_then(|p| table(p, b"XSDT"))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let Some((root, step)) = xsdt
-        .map(|t| (t, 8))
-        .or_else(|| table(rsdt.into(), b"RSDT").map(|t| (t, 4)))
-    else {
-        return;
-    };
-    let find = |signature: &[u8; 4]| root[36..].chunks_exact(step).find_map(|v| {
-        let p = if step == 8 {
-            quad(v, 0)?
-        } else {
-            word(v, 0)? as u64
-        };
-        table(p, signature)
-    });
-    if let Some(topology) = find(b"APIC").and_then(super::madt::parse) {
-        super::madt::install(topology);
-    }
-    if limine::is_active() {
-        crate::timer::discover(find(b"HPET"));
-        crate::pci::iommu::discover(find(b"DMAR"), find(b"IVRS").is_some());
-    }
-    let Some(fadt) = find(b"FACP") else {
-        return;
-    };
-    let mut p = Power::default();
-    let flags = word(fadt, 112).unwrap_or(0);
-    if flags & ((1 << 20) | (1 << 4)) == 0 && fadt.get(88) == Some(&4) {
-        p.events = word(fadt, 56).and_then(|v| v.try_into().ok()).unwrap_or(0);
-    }
-    if flags & (1 << 10) != 0 && fadt.get(116..119) == Some(&[1, 8, 0]) && fadt.len() >= 129 {
-        p.reset = quad(fadt, 120)
-            .and_then(|v| u16::try_from(v).ok())
-            .unwrap_or(0);
-        p.value = fadt[128];
-    }
-    if flags & (1 << 20) == 0 && fadt.get(89) == Some(&2) {
-        let dsdt = quad(fadt, 140)
-            .and_then(|v| table(v, b"DSDT"))
-            .or_else(|| table(word(fadt, 40)? as u64, b"DSDT"));
-        if let Some(types) = dsdt.and_then(|d| sleep_types(&d[36..])) {
-            p.types = types;
-            p.a = word(fadt, 64).and_then(|v| v.try_into().ok()).unwrap_or(0);
-            p.b = word(fadt, 68).and_then(|v| v.try_into().ok()).unwrap_or(0);
-            p.smi = word(fadt, 48).and_then(|v| v.try_into().ok()).unwrap_or(0);
-            p.enable = fadt[52];
-        }
-    }
-    if p.a != 0 {
-        diagnostics::serial_puts("[acpi] firmware S5 power control ready\n");
-    }
-    if p.events != 0 && p.events <= 0xfffc && p.a != 0 && unsafe { enable(p) } {
-        // Clear any boot-time latched press, then enable only the power
-        // button in addition to the bits previously owned by firmware.
-        unsafe {
-            io::outw(p.events, 1 << 8);
-            io::outw(p.events + 2, io::inw(p.events + 2) | (1 << 8));
-        }
-    } else {
-        p.events = 0;
-    }
-    *POWER.lock() = Some(p);
 }
 
-/// Poll fixed hardware from the desktop owner; never perform a filesystem
-/// flush or open a confirmation dialog from an SCI/interrupt handler.
-pub(crate) fn power_button() -> bool {
-    let Some(p) = *POWER.lock() else { return false };
-    const PRESS: u16 = 1 << 8;
-    if p.events == 0 || unsafe { io::inw(p.events) } & PRESS == 0 { return false; }
-    unsafe { io::outw(p.events, PRESS) }; // W1C only this event
-    diagnostics::serial_puts("[power] fixed power button\n");
-    true
-}
-unsafe fn enable(p: Power) -> bool {
-    if io::inw(p.a) & 1 == 0 && p.smi != 0 && p.enable != 0 {
-        io::outb(p.smi, p.enable);
-        for _ in 0..100_000 {
-            if io::inw(p.a) & 1 != 0 {
-                break;
+pub(super) fn discover(fadt: &[u8], sleep: Option<[u16; 2]>) {
+    let reset = Reset::parse(fadt);
+    let mut bank = Fixed::parse(fadt, decoder());
+    if let Some(p) = bank.as_mut() {
+        // SAFETY: Fixed checks lengths, register widths, alignment,
+        // addressing and chipset decode. Only PM1_STS and PM1_EN are
+        // accessed here. Never clear another owner's W1C status bits.
+        unsafe {
+            if !enable(*p) {
+                bank = None;
+            } else if p.button {
+                for port in p.events.into_iter().filter(|&x| x != 0) {
+                    let mask = io::inw(port + 2);
+                    if mask == u16::MAX { p.button = false; break; }
+                    io::outw(port, PRESS);
+                    io::outw(port + 2, mask | PRESS);
+                    if io::inw(port + 2) & PRESS == 0 { p.button = false; break; }
+                }
             }
         }
     }
-    io::inw(p.a) & 1 != 0
+    if let Some(p) = bank {
+        diagnostics::record(format_args!(
+            "[acpi] PM1 control={:#x} button={} reset={}\n",
+            p.controls[0], p.button, if reset.cf9.is_some() { "CF9" }
+            else if reset.keyboard { "i8042" } else { "unavailable" }), false);
+        if sleep.is_some() { diagnostics::serial_puts("[acpi] firmware S5 power control ready\n"); }
+    } else {
+        diagnostics::serial_puts("[acpi] fixed power registers unavailable\n");
+    }
+    *POWER.lock() = Some(Power { bank, sleep, reset });
+}
+
+pub(super) fn button_enabled() -> bool {
+    POWER.lock().and_then(|p| p.bank).is_some_and(|p| p.button)
+}
+
+/// PCI drivers must not claim any part of a live power decoder. Include
+/// the chipset-specific registers beyond the fixed ACPI register bank.
+pub(crate) fn permits_io(start: u16, length: u16) -> bool {
+    let Some(end) = start.checked_add(length.saturating_sub(1)) else { return false };
+    let Some(p) = POWER.lock().and_then(|p| p.bank) else { return true };
+    let size = match p.decoder { Decoder::Piix4(..) => 64, Decoder::Ich9(..) => 128, _ => 16 };
+    p.events.into_iter().filter(|&b| b != 0).all(|b| end < b || start > b.saturating_add(size - 1))
+}
+
+pub(crate) fn power_button() -> bool {
+    let Some(p) = POWER.lock().and_then(|p| p.bank) else { return false };
+    if !p.button { return false; }
+    let mut pressed = false;
+    for port in p.events.into_iter().filter(|&x| x != 0) {
+        let flags = unsafe { io::inw(port) };
+        if flags == u16::MAX || flags & PRESS == 0 { continue; }
+        if decoder() != p.decoder { return false; }
+        unsafe { io::outw(port, PRESS); }
+        pressed = true;
+    }
+    if pressed { diagnostics::serial_puts("[power] fixed power button\n"); }
+    pressed
+}
+
+unsafe fn enable(p: Fixed) -> bool {
+    let current = io::inw(p.controls[0]);
+    if current == u16::MAX { return false; }
+    if current & 1 != 0 { return true; }
+    let Some(command) = p.enable else { return false };
+    io::outb(0xb2, command);
+    for _ in 0..100_000 {
+        let control = io::inw(p.controls[0]);
+        if control == u16::MAX { break; }
+        if control & 1 != 0 { return true; }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// Qualified virtual PM blocks use well-known S5 types even when the
+/// machine's AML cannot be evaluated. Never probe a list of output ports.
+fn virtual_sleep(p: Fixed) -> Option<[u16; 2]> {
+    if core::arch::x86_64::__cpuid(1).ecx & (1 << 31) == 0 { return None; }
+    match (p.decoder, p.controls) {
+        (Decoder::Piix4(..) | Decoder::Ich9(..), [0x604 | 0xb004, 0]) => Some([0, 0]),
+        (_, [0x4004, 0]) if pci::read(0, 2, 0, 0) == 0xbeef_80ee => Some([5 << 10, 0]),
+        _ => None,
+    }
 }
 
 pub(super) unsafe fn off() {
-    let Some(p) = *POWER.lock() else { return };
-    if p.a == 0 || !enable(p) { return; }
-    for (port, t) in [(p.a, p.types[0]), (p.b, p.types[1])] {
-        if port != 0 {
-            io::outw(port, (io::inw(port) & !0x3c00) | t | (1 << 13));
+    let Some(Power { bank: Some(p), sleep, .. }) = *POWER.lock() else { return };
+    if decoder() != p.decoder || !enable(p) { return; }
+    let Some(kinds) = sleep.or_else(|| virtual_sleep(p)) else { return };
+    let mut values = [0; 2];
+    for (i, port) in p.controls.into_iter().enumerate() {
+        if port == 0 { continue; }
+        let Some(value) = Fixed::sleep_word(io::inw(port), kinds[i]) else { return };
+        values[i] = value;
+    }
+    // Both banks must receive SLP_TYP before either sees SLP_EN.
+    for enable in [0, 1 << 13] {
+        for (port, value) in p.controls.into_iter().zip(values) {
+            if port != 0 { io::outw(port, value | enable); }
         }
     }
 }
+
 pub(super) unsafe fn reset() {
-    if let Some(p) = *POWER.lock() {
-        if p.reset != 0 {
-            io::outb(p.reset, p.value);
+    let policy = POWER.lock().map_or(Reset { cf9: None, keyboard: true }, |p| p.reset);
+    if let Some(value) = policy.cf9 {
+        io::outb(0xcf9, value);
+        for _ in 0..100_000 { core::hint::spin_loop(); }
+    }
+    if policy.keyboard {
+        for _ in 0..100_000 {
+            let status = io::inb(0x64);
+            if status == u8::MAX { break; }
+            if status & 2 == 0 {
+                io::outb(0x64, 0xfe);
+                break;
+            }
+            core::hint::spin_loop();
         }
+    }
+    if policy.cf9.is_some() || !matches!(decoder(), Decoder::Other) {
+        io::outb(0xcf9, 0x06);
     }
 }

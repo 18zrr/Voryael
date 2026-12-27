@@ -15,7 +15,8 @@ pub(crate) fn init(topology: &Topology) {
         return;
     }
     // SAFETY: checksum-checked MADT, dedicated aligned register aperture.
-    let Ok(regs) = (unsafe { device::map(phys.into(), 4096) }) else { return };
+    let Ok(regs) = (unsafe { device::map(crate::pci::aperture::Owner::IoApic, phys.into(), 4096) })
+        else { return };
     let read = |r| { regs.put(0, r); regs.get(16) };
     let write = |r, v| { regs.put(0, r); regs.put(16, v); };
     let last = (read(1) >> 16) & 255;

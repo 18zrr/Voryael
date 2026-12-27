@@ -12,6 +12,7 @@ extern "C" {
     static limine_memmap_request: [u64; 6];
     static limine_hhdm_request: [u64; 6];
     static limine_kernel_address_request: [u64; 6];
+    static limine_entropy_request: [u64; 6];
     static limine_executable_cmdline_request: [u64; 6];
     static limine_cs: u16;
 }
@@ -115,6 +116,19 @@ unsafe fn response<T>(request: &[u64; 6]) -> Option<&'static T> {
     }
 }
 
+/// Consume Limine's best-effort values once on the BSP. The firmware may
+/// supply a timer-seeded generator. Do not credit these as hardware entropy.
+pub(crate) unsafe fn take_entropy() -> Option<[u8; 32]> {
+    let &[_, count, ptr] = response::<[u64; 3]>(&limine_entropy_request)?;
+    if count != 4 || ptr < hhdm_offset() || ptr == 0 || ptr.checked_add(32).is_none() {
+        return None;
+    }
+    let bytes = core::slice::from_raw_parts_mut(ptr as *mut u8, 32);
+    let seed = <[u8; 32]>::try_from(&*bytes).ok()?;
+    zeroize::Zeroize::zeroize(bytes);
+    seed.iter().any(|&b| b != seed[0]).then_some(seed)
+}
+
 /// Returns the first framebuffer reported by Limine.
 pub fn framebuffer() -> Option<&'static LimineFramebuffer> {
     let response: &LimineFramebufferResponse = unsafe { response(&limine_framebuffer_request) }?;
@@ -136,13 +150,12 @@ pub fn rsdp_address() -> u64 {
 }
 
 /// Revision-zero Limine supplies virtual entry point addresses. Structure
-/// table addresses inside the entry point itself remain physical.
-pub(crate) fn smbios() -> Option<&'static [u8]> {
+/// table addresses inside the entry point itself remain physical. Validate
+/// both independently before reading the signatures or their payloads.
+pub(crate) fn smbios(read: impl Fn(u64, usize) -> Option<&'static [u8]>) -> Option<&'static [u8]> {
     let fields: &[u64; 3] = unsafe { response(&limine_smbios_request) }?;
     for &(ptr, size) in &[(fields[2], 24), (fields[1], 31)] {
-        if ptr < hhdm_offset() || ptr == 0 { continue; }
-        // SAFETY: Limine owns these fixed-format firmware responses.
-        let ep = unsafe { core::slice::from_raw_parts(ptr as *const u8, size) };
+        let Some(ep) = ptr.checked_sub(hhdm_offset()).and_then(|p| read(p, size)) else { continue };
         let checksum = |v:&[u8]| v.iter().fold(0u8, |a,b| a.wrapping_add(*b)) == 0;
         if !checksum(ep) { continue; }
         let (base, len) = if size == 24 && ep.starts_with(b"_SM3_") && ep[6] == 24 {
@@ -153,72 +166,88 @@ pub(crate) fn smbios() -> Option<&'static [u8]> {
             (u32::from_le_bytes(ep[24..28].try_into().ok()?) as u64,
              u16::from_le_bytes(ep[22..24].try_into().ok()?) as u64)
         } else { continue };
-        if base < 4096 || len > 1024 * 1024 || base.checked_add(len)? > 1 << 32 { continue; }
         // Read during boot only. SMBIOS 3 describes a maximum, so stop
         // parsing at type 127, never at the end of an arbitrary string.
-        return Some(unsafe { core::slice::from_raw_parts((hhdm_offset() + base) as *const u8, len as usize) });
+        if let Some(data) = read(base, len as usize) { return Some(data); }
     }
     None
+}
+
+/// Validate the common Limine map once per traversal. The loader owns
+/// the pointer array and descriptors. Do not silently drop bad entries:
+/// they could make a protected range appear free.
+pub(crate) fn map_entries() -> Option<impl ExactSizeIterator<Item = Option<&'static LimineMemmapEntry>> + Clone> {
+    let response: &LimineMemmapResponse = unsafe { response(&limine_memmap_request) }?;
+    let offset = hhdm_offset();
+    let count = response.entry_count;
+    let valid = move |base: u64, size: u64| offset >= 0xffff_8000_0000_0000
+        && base >= offset && base.is_multiple_of(8) && base.checked_add(size).is_some();
+    if !(1..=65536).contains(&count) || !valid(response.entries, count * 8) { return None; }
+    let array = response.entries as *const u64;
+    Some((0..count as usize).map(move |i| {
+        // SAFETY: lifetime and extent of this array come from the trusted
+        // handoff, which stays reserved on all CPUs.
+        let p = unsafe { array.add(i).read() };
+        if !valid(p, core::mem::size_of::<LimineMemmapEntry>() as u64) { return None; }
+        unsafe { (p as *const LimineMemmapEntry).as_ref() }
+    }))
 }
 
 /// Return `(entry_count, usable_bytes)` from the Limine memory map.
 /// Limine type 0 is conventional usable RAM.
 pub fn memory_summary() -> (u64, u64) {
-    let response: &LimineMemmapResponse = match unsafe { response(&limine_memmap_request) } {
-        Some(response) => response,
-        None => return (0, 0),
-    };
-    let table = response.entries as *const u64;
+    let Some(entries) = map_entries() else { return (0, 0) };
+    let count = entries.len() as u64;
     let mut usable = 0u64;
-    for index in 0..response.entry_count {
-        let pointer = unsafe { read_unaligned(table.add(index as usize)) };
-        let entry = unsafe { &*(pointer as *const LimineMemmapEntry) };
+    for entry in entries {
+        let Some(entry) = entry else { return (0, 0) };
         if entry.entry_type == 0 {
             usable = usable.saturating_add(entry.length);
         }
     }
-    (response.entry_count, usable)
+    (count, usable)
+}
+
+/// Check the whole decoded region, including any part the driver will not
+/// map. A missing, empty or malformed map cannot establish MMIO ownership.
+pub(crate) fn permits_mmio(claim: crate::pci::aperture::Claim) -> bool {
+    let Some(mut entries) = map_entries() else { return false };
+    crate::acpi::permits_mmio(claim) && entries.all(|entry| {
+        entry.is_some_and(|e| claim.permits(e.base, e.length, e.entry_type))
+    })
 }
 
 /// Visit usable whole frames, excluding bootstrap memory and all firmware,
 /// bootloader, kernel, framebuffer and module entries. Reject an unordered
 /// or overlapping usable map before handing any part to the allocator.
 pub(crate) fn usable_pages(mut visit: impl FnMut(usize, usize)) {
-    let Some(response): Option<&LimineMemmapResponse> = (unsafe { response(&limine_memmap_request) })
-        else { return };
-    let table = response.entries as *const u64;
-    if table.is_null() || response.entry_count > 65536 { return; }
-    let entries = (0..response.entry_count).filter_map(|index| {
-        let pointer = unsafe { read_unaligned(table.add(index as usize)) };
-        let entry = unsafe { (pointer as *const LimineMemmapEntry).as_ref()? };
+    let Some(map) = map_entries() else { return };
+    let mut previous = 0;
+    for item in map.clone() {
+        let Some(entry) = item else { return };
+        let Some(end) = entry.base.checked_add(entry.length) else { return };
+        if entry.length == 0 || entry.base < previous { return; }
+        previous = end;
+    }
+    let entries = map.flatten().filter_map(|entry| {
         if entry.entry_type != 0 { return None; }
         let start = entry.base.max(4 << 20).div_ceil(4096);
         let end = entry.base.checked_add(entry.length)? / 4096;
         (end > start && end <= 1 << 35).then_some((start as usize, end as usize))
     });
-    let mut last = 0;
-    for (a, b) in entries.clone() {
-        if a < last { return; }
-        last = b;
-    }
     for (a, b) in entries { visit(a, b); }
 }
 
 /// Report the memory map over the serial console.
 pub fn report_memory_map() {
-    let response: &LimineMemmapResponse = match unsafe { response(&limine_memmap_request) } {
-        Some(response) => response,
-        None => return,
-    };
+    let Some(entries) = map_entries() else { return };
 
     diagnostics::puts("[limine] memory map entries: ");
-    diagnostics::put_hex(response.entry_count);
+    diagnostics::put_hex(entries.len() as u64);
     diagnostics::puts("\n");
 
-    let table = response.entries as *const u64;
-    for index in 0..response.entry_count.min(16) {
-        let pointer = unsafe { read_unaligned(table.add(index as usize)) };
-        let entry = unsafe { &*(pointer as *const LimineMemmapEntry) };
+    for entry in entries.take(16) {
+        let Some(entry) = entry else { return };
         diagnostics::puts("  ");
         diagnostics::put_hex(entry.base);
         diagnostics::puts(" +");
@@ -317,6 +346,7 @@ pub fn kernel_address() -> Option<(u64, u64)> {
 /// response instead of assuming 0x100000. Buffers in the HHDM are converted
 /// through the HHDM offset.
 pub fn physical(address: usize) -> u64 {
+    if let Some(physical) = crate::allocator::physical(address) { return physical; }
     if !is_active() {
         return address as u64;
     }

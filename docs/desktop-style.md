@@ -17,9 +17,15 @@ these unsigned bytes in order.
 | Profile | 0 custom, 1 Signature, 2 Glass, 3 Tiling, 4 Minimal, 5 Performance |
 | Overview binding | 0 Super+Tab, 1 Super+O, 2 Super+G |
 
+Byte 4 is the wallpaper ID. The gallery cycles in the following order:
+Lone Pine (2, default), Dunes (0), Frost (1), City Rain (3), Peaks (4),
+Onyx (5). The first three IDs replace Meridian, Landscape and Gradient
+respectively. ZP1–4 accept 0 and 1; ZP5–9 accept 0–5. Older readers can
+reject a profile saved with a new ID. Record lengths stay unchanged.
+
 The wallpaper sampler selects a chromatic sample and lifts dark channels.
-It supplies the seed for the active palette. Legacy defaults use the
-Voryael Default palette.
+It supplies the seed for the active palette. Monochrome images without
+a sufficiently chromatic sample use the default dark theme accent.
 
 ## Pulsar extension and exchange
 

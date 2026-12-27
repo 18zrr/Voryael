@@ -1,10 +1,9 @@
 //! Voryael station owner. The ISR only wakes the BSP; firmware and station
 //! work, including recovery, runs outside the socket lock.
 use super::*;
-use alloc::boxed::Box;
 
 struct Candidate {
-    func: Function,
+    endpoint: Identity,
     platform: fw::Platform,
     bar: Option<Bar>,
 }
@@ -19,9 +18,14 @@ pub(super) fn changed() {
 pub(crate) fn revision() -> usize {
     CHANGE.load(Ordering::Relaxed)
 }
-#[cfg(any(feature = "installer-media", feature = "installed-system"))]
 pub(crate) fn enabled() -> bool {
     RADIO.lock().as_ref().is_some_and(|d| d.enabled)
+}
+pub(crate) fn check_suspend() -> Reply {
+    RADIO
+        .lock()
+        .as_ref()
+        .map_or(Ok(()), |d| d.dma.check_suspend(d.enabled))
 }
 pub(crate) fn power_saving() -> bool {
     RADIO
@@ -31,24 +35,27 @@ pub(crate) fn power_saving() -> bool {
 }
 pub(crate) fn summary() -> String {
     let slot = RADIO.lock();
+    let text = |msg: &str| crate::allocator::try_format(format_args!("{msg}")).unwrap_or_default();
     let Some(d) = slot.as_ref() else {
-        return if PCI.lock().is_some() {
-            "Radio off".into()
-        } else {
-            "No supported radio".into()
-        };
+        return text(inactive());
     };
     let s = d.dev.status.lock();
     if d.scanning {
-        return "Scanning…".into();
+        return text("Scanning…");
     }
     if matches!(s.phase, Phase::Connected | Phase::Connecting) {
-        return format!("{} · {} dBm · {}", ssid_str(&s.ssid), s.signal, s.security);
+        return crate::allocator::try_format(format_args!(
+            "{} · {} dBm · {}",
+            Ssid(&s.ssid),
+            s.signal,
+            s.security
+        ))
+        .unwrap_or_default();
     }
     if !s.message.is_empty() {
-        return s.message.clone();
+        return text(&s.message);
     }
-    s.phase.name().into()
+    text(s.phase.name())
 }
 pub(crate) fn network_count() -> usize {
     RADIO
@@ -60,10 +67,19 @@ pub(crate) fn network_count() -> usize {
 type Reply = Result<(), &'static str>;
 
 pub(crate) fn candidate(func: Function, platform: fw::Platform, preferred: bool, bar: Option<Bar>) {
+    let Some(endpoint) = Identity::read(func) else {
+        return;
+    };
+    if endpoint.class >> 16 != 0x0280
+        || fw::Platform::from_pci(endpoint.ids as u16, (endpoint.ids >> 16) as u16)
+            != Some(platform)
+    {
+        return;
+    }
     let mut slot = PCI.lock();
     if preferred || slot.is_none() {
         *slot = Some(Candidate {
-            func,
+            endpoint,
             platform,
             bar,
         })
@@ -71,7 +87,7 @@ pub(crate) fn candidate(func: Function, platform: fw::Platform, preferred: bool,
 }
 
 // Station callbacks cannot return entropy errors. Seed before entering
-// the state machine, so a failed RDRAND never produces a weak nonce.
+// the state machine, so unavailable CPU entropy never produces a weak nonce.
 pub(super) fn random_stream() -> KResult<impl FnMut(&mut [u8])> {
     use chacha20::cipher::{KeyIvInit, StreamCipher};
     let mut seed = Zeroizing::new([0; 32]);
@@ -90,28 +106,42 @@ pub(crate) fn radio(on: bool) -> Reply {
         // RF variant or failed allocation must not consume a BAR per retry.
         let mut pci = PCI.lock();
         let c = pci.as_mut().ok_or("No supported Intel Gen3 adapter")?;
-        c.func.power_up()?;
+        if !c.endpoint.present() {
+            return Err("Wi-Fi endpoint changed");
+        }
+        let func = c.endpoint.function;
+        func.power_up()?;
+        if !c.endpoint.drain() {
+            return Err("Wi-Fi PCI drain failed");
+        }
         let bar = match c.bar {
             Some(bar) => bar,
-            None => *c.bar.insert(c.func.bar0()?),
+            None => *c.bar.insert(func.bar0()?),
         };
         *slot = Some(
-            prepare(c.func, bar, c.platform)
+            prepare(c.endpoint, bar, c.platform)
                 .map_err(|_| "Unsupported RF, MAC, BAR or DMA allocation")?,
         );
     }
     if let Some(d) = slot.as_mut() {
+        if d.dma.quarantined() {
+            return Err(ownership::UNCERTAIN);
+        }
         if on && !d.enabled {
+            if !d.dev.endpoint.memory_enabled() {
+                return Err("Wi-Fi endpoint changed");
+            }
             d.enabled = true;
             d.fw_attempts = 0;
             d.retry_at = 0;
             d.dev.set_phase(Phase::Starting, "");
         } else if !on {
-            if d.enabled {
-                d.halt();
+            if !d.halt() {
+                return Err(ownership::UNCERTAIN);
             }
             d.enabled = false;
             d.want = None;
+            d.reconnect = Default::default();
             *d.dev.req.lock() = Requests::default();
             d.dev.status.lock().results.clear();
             d.dev.set_phase(Phase::Off, "");
@@ -120,7 +150,9 @@ pub(crate) fn radio(on: bool) -> Reply {
     Ok(())
 }
 pub(crate) fn shutdown() {
-    let _ = radio(false);
+    if let Err(e) = radio(false) {
+        log!("[iwlwifi] shutdown: {e}");
+    }
 }
 pub(crate) fn scan() -> Reply {
     radio(true)?;
@@ -156,7 +188,7 @@ pub(crate) fn current() -> Option<Credentials> {
     if !d.dev.link.lock().connected {
         return None;
     }
-    d.want.clone()
+    d.want.as_ref()?.try_copy()
 }
 pub(crate) fn networks() -> Vec<(String, Vec<u8>, Security)> {
     let slot = RADIO.lock();
@@ -164,28 +196,41 @@ pub(crate) fn networks() -> Vec<(String, Vec<u8>, Security)> {
         return Vec::new();
     };
     let st = d.dev.status.lock();
-    let mut rows: Vec<_> = st.results.iter().collect();
-    rows.sort_by_key(|e| -(e.signal as i16));
-    rows.into_iter()
-        .map(|e| {
-            let mode = ie::security(e.bss.capability, &e.bss.ies);
-            let name = if e.bss.ssid.is_empty() {
-                "Hidden".into()
-            } else {
-                ssid_str(&e.bss.ssid)
-            };
-            (
-                format!("{name}  {} dBm  {}", e.signal, mode.name()),
-                e.bss.ssid.clone(),
-                mode,
-            )
-        })
-        .collect()
+    let mut rows = Vec::new();
+    let Some(entries) = ordered(&st.results) else {
+        return rows;
+    };
+    if rows.try_reserve_exact(st.results.len()).is_err() {
+        return rows;
+    }
+    for e in entries {
+        let mode = ie::security(e.bss.capability, &e.bss.ies);
+        let mut ssid = Vec::new();
+        if ssid.try_reserve_exact(e.bss.ssid.len()).is_err() {
+            break;
+        }
+        ssid.extend_from_slice(&e.bss.ssid);
+        let label = if ssid.is_empty() {
+            b"Hidden".as_slice()
+        } else {
+            &ssid
+        };
+        let Ok(line) = crate::allocator::try_format(format_args!(
+            "{}  {} dBm  {}",
+            Ssid(label),
+            e.signal,
+            mode.name()
+        )) else {
+            break;
+        };
+        rows.push((line, ssid, mode));
+    }
+    rows
 }
 pub(crate) fn disconnect() {
     if let Some(d) = RADIO.lock().as_mut() {
         d.want = None;
-        d.reconnect_at = 0;
+        d.reconnect = Default::default();
         *d.dev.req.lock() = Requests {
             disconnect: true,
             ..Default::default()
@@ -219,24 +264,36 @@ pub(crate) fn power(save: bool) -> Reply {
     d.dev.req.lock().power = true;
     Ok(())
 }
-pub(crate) fn results() -> String {
-    RADIO
-        .lock()
-        .as_ref()
-        .map(|d| d.dev.scan_results_text())
-        .unwrap_or_default()
+fn inactive() -> &'static str {
+    if PCI.lock().is_some() {
+        "Radio off"
+    } else {
+        "No supported radio"
+    }
 }
-pub(crate) fn status() -> String {
-    RADIO.lock().as_ref().map_or_else(
-        || {
-            if PCI.lock().is_some() {
-                "Radio off".into()
-            } else {
-                "No supported radio".into()
+
+pub(crate) fn report(scan: bool) -> Result<String, &'static str> {
+    let owner = RADIO.lock();
+    crate::allocator::try_write(|out| {
+        match owner.as_ref() {
+            Some(d) => d.dev.status(out)?,
+            None => out.write_str(inactive())?,
+        }
+        if scan {
+            out.write_str("\n")?;
+            if let Some(d) = owner.as_ref() {
+                d.dev.scan_results_text(out)?;
             }
-        },
-        |d| d.dev.status(),
-    )
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn status() -> alloc::borrow::Cow<'static, str> {
+    match report(false) {
+        Ok(text) => alloc::borrow::Cow::Owned(text),
+        Err(e) => alloc::borrow::Cow::Borrowed(e),
+    }
 }
 pub(crate) fn poll() {
     let mut slot = RADIO.lock();
@@ -244,34 +301,56 @@ pub(crate) fn poll() {
         return;
     };
     if d.fw.is_none() {
+        if !d.dev.endpoint.memory_enabled() {
+            d.recover(EINVAL);
+            return;
+        }
         if d.trans.rfkill() {
             d.dev.set_phase(Phase::Failed, "RF-kill switch active");
             d.retry_at = now() + 1000;
             return;
         }
-        d.func.enable();
-        let mode = d.func.msi(82).unwrap_or("poll");
-        log!("[iwlwifi] {mode}");
         if let Err(e) = d.boot() {
             d.recover(e);
             return;
         }
         if !d.registered {
-            net::register(Box::new(Radio(d.dev.clone())));
+            if net::register_radio(Radio(d.dev.clone())).is_err() {
+                d.recover(ENOMEM);
+                return;
+            }
             d.registered = true;
         }
-        if d.want.is_some() && d.reconnect_at == 0 {
-            d.reconnect_later()
-        }
+        d.reconnect_later();
     }
     if let Err(e) = d.service() {
         d.recover(e)
     }
 }
 impl Driver {
-    pub(super) fn halt(&mut self) {
-        self.func.stop_dma();
-        self.trans.stop();
+    pub(super) fn halt(&mut self) -> bool {
+        if self.dma.quarantined() {
+            return false;
+        }
+        // Close the socket transmitter before touching the hardware. Never
+        // reset through a stale BAR or change a replacement function's PCI
+        // command word. The static driver retains every uncertain grant.
+        {
+            let mut l = self.dev.link.lock();
+            l.connected = false;
+            l.ptk = false;
+        }
+        let endpoint = self.dev.endpoint;
+        let active = self.dma.active();
+        let stopped = self.dma.stop(
+            || endpoint.memory_enabled() && self.trans.quiesce(),
+            || endpoint.drain(),
+        );
+        if stopped && active {
+            self.trans.release();
+            self.dev.link.lock().clear_queues();
+        }
+        self.trans.pending.clear();
         self.fw = None;
         self.channels.clear();
         self.sta = None;
@@ -282,35 +361,42 @@ impl Driver {
         self.scanning = false;
         {
             let mut s = self.dev.status.lock();
-            s.power.clear();
+            s.power = "";
             s.country.clear();
             s.results.clear();
             s.ssid.clear();
             s.bssid = [0; 6];
         }
-        self.reconnect_at = 0;
         self.ps_applied = None;
         self.reset_link_state();
-        let mut l = self.dev.link.lock();
-        l.connected = false;
-        l.ptk = false;
-        l.clear_queues();
         self.dev.rxq.lock().clear();
+        if !stopped {
+            self.enabled = false;
+            self.want = None;
+            self.reconnect = Default::default();
+            *self.dev.req.lock() = Requests::default();
+            self.dev.set_phase(Phase::Failed, ownership::UNCERTAIN);
+            log!("[iwlwifi] reset or PCI drain unconfirmed; DMA retained");
+        }
+        stopped
     }
     pub(super) fn recover(&mut self, e: i32) {
-        self.halt();
+        if !self.halt() {
+            return;
+        }
         self.fw_attempts += 1;
         self.retry_at = now() + 1000 * self.fw_attempts as u64;
         if self.fw_attempts >= 3 || e == EINVAL {
             self.enabled = false;
             self.want = None;
+            self.reconnect = Default::default();
             *self.dev.req.lock() = Requests::default();
         }
         let reason = match e {
             EINVAL => "firmware, SKU or regulatory mismatch",
             ETIMEDOUT => "firmware timeout",
             ENETDOWN => "radio blocked",
-            ENOMEM => "DMA allocation failed",
+            ENOMEM => "device or network allocation failed",
             _ => "device or command error",
         };
         self.dev.set_phase(Phase::Failed, reason);
@@ -322,9 +408,6 @@ struct Radio(Arc<Iwl>);
 impl net::NetDevice for Radio {
     fn driver(&self) -> &'static str {
         "iwlwifi"
-    }
-    fn wireless(&self) -> bool {
-        true
     }
     fn mac(&self) -> [u8; 6] {
         self.0.mac
@@ -344,5 +427,7 @@ impl net::NetDevice for Radio {
         out.get_mut(..frame.len())?.copy_from_slice(&frame);
         Some(frame.len())
     }
-    fn shutdown(&mut self) {} // Owner stopped before the socket registry.
+    fn shutdown(&mut self) -> Result<(), &'static str> {
+        Ok(())
+    } // Stopped by its radio owner.
 }

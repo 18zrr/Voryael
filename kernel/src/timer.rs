@@ -10,6 +10,7 @@ const DIVISOR: u16 = 11_932; // nearest integer to 1_193_182 Hz / 100 Hz
 
 #[export_name = "voryael_pit_ticks"]
 static TICKS: AtomicU64 = AtomicU64::new(0);
+static STEP: AtomicU64 = AtomicU64::new(1);
 static LAST_NS: AtomicU64 = AtomicU64::new(0);
 static CLOCK: crate::sync::SpinLock<Option<Clock>> = crate::sync::SpinLock::new(None);
 static UNIX_BASE: AtomicU64 = AtomicU64::new(0);
@@ -45,7 +46,7 @@ fn tsc() -> Option<(usize, u64, u64)> {
 fn hpet(table: &[u8]) -> Option<(usize, u64, u64)> {
     if table.len() < 56 || table[40] != 0 || table[42] != 0 { return None; }
     let base = u64::from_le_bytes(table[44..52].try_into().ok()?);
-    let bar = unsafe { crate::pci::device::map(base, 4096) }.ok()?;
+    let bar = unsafe { crate::pci::device::map(crate::pci::aperture::Owner::Hpet, base, 4096) }.ok()?;
     let period = bar.get(4);
     if bar.get(0) & (1 << 13) == 0 || !(1_000..=100_000_000).contains(&period)
         || bar.get(0x10) & 2 != 0 { return None; }
@@ -86,6 +87,13 @@ pub(crate) fn monotonic() -> u64 {
     LAST_NS.fetch_max(ns, Ordering::Relaxed).max(ns)
 }
 
+/// Fixed wall-clock origin in nanoseconds. Translate absolute deadlines
+/// against this origin without sampling a running clock a second time.
+pub(crate) fn unix_base() -> Result<u64, i64> {
+    let base = UNIX_BASE.load(Ordering::Acquire);
+    if base == 0 { Err(-5) } else { Ok(base) }
+}
+
 pub(crate) fn time(clock: u64, resolution: bool) -> Result<u64, i64> {
     if !matches!(clock, 0 | 1 | 4 | 5 | 6 | 7) { return Err(-22); }
     let wall = matches!(clock, 0 | 5);
@@ -95,26 +103,43 @@ pub(crate) fn time(clock: u64, resolution: bool) -> Result<u64, i64> {
             CLOCK.lock().map_or(10_000_000, |c| c.numerator.div_ceil(c.denominator))
         });
     }
-    let base = UNIX_BASE.load(Ordering::Acquire);
-    if wall && base == 0 { return Err(-5); }
+    let base = if wall { unix_base()? } else { 0 };
     let ns = monotonic();
     let ns = if coarse { ns / 10_000_000 * 10_000_000 } else { ns };
-    Ok(if wall { base.saturating_add(ns) } else { ns })
+    Ok(base.saturating_add(ns))
 }
 
 /// A rate generator produces a single one-clock pulse per period. Avoid
 /// square-wave half-period reassertions on emulated IOAPIC edge inputs.
 pub fn init() {
+    program(DIVISOR);
+}
+
+fn program(divisor: u16) {
     unsafe {
         outb(PIT_COMMAND, 0x34); // channel 0, low/high byte, mode 2, binary
-        outb(PIT_CHANNEL0, DIVISOR as u8);
-        outb(PIT_CHANNEL0, (DIVISOR >> 8) as u8);
+        outb(PIT_CHANNEL0, divisor as u8);
+        outb(PIT_CHANNEL0, (divisor >> 8) as u8);
     }
+}
+
+/// Only at the BSP's joined suspend boundary. Preserve 10 ms ABI units
+/// while reducing periodic wakeups from 100 to 20 Hz. The PIT's 16-bit
+/// reload and polled USB/ACPI wake sources limit the maximum interval.
+pub(crate) fn standby(on: bool) -> u64 {
+    let step = if on { 5 } else { 1 };
+    crate::interrupt::without_interrupts(|| {
+        program(DIVISOR * step);
+        STEP.store(step.into(), Ordering::Relaxed);
+        ticks()
+    })
 }
 
 /// Timer IRQ handler: advance the tick counter.
 pub fn tick() {
-    let now = TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let step = STEP.load(Ordering::Relaxed);
+    let now = TICKS.fetch_add(step, Ordering::Relaxed).wrapping_add(step);
+    crate::pci::device::timeout_tick();
     crate::diagnostics::trace::tick(now);
 }
 

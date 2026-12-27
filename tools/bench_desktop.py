@@ -44,7 +44,7 @@ def measure(iso, count_frames, virtio=False):
                 cpu = cpu_seconds() - cpu
                 extra = f", {cursor_count() - initial} cursor-only frames" if count_frames else ""
                 print(f"{iso.name} {'motion' if moving else 'idle'}: "
-                      f"{cpu:.2f} vCPU seconds / {wall:.2f} wall seconds{extra}")
+                      f"{cpu:.6f} vCPU seconds ({cpu_seconds.source}) / {wall:.2f} wall seconds{extra}")
 
 
 if __name__ == "__main__":

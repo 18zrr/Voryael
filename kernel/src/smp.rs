@@ -7,9 +7,32 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*},
 };
 mod window;
+// `cargo check --all-targets` also type-checks this entire kernel with
+// cfg(test). Only the separate algorithm harness omits privileged entries.
+macro_rules! local_hardware {
+    ($($binding:item)*) => {
+        mod hardware { $($binding)* }
+        pub(crate) use hardware::*;
+    };
+}
+pub(crate) mod idle;
+pub(crate) mod topology;
+pub(crate) mod frequency;
 mod work;
+mod shootdown;
 #[cfg(feature = "native-run")]
-pub(crate) use work::{scoped, quantum};
+mod deferred;
+#[cfg(feature = "native-run")]
+pub(crate) use deferred::{completions, drain, submit_io, submit_on, Deferred, Inbox};
+#[cfg(all(feature = "native-run", not(feature = "installed-system")))]
+pub(crate) use deferred::submit as defer;
+#[cfg(feature = "native-run")]
+pub(crate) use window::io_cpus;
+#[cfg(feature = "native-run")]
+pub(crate) use work::quantum;
+pub(crate) use work::{exercise_joins, join_counts, on_cpus};
+#[cfg(any(feature = "native-run", feature = "installer-media"))]
+pub(crate) use work::scoped;
 pub(crate) use work::peak;
 
 const LIMIT: usize = crate::cpu::LIMIT;
@@ -17,10 +40,13 @@ const ITERATIONS: usize = 256;
 const WAKE: u32 = 240;
 const FLUSH: u32 = 241;
 const TIMER: u32 = 242;
+const RESCHEDULE: u32 = 243;
+const SAMPLE: u32 = 244;
 
 #[repr(align(64))]
 struct Cpu {
     queue: crate::sync::SpinLock<crate::scheduler::Queue<2>>,
+    topology: crate::sync::SpinLock<topology::Description>,
     id: AtomicU32,
     online: AtomicBool,
     current: AtomicUsize,
@@ -35,6 +61,7 @@ struct Cpu {
 static CPUS: [Cpu; LIMIT] = [const {
     Cpu {
         queue: crate::sync::SpinLock::new(crate::scheduler::Queue::new()),
+        topology: crate::sync::SpinLock::new(topology::Description::unknown(0)),
         id: AtomicU32::new(u32::MAX),
         online: AtomicBool::new(false),
         current: AtomicUsize::new(0),
@@ -52,13 +79,8 @@ static READY: AtomicBool = AtomicBool::new(false);
 // the complete set once instead of reading every AP's busy cache line on
 // each broker handoff. The fallback always has CPU zero.
 static ONLINE: AtomicU32 = AtomicU32::new(1);
+pub(crate) static LAYOUT: crate::scheduler::Layout = crate::scheduler::Layout::new();
 static ROUND: AtomicUsize = AtomicUsize::new(0);
-static INVALIDATION: AtomicUsize = AtomicUsize::new(0);
-static FIRST: AtomicUsize = AtomicUsize::new(0);
-static PAGES: AtomicUsize = AtomicUsize::new(0);
-static CLEAR_BASE: AtomicUsize = AtomicUsize::new(0);
-static CLEAR_END: AtomicUsize = AtomicUsize::new(0);
-static NEXT_PAGE: AtomicUsize = AtomicUsize::new(0);
 
 #[repr(C)]
 struct Processor {
@@ -115,6 +137,10 @@ fn local_id() -> u32 {
         id >> 24
     }
 }
+
+fn identify(slot: usize) {
+    *CPUS[slot].topology.lock() = topology::local(local_id());
+}
 fn startup_slot() -> usize {
     let id = local_id();
     CPUS.iter()
@@ -142,11 +168,40 @@ fn send(id: u32, vector: u32) {
     if X2.load(Relaxed) {
         unsafe { write_msr(0x830, u64::from(id) << 32 | u64::from(vector)) }
     } else {
-        if !wait(|| read(0x300) & (1 << 12) == 0) {
-            panic!("IPI delivery timeout");
-        }
-        write(0x310, id << 24);
-        write(0x300, vector);
+        // Keep both the idle check and the two command halves indivisible.
+        // IRQ-side wakeups cannot depend on another local PIT interrupt.
+        interrupt::without_interrupts(|| {
+            if !(0..1_000_000).any(|_| {
+                if read(0x300) & (1 << 12) == 0 { return true; }
+                spin_loop();
+                false
+            }) { panic!("IPI delivery timeout"); }
+            write(0x310, id << 24);
+            write(0x300, vector);
+        });
+    }
+}
+
+/// Notify halted CPUs. WAKE carries no payload: the owner always rechecks
+/// the queue under its own synchronization, including on spurious wakeups.
+pub(crate) fn wake(mask: u32) {
+    let mut targets = mask & online_mask() & !(1 << crate::cpu::slot());
+    while targets != 0 {
+        let cpu = targets.trailing_zeros() as usize;
+        targets &= targets - 1;
+        send(CPUS[cpu].id.load(Relaxed), WAKE);
+    }
+}
+
+/// Interrupt remote user slices at a scheduling boundary. The receiver
+/// acknowledges even a late IPI that arrives back on the kernel root.
+#[cfg(feature = "native-run")]
+pub(crate) fn reschedule(mask: u32) {
+    let mut targets = mask & online_mask() & !(1 << crate::cpu::slot());
+    while targets != 0 {
+        let cpu = targets.trailing_zeros() as usize;
+        targets &= targets - 1;
+        send(CPUS[cpu].id.load(Relaxed), RESCHEDULE);
     }
 }
 
@@ -169,7 +224,7 @@ pub fn init(mode: limine::BootMode) {
     if base & 0x800 == 0
         || base & 0x000f_ffff_ffff_f000 != topology.base
         || (base & 0x400 != 0) != (mp.flags & 1 != 0)
-        || !window::init(topology.base)
+        || !window::init(topology.base, mp.count as usize)
     {
         return;
     }
@@ -185,6 +240,7 @@ pub fn init(mode: limine::BootMode) {
     }
     log::serial_puts(if mp.flags & 1 != 0 { "[cpu] x2APIC\n" } else { "[cpu] xAPIC\n" });
     CPUS[0].id.store(mp.bsp, Release);
+    identify(0);
     CPUS[0].online.store(true, Release);
     let mut next = 1;
     for i in 0..mp.count as usize {
@@ -199,6 +255,10 @@ pub fn init(mode: limine::BootMode) {
         if !topology.contains(uid, apic) || CPUS[..next].iter().any(|c| c.id.load(Relaxed) == apic)
         {
             continue;
+        }
+        if !interrupt::prepare_idt(next) {
+            log::serial_puts("[smp] insufficient memory for another private IDT\n");
+            break;
         }
         let cpu = &CPUS[next];
         cpu.id.store(apic, Release);
@@ -218,6 +278,11 @@ pub fn init(mode: limine::BootMode) {
         }
         next += 1;
     }
+    let mut cpus = [crate::scheduler::Topology::default(); LIMIT];
+    for (i, info) in cpus.iter_mut().enumerate().take(next) {
+        *info = CPUS[i].topology.lock().groups;
+    }
+    LAYOUT.init(&cpus[..next]);
     ONLINE.store(((1u64 << next) - 1) as u32, Release);
     READY.store(true, Release);
     interrupt::ioapic::init(&topology);
@@ -236,8 +301,13 @@ extern "C" fn worker_start() -> ! {
     write(0xf0, 0x100 | 255);
     write(0x80, 0);
     write(0x350, 1 << 16); // PIC ExtINT stays on the boot processor.
-    write(0x320, 1 << 16 | TIMER);
+    // A stopped one-shot needs no periodic interrupts. Only the two
+    // preemptible kernel worker lanes temporarily select periodic mode.
+    write(0x380, 0);
+    write(0x320, TIMER);
     write(0x3e0, 3); // divide local APIC timer by 16
+    identify(slot);
+    idle::init(slot);
     CPUS[slot].online.store(true, Release);
     log::trace::record(log::trace::Event::Online, slot as u16);
     worker_loop()
@@ -246,36 +316,42 @@ extern "C" fn worker_start() -> ! {
 extern "C" fn worker_loop() -> ! {
     let cpu = &CPUS[crate::cpu::slot()];
     let lane = cpu.current.load(Relaxed);
+    let mut parked_round = 0;
     loop {
         interrupt::disable_interrupts();
         let round = ROUND.load(Acquire);
         if cpu.done[lane].load(Relaxed) == round {
             if cpu.done[1 - lane].load(Relaxed) == round {
-                write(0x320, 1 << 16 | TIMER);
+                if parked_round != round {
+                    // Both workers have finished this periodic round.
+                    // Stop the counter before selecting one-shot mode.
+                    write(0x380, 0);
+                    write(0x320, TIMER);
+                    parked_round = round;
+                }
                 if work::take() { continue; }
+                #[cfg(feature = "native-run")]
+                if deferred::take() { continue; }
             }
-            unsafe {
-                asm!("sti", "hlt", options(nostack));
-            }
+            idle::halt(idle::Reason::Idle);
             continue;
         }
         write(0x320, (1 << 17) | TIMER);
         write(0x380, 100_000);
         interrupt::enable_interrupts();
         cpu.started[lane].store(round, Release);
-        if CLEAR_BASE.load(Relaxed) != 0 {
-            clear_pages();
-        } else {
-            // No cooperative yield: the other kernel lane must be scheduled
-            // even if the first one never returns voluntarily.
-            if !wait(|| {
-                CPUS[0].started[0].load(Acquire) == round
-                    && aps().all(|ap| ap.started.iter().all(|s| s.load(Acquire) == round))
-            }) {
-                panic!("worker rendezvous timeout");
+        // The first lane must be preempted by its local APIC timer before
+        // its sibling can arrive. Thereafter only the BSP needs to inspect
+        // remote arrivals. Sleep on the release IPI or a local timer edge
+        // instead of repeatedly scanning all other CPUs' cache lines.
+        while CPUS[0].started[0].load(Acquire) != round {
+            if cpu.started[1 - lane].load(Relaxed) != round {
+                spin_loop();
+            } else {
+                crate::task::idle_until_event(|| CPUS[0].started[0].load(Acquire) == round);
             }
-            run_job(cpu, lane, round);
         }
+        run_job(cpu, lane, round);
         cpu.done[lane].store(round, Release);
     }
 }
@@ -283,9 +359,9 @@ extern "C" fn worker_loop() -> ! {
 pub fn irq(vector: u64) {
     let cpu = &CPUS[crate::cpu::slot()];
     if vector == u64::from(FLUSH) {
-        let ticket = INVALIDATION.load(Acquire);
-        invalidate_local(FIRST.load(Relaxed), PAGES.load(Relaxed));
-        cpu.flushed.store(ticket, Release);
+        shootdown::receive();
+    } else if vector == u64::from(SAMPLE) {
+        idle::capture();
     }
     write(0xb0, 0); // EOI before switching away from this interrupt stack.
     if vector == u64::from(TIMER) && !crate::cpu::pinned() {
@@ -331,24 +407,21 @@ pub(crate) fn online_mask() -> u32 {
     ONLINE.load(Acquire)
 }
 
+pub(crate) fn handoffs() -> (u64, u64) { work::handoffs() }
+
+/// Exclude an active deferred request from new CPU loans. It still takes
+/// part in shootdowns, MSI forwarding, accounting and affinity validation.
+pub(crate) fn available_mask() -> u32 {
+    #[cfg(feature = "native-run")]
+    let busy = deferred::busy();
+    #[cfg(not(feature = "native-run"))]
+    let busy = 0;
+    online_mask() & !busy
+}
+
 pub(crate) fn affinity(requested: u64) -> Result<u32, i64> {
     let allowed = u32::try_from(requested).map_err(|_| -22i64)? & online_mask();
     if allowed == 0 { Err(-22) } else { Ok(allowed) }
-}
-
-fn clear_pages() {
-    let end = CLEAR_END.load(Relaxed);
-    loop {
-        // Claim a cache-friendly group of pages per atomic operation.
-        const CHUNK: usize = 8 * 4096;
-        let address = NEXT_PAGE.fetch_add(CHUNK, Relaxed);
-        if address >= end {
-            return;
-        }
-        unsafe {
-            (address as *mut u8).write_bytes(0, CHUNK.min(end - address));
-        }
-    }
 }
 
 fn dispatch(round: usize) {
@@ -360,27 +433,19 @@ fn dispatch(round: usize) {
 
 fn join(round: usize) {
     if !wait(|| aps().all(|cpu| cpu.done.iter().all(|done| done.load(Acquire) == round))) {
+        for (i, cpu) in CPUS.iter().enumerate().skip(1) {
+            if !cpu.online.load(Acquire) { continue; }
+            for lane in 0..2 {
+                if cpu.done[lane].load(Acquire) == round { continue; }
+                log::record(format_args!(
+                    "[smp] timeout round={round} cpu={i} lane={lane} started={} done={} count={} running={} switches={}\n",
+                    cpu.started[lane].load(Acquire), cpu.done[lane].load(Acquire),
+                    cpu.count[lane].load(Relaxed), cpu.current.load(Relaxed),
+                    cpu.switches.load(Relaxed)), false);
+            }
+        }
         panic!("kernel work timeout");
     }
-}
-
-/// Clear exclusively owned, page-aligned backing through a shared kernel alias.
-/// The BSP is the only submitter. No AP retains the address after join.
-pub(crate) unsafe fn zero_pages(base: usize, len: usize) {
-    if !READY.load(Acquire) || !interrupt::interrupts_enabled() || aps().next().is_none() {
-        (base as *mut u8).write_bytes(0, len);
-        return;
-    }
-    debug_assert!(base.is_multiple_of(4096) && len.is_multiple_of(4096));
-    let _submitter = crate::cpu::Pin::new();
-    CLEAR_BASE.store(base, Relaxed);
-    CLEAR_END.store(base + len, Relaxed);
-    NEXT_PAGE.store(base, Relaxed);
-    let round = ROUND.load(Relaxed) + 1;
-    dispatch(round);
-    clear_pages();
-    join(round);
-    CLEAR_BASE.store(0, Relaxed);
 }
 
 fn remap(frame: Option<&Frame>) {
@@ -389,35 +454,59 @@ fn remap(frame: Option<&Frame>) {
 }
 
 fn invalidate_local(first: usize, pages: usize) {
+    if pages >= 32 {
+        // All installed CPUs run with PCIDE and PGE clear.
+        unsafe {
+            asm!("mov {r}, cr3", "mov cr3, {r}", r = out(reg) _, options(nostack));
+        }
+        return;
+    }
     for i in 0..pages {
         unsafe { asm!("invlpg [{}]", in(reg) first + i * 4096, options(nostack)) }
     }
 }
 
-/// The BSP owns shared kernel page-table edits. Publish the entire range
-/// before issuing IPIs. No caller may release old frames until we return.
+/// Publish a shared kernel page-table edit from any online CPU. The owner
+/// retains old frames until every other active CPU acknowledges.
 pub(crate) fn invalidate_shared(first: usize, pages: usize) {
-    log::trace::record(log::trace::Event::Shootdown, pages.min(65535) as u16);
-    assert!(first.is_multiple_of(4096) && pages != 0 && pages <= 512);
-    assert!(first.checked_add(pages * 4096 - 1).is_some());
-    assert!(crate::cpu::slot() == 0 && interrupt::interrupts_enabled());
-    let _submitter = crate::cpu::Pin::new();
-    invalidate_local(first, pages);
-    FIRST.store(first, Relaxed);
-    PAGES.store(pages, Relaxed);
-    let ticket = INVALIDATION.fetch_add(1, AcqRel) + 1;
-    for cpu in aps() {
-        send(cpu.id.load(Relaxed), FLUSH);
+    shootdown::invalidate(first, pages, online_mask());
+}
+
+/// Exercise simultaneous issuers and coalesced IPIs, including the BSP as
+/// a target. The regular core test separately verifies actual PTE replacement.
+#[cfg(all(feature = "native-run", not(feature = "installed-system")))]
+pub(crate) fn exercise_shootdowns() {
+    const ROUNDS: usize = 32;
+    let mask = online_mask();
+    let before = CPUS.each_ref().map(|cpu| cpu.flushed.load(Relaxed));
+    let mut hits = [0; LIMIT];
+    on_cpus(&mut hits, mask, |count| {
+        let enabled = interrupt::interrupts_enabled();
+        interrupt::enable_interrupts();
+        for i in 0..ROUNDS {
+            invalidate_shared(window::SCRATCH, if i % 2 == 0 { 1 } else { 513 });
+            *count += 1;
+        }
+        if !enabled { interrupt::disable_interrupts(); }
+    });
+    let n = mask.count_ones() as usize;
+    for i in 0..n {
+        assert_eq!(hits[i], ROUNDS);
+        assert_eq!(CPUS[i].flushed.load(Acquire) - before[i], ROUNDS * (n - 1));
     }
-    if !wait(|| aps().all(|c| c.flushed.load(Acquire) == ticket)) {
-        panic!("TLB shootdown timeout");
-    }
+    log::serial_puts("[smp] concurrent invalidations acknowledged=");
+    log::serial_put_dec((n * (n - 1) * ROUNDS) as u64);
+    log::serial_puts("\n");
 }
 
 /// Run only on the BSP, with IRQs enabled, from boot or the terminal. The
 /// old frame stays owned until every online AP has acknowledged INVLPG.
 pub fn exercise() {
     let _submitter = crate::cpu::Pin::new();
+    if available_mask() != online_mask() {
+        log::serial_puts("[smp] deferred worker busy\n");
+        return;
+    }
     if !READY.load(Acquire) {
         log::serial_puts("[smp] worker window unavailable\n");
         return;
@@ -431,6 +520,9 @@ pub fn exercise() {
         log::serial_puts("[smp] insufficient frames\n");
         return;
     };
+    // Other kernel clients (including heap reclamation) issue their own
+    // invalidations. Account this exercise separately from the lifetime sum.
+    let before = CPUS.each_ref().map(|cpu| cpu.flushed.load(Acquire));
     for frame in [&first, &second] {
         let round = ROUND.load(Relaxed) + 1;
         unsafe {
@@ -438,15 +530,29 @@ pub fn exercise() {
         }
         remap(Some(frame));
         dispatch(round);
-        CPUS[0].started[0].store(round, Release);
         if !wait(|| aps().all(|ap| ap.started.iter().all(|s| s.load(Acquire) == round))) {
+            for (i, cpu) in CPUS.iter().enumerate().skip(1) {
+                if cpu.online.load(Acquire) && cpu.started.iter().any(|s| s.load(Acquire) != round) {
+                    log::record(format_args!(
+                        "[smp] admission timeout round={round} cpu={i} arrivals={}/{} running={} switches={}\n",
+                        cpu.started[0].load(Acquire), cpu.started[1].load(Acquire),
+                        cpu.current.load(Relaxed), cpu.switches.load(Relaxed)), false);
+                }
+            }
             panic!("BSP rendezvous timeout");
         }
+        // Publish the admission only after both lanes on every AP have
+        // arrived. The BSP still enforces the original 300-tick bounds
+        // for arrival and completion, including an oversubscribed host.
+        CPUS[0].started[0].store(round, Release);
+        wake(online_mask() & !1);
         run_job(&CPUS[0], 0, round);
         join(round);
     }
     remap(None);
-    for cpu in CPUS.iter().filter(|c| c.online.load(Acquire)) {
+    for (i, cpu) in CPUS.iter().enumerate().filter(|(_, c)| c.online.load(Acquire)) {
+        let flushed = cpu.flushed.load(Acquire);
+        assert_eq!(flushed - before[i], if i == 0 { 0 } else { 3 });
         log::serial_puts("[smp] apic=");
         log::serial_put_dec(cpu.id.load(Relaxed).into());
         log::serial_puts(" jobs=");
@@ -456,7 +562,9 @@ pub fn exercise() {
         log::serial_puts(" preemptions=");
         log::serial_put_dec(cpu.switches.load(Relaxed) as u64);
         log::serial_puts(" flush=");
-        log::serial_put_dec(cpu.flushed.load(Relaxed) as u64);
+        log::serial_put_dec(flushed as u64);
+        log::serial_puts(" remaps=");
+        log::serial_put_dec((flushed - before[i]) as u64);
         log::serial_puts("\n");
     }
 }

@@ -127,7 +127,10 @@ pub fn verify<'a>(
         }
         let len = files.word()? as usize;
         let kernel = files.take(len)?;
-        if !kernel.starts_with(b"\x7fELF\x02\x01\x01") || kernel.get(16..20) != Some(&[2, 0, 62, 0])
+        // Existing recovery images use ET_EXEC; Limine KASLR uses ET_DYN.
+        // The authorized candidate still has to pass the isolated boot trial.
+        if !kernel.starts_with(b"\x7fELF\x02\x01\x01")
+            || !matches!(kernel.get(16..20), Some([2 | 3, 0, 62, 0]))
         {
             return Err("Expected x86_64 executable");
         }

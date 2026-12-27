@@ -2,8 +2,16 @@
 
 The two dedicated Pulsar kernels share one freestanding, single-threaded
 software renderer. `installer-media` has the deployment controller;
-`installed-system,ext4-qualification` has the first-run controller and
+`installed-system` has the first-run controller and
 authentication. Neither runs a browser to render these screens.
+
+On the development installer the final confirmation field accepts two
+explicit policies. `ERASE` checks the whole target. `FRESH` is for known
+new blank disks only: it checks installation areas and may miss other
+data, which can be lost. Retry requires the same policy. Setup reports
+progress and estimated time for the current step, and accepts Cancel
+through payload verification. From ext4 provisioning onward, setup
+continues servicing input while completing the ordered writes and readback.
 
 ## Upstream and reuse ledger
 

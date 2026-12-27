@@ -240,8 +240,47 @@ impl Wm {
             }
         }
     }
+    /// Keep the association between compact column ordinals and window
+    /// slots entirely in the broker. Recompute it when applying a plan.
+    pub(super) fn strip(&self, output: usize) -> (scene::Strip, [usize; MAX_WINDOWS]) {
+        let mut ids = [0; MAX_WINDOWS];
+        let mut strip = scene::Strip::NONE;
+        if !self.tiling || self.fullscreen.is_some() { return (strip, ids); }
+        let split = display::gpu::split().unwrap_or(self.width);
+        let (x, end) = [(0, split), (split, self.width)][output];
+        if end <= x { return (strip, ids); }
+        let clip = Rect::new(x as i32, 0, end - x, self.height);
+        let Some(area) = self.work_area().intersection(clip) else { return (strip, ids) };
+        for &id in &self.order[..self.order_len] {
+            let Some(w) = self.windows[id] else { continue };
+            if !self.visible(w) || w.floating { continue; }
+            let r = w.tile.map_or(w.bounds(), |s| s.bounds);
+            let center = (r.x + (r.w / 2) as i32).clamp(0, self.width as i32 - 1) as usize;
+            if (x..end).contains(&center) {
+                ids[strip.count] = id;
+                strip.count += 1;
+            }
+        }
+        if strip.count == 0 { return (strip, ids); }
+        strip.area = area;
+        strip.gap = self.tile_gap;
+        strip.margin = self.margin;
+        let active = ids[strip.count - 1];
+        ids[..strip.count].sort_unstable_by_key(|&i| (self.windows[i].unwrap().column, i));
+        let mut last = None;
+        let mut column = 0;
+        for (i, &id) in ids[..strip.count].iter().enumerate() {
+            let w = self.windows[id].unwrap();
+            if last.is_some_and(|prev| prev != w.column) { column += 1; }
+            last = Some(w.column);
+            strip.columns[i] = column;
+            strip.widths[i] = w.percent as u8;
+            if id == active { strip.focus = i; }
+        }
+        (strip, ids)
+    }
+
     pub(super) fn retile(&mut self) {
-        use voryael_ui::layout::{arrange, Tile};
         let work = self.work_area();
         let duration = self.motion_duration();
         if self.fullscreen.is_some() {
@@ -255,45 +294,12 @@ impl Wm {
         if !self.tiling {
             return;
         }
-        let split = display::gpu::split().unwrap_or(self.width);
-        for (x, end) in [(0, split), (split, self.width)] {
-            if end <= x {
-                continue;
-            }
-            let Some(area) = work.intersection(Rect::new(x as i32, 0, end - x, self.height)) else {
-                continue;
-            };
-            let mut ids = [0; MAX_WINDOWS];
-            let mut count = 0;
-            let mut active = None;
-            for &id in &self.order[..self.order_len] {
-                let Some(w) = self.windows[id] else { continue };
-                if !self.visible(w) || w.floating {
-                    continue;
-                }
-                let r = w.tile.map_or(w.bounds(), |s| s.bounds);
-                let center = (r.x + (r.w / 2) as i32).clamp(0, self.width as i32 - 1) as usize;
-                if (x..end).contains(&center) {
-                    ids[count] = id;
-                    count += 1;
-                    active = Some(id);
-                }
-            }
-            let ids = &mut ids[..count];
-            ids.sort_unstable_by_key(|&i| (self.windows[i].unwrap().column, i));
-            let mut tiles = [Tile {
-                column: 0,
-                width_percent: 0,
-                bounds: area,
-            }; MAX_WINDOWS];
-            for (t, &id) in tiles.iter_mut().zip(ids.iter()) {
-                let w = self.windows[id].unwrap();
-                t.column = w.column;
-                t.width_percent = w.percent;
-            }
-            let focus = ids.iter().position(|&id| Some(id) == active).unwrap_or(0);
-            arrange(&mut tiles[..count], area, focus, self.tile_gap, self.margin);
-            for (&id, t) in ids.iter().zip(tiles) {
+        for output in 0..2 {
+            let (strip, ids) = self.strip(output);
+            if strip.count == 0 { continue; }
+            let tiles = self.plan().filter(|(request, _)| request.strips[output] == strip)
+                .map_or_else(|| strip.tiles(), |(_, plan)| plan.tiles[output]);
+            for (&id, bounds) in ids[..strip.count].iter().zip(tiles) {
                 let w = self.windows[id].as_mut().unwrap();
                 if w.tile.is_none() {
                     w.settle();
@@ -304,8 +310,8 @@ impl Wm {
                     });
                     w.maximized = false;
                 }
-                if w.motion.map_or(w.bounds(), |m| m.to) != t.bounds {
-                    w.animate_to(t.bounds, duration);
+                if w.motion.map_or(w.bounds(), |m| m.to) != bounds {
+                    w.animate_to(bounds, duration);
                 }
             }
         }
@@ -537,6 +543,8 @@ pub fn command(arg: &str) -> alloc::string::String {
             _ => return "tile on|off|float|gap 0..48|margin 0..48|next|prev|status".into(),
         },
     }
+    #[cfg(feature = "installed-system")]
+    { wm = refresh_layout(wm); }
     wm.retile();
     invalidate();
     let tiled = wm

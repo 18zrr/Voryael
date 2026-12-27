@@ -8,6 +8,7 @@ profile uses size optimisation and `panic = "abort"`.
 
 ```bash
 cargo build --workspace --locked
+cargo check --workspace --locked --all-targets
 cargo test --workspace --locked
 ```
 
@@ -20,8 +21,8 @@ the `wlan` manifest. Avoid overriding these flags with `RUSTFLAGS` or
 instead, use `cargo --config "target.x86_64-unknown-none.rustflags=['--sysroot=$sysroot']" build …`.
 
 ```bash
-cargo build --locked -p voryael-kernel --target x86_64-unknown-none --features installer-media,ext4-qualification
-cargo build --locked -p voryael-kernel --target x86_64-unknown-none --features installed-system,ext4-qualification
+cargo build --locked -p voryael-kernel --target x86_64-unknown-none --features installer-media
+cargo build --locked -p voryael-kernel --target x86_64-unknown-none --features installed-system
 ```
 
 ## Top-level scripts
@@ -33,7 +34,7 @@ cargo build --locked -p voryael-kernel --target x86_64-unknown-none --features i
 | `build_kernel.sh` | Kernel build helper |
 | `build_image.sh` | BIOS disk image → `voryael.img` (MBR + FAT16, Limine BIOS stages) |
 | `build_uefi_image.sh` | UEFI disk image → `voryael-uefi.img` (ESP with `BOOTX64.EFI`) |
-| `build_iso.sh` | Pulsar offline [ext4 installer](../filesystem-overhaul-progress.md#development-installer-iso) → `voryael.iso` (Limine BIOS and UEFI, `pycdlib`, mtools, dosfstools, `sfdisk`); `--live` builds the separately named desktop fallback |
+| `build_iso.sh` | Pulsar offline [ext4 installer](../filesystem-overhaul-progress.md#development-installer-iso) (Limine BIOS and UEFI, `pycdlib`, mtools, dosfstools, `sfdisk`); `--live` builds the separately named Live desktop. Both update `voryael.iso`. |
 
 The kernel directory has its own `Makefile`; `make -C kernel qemu` runs the
 PVH direct-load boot path with 512 MiB of guest RAM.
@@ -43,7 +44,7 @@ For the development installer, Python 3 compiles the vendored
 links the installed kernel first, assembles and checks the ESP and GPT,
 then builds the installer with the template's SHA-256. A standalone kernel
 build without that digest cannot authorize installation. Use
-`python3 tools/test_installer_media.py voryael.iso --inspect --work target/paired`
+`python3 tools/test_installer_media.py voryael-v0.7.1-pulsar-x86_64-installer.iso --inspect --work target/paired`
 on the matching checkout and a new output directory to verify and extract
 the paired inputs. See [reproduction](../filesystem-overhaul-progress.md#reproduction).
 
@@ -86,6 +87,9 @@ and a non-overlapping same-tick control.
 
 - `make_iso.py` — builds the ISO9660 image with an El Torito no-emulation boot
   entry. Pulsar development media are 128 MiB (Live) and 256 MiB (installer).
+- `archive_iso.py` — verifies and atomically replaces the canonical ISO and
+  aliases in the project directory and the archive. Unpublished development
+  builds reuse the same versioned filenames; tagged releases remain immutable.
 - `make_fat_image.py`, `make_fat32_image.py` — FAT test partitions.
 - `make_ntfs_image.py` — NTFS fixture created with `mkntfs` and `ntfscp`
   (needed for the BIOS and UEFI disk-image builders).
@@ -93,6 +97,11 @@ and a non-overlapping same-tick control.
   trailer; requires `mkfs.fat`.
 - `make_ext4_image.sh` — ext4 test partition via `mkfs.ext4` (used to validate
   the ext4 driver against a real filesystem).
+- `data_image.py` — invokes the native Rust formatter on a new developer
+  image. See [Live profiles](Filesystems.md#live-profiles) for USB provisioning.
+- `repair_ext4.py` — checks and repairs a stopped installed image on a
+  separate copy. Read the [recovery instructions](../filesystem-overhaul-progress.md#offline-repair)
+  before using it.
 
 ## Orientation build flag
 

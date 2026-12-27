@@ -35,6 +35,7 @@ def main():
     parser.add_argument("--iommu", action="store_true")
     parser.add_argument("--platform", action="store_true")
     parser.add_argument("--pvh", action="store_true", help="also check direct -kernel text boot")
+    parser.add_argument("--compat", action="store_true", help="exercise the isolated ELF ABI")
     parser.add_argument("--live-iso", type=Path)
     args = parser.parse_args()
     work = args.work.resolve()
@@ -57,6 +58,9 @@ def main():
     gate("link", "make", "-C", "kernel", "image-limine", f"BUILD_DIR={work}/objects",
          f"LIMINE_IMAGE={kernel}", "CARGO_BUILD_FLAGS=--locked --features native-run")
     gate("unit", "cargo", "test", "--locked", "-p", "voryael-kernel", "--test", "core")
+    if args.compat:
+        gate("compat", sys.executable, "-Bu", "tools/test_native_run.py", "--kernel", kernel,
+             "--evidence", work / "compat")
     if args.platform:
         gate("platform", sys.executable, "-Bu", "tools/test_kernel_platform.py", kernel,
              work / "firmware", "--kvm")

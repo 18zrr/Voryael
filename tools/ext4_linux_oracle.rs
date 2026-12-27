@@ -40,7 +40,8 @@ fn verify() -> io::Result<()> {
     fs::create_dir("/mnt")?;
     attach(c"/dev/vda", c"/mnt", c"ext4")?;
     let meta = fs::metadata("/mnt/profile/private")?;
-    if (meta.uid(), meta.gid(), meta.mode() & 0o777) != (1000, 1000, 0o644)
+    if !meta.is_file()
+        || (meta.uid(), meta.gid(), meta.mode() & 0o7777) != (1000, 1000, 0o600)
         || fs::read("/mnt/profile/private")? != b"protected"
     {
         return Err(io::Error::other("profile mismatch"));

@@ -9,6 +9,38 @@ import time
 from pathlib import Path
 from release_metadata import live_iso
 from data_image import create_data_image
+from test_desktop_polish import boot as desktop, fixture_file
+
+
+def conflict(iso, work, kvm=False):
+    """Preserve another writer's bytes, then rescue both drafts with Save As."""
+    from test_apps_stage import command
+    work.mkdir(parents=True)
+    disk = work / "conflict.img"
+    create_data_image(disk, 64)
+    args = ["-m", "1024", "-smp", "4", "-accel", "kvm" if kvm else "tcg,thread=multi",
+            "-cpu", "host" if kvm else "max"]
+    with desktop(iso, work, disk, args) as vm:
+        command(vm, "touch zznotes")
+        command(vm, "put zznotes old")
+        vm.launch("explorer")
+        for i in range(2):
+            vm.keys("end", "e", *"draft", "alt-shift-tab")
+            if i:
+                # Identical contents, different inode incarnation.
+                command(vm, "rm zznotes")
+                command(vm, "touch zznotes")
+            command(vm, "put zznotes new")
+            vm.keys("alt-tab", "ctrl-s")
+            vm.shot().save(work / f"refused{i}.png")
+            # A collision cannot switch ownership of the draft either.
+            vm.keys("ctrl-shift-s", *"zznotes", "ret", "esc",
+                    "ctrl-shift-s", *f"rescued{i}", "ret", "x", "ctrl-s", "esc")
+        vm.keys("alt-shift-tab")
+        command(vm, "fscheck /", "verify: 0 errors, 0 warnings")
+    for path, data in (("zznotes", b"new"), ("rescued0", b"olddraftx"), ("rescued1", b"newdraftx")):
+        assert fixture_file(disk, path) == data, path
+    print("PASS: stale editor save, same-byte replacement, Save As collision and subsequent save")
 
 
 def boot(iso, work, disk, second, protected=False, prompt="voryael> "):
@@ -16,7 +48,7 @@ def boot(iso, work, disk, second, protected=False, prompt="voryael> "):
     monitor = work / "qmp"
     args = ["qemu-system-x86_64", "-m", "512", "-display", "none", "-nic", "none",
             "-boot", "d", "-cdrom", str(iso), "-serial", f"file:{log}",
-            "-drive", f"file={disk},format=raw,if=ide,index=0",
+            "-global", "ide-hd.serial=VORYAEL-EXT4", "-drive", f"file={disk},format=raw,if=ide,index=0",
             "-qmp", f"unix:{monitor},server=on,wait=off"]
     with subprocess.Popen(args) as vm:
         try:
@@ -32,7 +64,7 @@ def boot(iso, work, disk, second, protected=False, prompt="voryael> "):
 
             wait_log(prompt)
             if protected:
-                wait_log("unrecognized data disk; leaving it untouched")
+                wait_log("persistent profile refused")
                 return
             wait_log(f"boot count = 0x{2 if second else 1}")
             with socket.socket(socket.AF_UNIX) as sock:
@@ -56,7 +88,7 @@ def boot(iso, work, disk, second, protected=False, prompt="voryael> "):
                             time.sleep(.16)
 
                     cmd("qmp_capabilities")
-                    keys("f1", *"file", "ret")
+                    keys("meta_l-ret", "f1", *"file", "ret")
                     if second:
                         # The new file sorts after counter.txt. Copying it on
                         # the second boot requires successful on-disk lookup.
@@ -81,9 +113,7 @@ if __name__ == "__main__":
         create_data_image(disk, 64)
         for second in (False, True):
             boot(iso, work, disk, second)
-        # File data is not journaled: the second copy must have been read
-        # back through the guest filesystem and saved in a new data block.
-        assert disk.read_bytes().count(b"first\nsecond\0") == 2, "saved note/copy mismatch"
+        assert fixture_file(disk, "notes") == fixture_file(disk, "backup") == b"first\nsecond"
         other = work / "unknown.img"
         with other.open("wb") as image:
             image.truncate(64 << 20)
@@ -93,3 +123,4 @@ if __name__ == "__main__":
         boot(iso, work, other, False, protected=True)
         assert hashlib.sha256(other.read_bytes()).digest() == digest
         print("PASS: edit, save, window switching, reboot, copy and unknown disk preservation")
+        conflict(iso, work / "conflict")

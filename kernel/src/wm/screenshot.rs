@@ -1,7 +1,7 @@
 //! Capture the composited desktop, including the pointer, as lossless RGB QOI.
 use super::*;
 use alloc::format;
-use voryael_fs::FsError;
+use voryael_storage::FsError;
 
 // QOI's run, index and RGB opcodes suffice for framebuffer pixels. Bound
 // growth fallibly: the compositor already owns three full-size surfaces.

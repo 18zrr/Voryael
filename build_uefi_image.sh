@@ -9,7 +9,7 @@ LIMINE_DOC_DIR="${LIMINE_DOC_DIR:-$LIMINE_DIR/../doc/limine}"
 OUTPUT="$(python3 tools/release_metadata.py uefi)"
 mkdir -p target
 STAGE="$(mktemp -d "$PWD/target/image.XXXXXXXX")"
-trap 'rm -f "$STAGE"/{disk.img,boot.img,kernel.bin,fat32.img,ntfs.img,ext4.img}; rmdir "$STAGE"' EXIT
+trap 'rm -f "$STAGE"/{disk.img,boot.img,kernel.bin,fat32.img,ntfs.img,ext4.img,limine.conf}; rmdir "$STAGE"' EXIT
 IMAGE="$STAGE/disk.img"
 FSIMAGE="$STAGE/boot.img"
 TOTAL_SECTORS=129024   # 63 MiB
@@ -18,15 +18,17 @@ echo "Building kernel image..."
 make -C kernel image-limine "LIMINE_IMAGE=$STAGE/kernel.bin" CARGO_BUILD_FLAGS=--locked
 
 echo "Creating $IMAGE (EFI System Partition)..."
+sed '/cmdline: voryael/ s/$/ persist=local/' boot/limine-native.conf > "$STAGE/limine.conf"
 python3 tools/make_fat_image.py "$FSIMAGE" "$TOTAL_SECTORS" \
     "$STAGE/kernel.bin" /kernel.bin \
-    boot/limine-native.conf /limine.conf \
+    "$STAGE/limine.conf" /limine.conf \
     boot/wallpaper.png /wallpaper.png \
+    LICENSES/wallpapers.txt /WALLPAPR.TXT \
     "$LIMINE_DOC_DIR/COPYING" /LIMCOPY.TXT \
     "$LIMINE_DOC_DIR/3RDPARTY.md" /LIMTHIRD.TXT \
     "$LIMINE_DIR/BOOTX64.EFI" /EFI/BOOT/BOOTX64.EFI
 
-cargo run --quiet --locked -p voryael-fs --example data_image -- "$IMAGE" 128
+cargo run --quiet --locked -p voryael-storage --example data_image -- "$IMAGE" 128
 # Keep the FAT boot partition beyond all fixed-offset filesystem fixtures.
 echo '131072,129024,0xEF' | sfdisk --no-reread --force "$IMAGE" >/dev/null 2>&1
 dd if="$FSIMAGE" of="$IMAGE" bs=1M seek=64 conv=notrunc status=none

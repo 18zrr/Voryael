@@ -7,27 +7,35 @@ from an isolated ESP copy. Both entries must agree. Legacy ATA menus,
 `disk=ata`, NVMe namespace 1 and ICH9 AHCI port 0 are supported. PCI
 trials require bus zero, slot 03–1f, function zero. Other topologies or
 conflicting selectors stop the trial. A failed trial cannot promote the copy.
-See the [installer verification record](filesystem-overhaul-progress.md#build-five-disposable-qemu-disks)
-for the separate ATA signed update and NVMe/ICH9 snapshot checks.
+See the [migration verification record](filesystem-overhaul-progress.md#migration-verification-before-installer-optimization)
+for signed updates on fresh and converted ATA images, and the
+[earlier NVMe and ICH9 snapshot checks](filesystem-overhaul-progress.md#build-five-disposable-qemu-disks).
 
-System updates work on a **stopped, explicitly selected installer-created raw image** (Pulsar ext4: 192 MiB–50 GiB; legacy v5: exactly 192 MiB). A host manager prepares a candidate beside the disk. Packages are managed inside the installed guest. Neither operation updates an installer or Live ISO. The default build has no enrolled repository.
+System updates work on a **stopped, explicitly selected installer-created ext4 raw image**. A host manager prepares a candidate beside the disk. Packages are managed inside the installed guest. Neither operation updates an installer or Live ISO. The default build has no enrolled repository.
+
+The development layout reader accepts 192 MiB–2 TiB. Offline inspection can
+skip host-reported holes when extracting a partition from a stopped sparse
+file. Update fingerprints still cover every logical byte. Staging and repair
+can require space for full disk copies and time proportional to capacity.
+Terabyte-scale updates remain [UNTESTED].
 
 For [Pulsar ext4 installations](filesystem-overhaul-progress.md), log out
 cleanly first. The manager checks the root locator and `/etc/accounts`
 digest, account UUIDs, clean system and profile headers,
 `e2fsck -fn` on private partition copies and owner/mode via `debugfs`.
+The check also rejects reported warnings and declined fixes, including
+an inconsistent free-block count where `e2fsck` can return zero.
 It verifies an unchanged fingerprint of the locator, system partition and
 both profiles after editing the 141 MiB candidate ESP. The manager computes
 the ESP and system offsets from disk capacity, validates the profile split
 against `/etc/accounts`, and streams profile copies in 1 MiB chunks.
 Use a kernel that supports the target size; earlier variable-size builds
-stop at 5 or 16 GiB. Only a matching qualification
-kernel can reach login on this layout. A dirty image must undergo separate
-recovery before staging. JBD2 protects profile edits such as `.update-auto`;
+stop at 5, 16 or 50 GiB. A dirty image must undergo separate
+[recovery](filesystem-overhaul-progress.md#offline-repair) before staging.
+JBD2 protects profile edits such as `.update-auto`;
 the system journal protects `/var/packages/a.vup` and `b.vup`. Receipt
 publication and boot trial/approval remain independent. The build below
-matches the Pulsar ext4 installer. For earlier v5 installations omit
-`,ext4-qualification`. The old five-entry ext4 prototype is not an update target.
+matches the Pulsar ext4 installer. The old five-entry ext4 prototype is not an update target.
 
 ## Trust and provisioning
 
@@ -46,7 +54,7 @@ In the repository, build the target with **only** `VORYAEL_UPDATE_ROOT` set to t
 
 ```sh
 VORYAEL_UPDATE_ROOT="$root" make -C kernel image-limine \
-    "LIMINE_IMAGE=$work/system.bin" 'CARGO_BUILD_FLAGS=--locked --features installed-system,ext4-qualification'
+    "LIMINE_IMAGE=$work/system.bin" 'CARGO_BUILD_FLAGS=--locked --features installed-system'
 python3 tools/account_notices.py "$work/accounts.zip"
 /usr/bin/python3 tools/sign_update.py sign "$work/system.pem" "$work/system.cert" \
     "$work/system.bin" "$work/system.vup" 1 "$expires" "Installed updater and package store" \
@@ -121,10 +129,9 @@ through the existing host-managed system update/rollback path.
 
 * All integers are little-endian. `VORYKEY1` signs a role byte (`1` system, `2` packages), `u64` epoch and exclusive UTC expiry, and 32-byte delegate key. The 64-byte Ed25519 root signature follows. The delegate signs the entire certificate plus `VORYX641`, ABI byte `1`, `u64` sequence and expiry, `u32` length, SHA-256, and length-prefixed changelog. Then come the 64-byte signature and exactly the declared payload. The earlier expiry governs. See `update/src/lib.rs`.
 * Firmware-inclusive Pulsar system bundles are at most 25,165,312 bytes (24 MiB minus the 512-byte `VUPSYS01` header sector). Smaller bundles still use a 16 MiB review image. Older verifiers have an 8 or 16 MiB limit. `VORYIMG1`, kernel length and x86_64 ELF bytes precede the notice ZIP (copied as a file, never extracted). Package bundles are at most 480 KiB, with up to 32 packages, byte-counted regular basenames, `u32` versions/lengths and explicit dependencies/conflicts.
-* LBA 2048 holds the v5 account record or the `VROOTEXT` system locator.
-  Only v5 stores package payloads at 2050–3009 and 3010–3969. Qualification
-  disks keep those sectors unused and use the two ext4 files described above.
-  Both layouts use alternating 512-byte receipts at 2049 and 3970. A receipt
+* LBA 2048 holds the `VROOTEXT` system locator. Package payloads reside in
+  the two ext4 files described above. Sectors 2050–3969 stay unused.
+  The system alternates 512-byte receipts at 2049 and 3970. A receipt
   records bank, sequence, epoch, length, digest, commit time, transaction
   number and selection. A staged write affects only the inactive bank.
   The new receipt is written after flush and readback. Boot chooses the

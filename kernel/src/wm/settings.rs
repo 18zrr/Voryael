@@ -87,7 +87,7 @@ pub(super) fn content_height(window: &Window, page: Page) -> usize {
         Page::System => 270,
         Page::Appearance => 422,
         Page::Display => DISPLAY_CARD_H,
-        Page::Storage => 162,
+        Page::Storage => 188,
         Page::Devices => 238,
         Page::About => 180,
         Page::Input => 116,
@@ -468,33 +468,29 @@ impl Wm {
                 );
             }
             Page::Storage => {
-                self.card(f, x, y, width, 162, "Storage");
+                self.card(f, x, y, width, 188, "Storage");
                 self.monitor_row(
                     f,
                     left,
                     y + 42,
                     right,
-                    if crate::block::selected_nvme() {
-                        "Selected NVMe namespace"
-                    } else if crate::block::selected_sata() {
-                        "SATA / AHCI"
-                    } else {
-                        "ATA primary"
-                    },
+                    crate::block::label(),
                     if crate::block::present() {
                         "Detected"
                     } else {
                         "Not detected"
                     },
                 );
-                let storage = crate::fs::volume(|fs| {
+                let storage = crate::fs::account_mount(|fs, medium| {
                     let sb = fs.space()?;
                     Ok((
+                        medium,
                         sb.total_blocks * sb.block_size,
                         sb.free_blocks * sb.block_size,
                     ))
                 });
-                if let Ok((total, free)) = storage {
+                if let Ok((medium, total, free)) = storage {
+                    self.monitor_row(f, left, y + 68, right, "ext4 profile", medium);
                     for (i, (label, bytes)) in
                         [("Volume", total), ("Used", total - free), ("Free", free)]
                             .iter()
@@ -506,14 +502,14 @@ impl Wm {
                         self.monitor_row(
                             f,
                             left,
-                            y + 68 + i as i32 * 26,
+                            y + 94 + i as i32 * 26,
                             right,
                             label,
                             value.as_str(),
                         );
                     }
                 } else {
-                    self.monitor_row(f, left, y + 68, right, "Account storage", "Not mounted");
+                    self.monitor_row(f, left, y + 68, right, "Account storage", "Unavailable");
                 }
             }
             Page::Devices => {

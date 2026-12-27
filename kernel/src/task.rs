@@ -13,8 +13,7 @@ pub(crate) const IDLE_TASK: usize = 2;
 // nested call chain; 16 KiB corrupted neighbouring scheduler state.
 const STACK_SIZE: usize = 128 * 1024;
 
-#[repr(align(16))]
-struct AlignedStack([u8; STACK_SIZE]);
+type AlignedStack = crate::page_table::protect::Stack<STACK_SIZE>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum TaskState {
@@ -67,7 +66,11 @@ static mut RSPS: [u64; MAX_TASKS] = [0; MAX_TASKS];
 // Stack bytes are live Rust call frames and must never be covered by an
 // exclusive borrow of scheduler metadata.
 static mut STACKS: [AlignedStack; MAX_TASKS] =
-    [const { AlignedStack([0; STACK_SIZE]) }; MAX_TASKS];
+    [const { AlignedStack::EMPTY }; MAX_TASKS];
+
+pub(crate) fn stack_guards() -> [usize; MAX_TASKS] {
+    core::array::from_fn(|i| unsafe { core::ptr::addr_of!(STACKS[i]) as usize })
+}
 
 static TASKS: SpinLock<TaskManager> = SpinLock::new(TaskManager {
     tasks: [
@@ -95,7 +98,7 @@ static TASKS: SpinLock<TaskManager> = SpinLock::new(TaskManager {
 /// Prepare each task's initial context frame.
 pub fn init() {
     for index in 0..MAX_TASKS {
-        let top = unsafe { core::ptr::addr_of_mut!(STACKS[index].0) as usize + STACK_SIZE };
+        let top = unsafe { core::ptr::addr_of_mut!(STACKS[index].bytes) as usize + STACK_SIZE };
         // Six saved registers plus the return address occupy 56 bytes. An extra
         // 8 bytes makes RSP 8 (mod 16) after the return into task_trampoline,
         // as required by the SysV ABI for aligned SSE stores in task functions.
@@ -128,24 +131,41 @@ pub fn start() -> ! {
     }
 }
 
-/// Voluntarily give the CPU to the next runnable task.
+#[derive(Clone, Copy, PartialEq)]
+enum Schedule {
+    Wait,
+    #[cfg(feature = "installed-system")]
+    Ready,
+    Preempt,
+}
+
+/// This task has exhausted its work for the current pass.
 pub fn yield_now() {
+    relinquish(Schedule::Wait);
+}
+
+#[cfg(feature = "installed-system")]
+fn yield_desktop(foreground: &crate::native::ipc::foreground::Foreground) {
+    relinquish(if foreground.runnable() { Schedule::Ready } else { Schedule::Wait });
+}
+
+fn relinquish(reason: Schedule) {
     if crate::cpu::pinned() || !crate::interrupt::interrupts_enabled() {
         debug_assert!(false, "yield in atomic context");
         return;
     }
-    crate::interrupt::without_interrupts(|| schedule(true));
+    crate::interrupt::without_interrupts(|| schedule(reason));
 }
 
 /// Called after EOI with IF clear. Never suspend a lock holder, a pending
 /// ticket, or the native broker while a foreign CR3 is installed.
 pub(crate) fn preempt() {
     if !crate::cpu::pinned() && crate::cpu::slot() == 0 {
-        schedule(false);
+        schedule(Schedule::Preempt);
     }
 }
 
-fn schedule(voluntary: bool) {
+fn schedule(reason: Schedule) {
     let (old, new_rsp) = {
         let mut manager = TASKS.lock();
         if !manager.started {
@@ -153,8 +173,10 @@ fn schedule(voluntary: bool) {
         }
 
         let old = manager.current;
-        if old == IDLE_TASK && !voluntary { return; }
-        if !voluntary || old == IDLE_TASK {
+        if old == IDLE_TASK && reason == Schedule::Preempt { return; }
+        // A runnable broker finished a bounded turn. Open another fair
+        // election including the heartbeat, without making idle eligible.
+        if reason != Schedule::Wait || old == IDLE_TASK {
             manager.yielded = 0;
         } else {
             manager.yielded |= 1 << old;
@@ -172,7 +194,7 @@ fn schedule(voluntary: bool) {
         manager.switched_at = now;
         manager.current = next;
         diagnostics::trace::count(diagnostics::trace::Counter::Switch);
-        if !voluntary {
+        if reason == Schedule::Preempt {
             diagnostics::trace::record(diagnostics::trace::Event::Switch, next as u16);
         }
         (old, unsafe { RSPS[next] })
@@ -238,7 +260,10 @@ fn redraw_line(prompt: &str, text: &str) {
 }
 
 /// Run a command entered at the shell prompt.
-fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
+fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize,
+                   touch: &mut Option<crate::touch::Touch>,
+                   #[cfg(feature = "installed-system")]
+                   foreground: &mut crate::native::ipc::foreground::Foreground) {
     let line = line.trim();
     if line.is_empty() {
         return;
@@ -251,7 +276,13 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
     match command {
         #[cfg(feature = "installed-system")]
         "run" => {
-            if let Err(e) = crate::native::ipc::foreground::run(args.unwrap_or("")) {
+            if let Err(e) = foreground.launch(args.unwrap_or(""), true) {
+                diagnostics::println(e);
+            }
+        }
+        #[cfg(feature = "installed-system")]
+        "bg" | "jobs" | "fg" | "wait" | "stop" | "cont" | "kill" | "weight" | "affinity" => {
+            if let Err(e) = foreground.job_command(command, args.unwrap_or("")) {
                 diagnostics::println(e);
             }
         }
@@ -264,9 +295,15 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
         #[cfg(feature="installed-system")]
         "pkg" => diagnostics::println(&crate::updater::run(args.unwrap_or("status"))),
         #[cfg(feature = "installed-system")]
-        "logout" => crate::acpi::restart(),
+        "logout" => {
+            foreground.end_jobs();
+            crate::acpi::restart(touch.take());
+        }
         #[cfg(feature = "installed-system")]
-        "lock" => crate::setup::lock(),
+        "lock" => {
+            foreground.end_jobs();
+            crate::setup::lock(touch);
+        }
         #[cfg(feature = "installed-system")]
         "disks" => {
             crate::setup::disks();
@@ -276,6 +313,10 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             diagnostics::println("Available commands:");
             #[cfg(feature="installed-system")]
             diagnostics::println("  run       terminal, code FILE, photos BMP, lua/python/wasm FILE, echo, upper, sample");
+            #[cfg(feature="installed-system")]
+            diagnostics::println("  bg [--paused] PIPELINE; jobs; fg/wait/stop/cont/kill GROUP");
+            #[cfg(feature="installed-system")]
+            diagnostics::println("  weight GROUP 64..4096; affinity GROUP CPU-MASK (decimal)");
             diagnostics::println("  help      show this list");
             #[cfg(feature = "installed-system")]
             diagnostics::println("  pkg       signed package status, list, install and remove");
@@ -290,7 +331,7 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             diagnostics::println("  ping | nslookup | traceroute | http | https HOST");
             diagnostics::println("  gpu       status, on, extend, left/right, head N, 1x/2x, clear, blit, verify, 2d, off");
             diagnostics::println("  tile      on, off, float, gap 0..48, status");
-            diagnostics::println("  acpi      ACPI table pointer");
+            diagnostics::println("  acpi      firmware tables and power support");
             diagnostics::println("  history   recent commands");
             diagnostics::println("  version   show OS version");
             diagnostics::println("  about     about Voryael");
@@ -301,6 +342,7 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             diagnostics::println("  display   show or set WIDTHxHEIGHT");
             diagnostics::println("  pointer   mouse cursor position");
             diagnostics::println("  shutdown  power off Voryael");
+            diagnostics::println("  suspend   suspend to idle; wake with Esc or the power button");
             diagnostics::println("  devices   USB reports, NVMe transfers and PCI interrupts");
             diagnostics::println("  nvmecheck read namespace boundaries without writing");
             diagnostics::println("  restart   reboot Voryael");
@@ -308,6 +350,8 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             diagnostics::println("  meminfo   memory summary (alias of mem)");
             diagnostics::println("  tasks     kernel task IDs and cumulative TSC time");
             diagnostics::println("  kstats    per-CPU counters and recent kernel trace on serial");
+            diagnostics::println("  cpustat   processor topology, halt time and wake sources");
+            diagnostics::println("  cpufreq   sample CPU rates; performance, balanced, efficiency, restore");
             diagnostics::println(
                 "  frames    compositor ticks, frames, cursor-only frames and pixels sent",
             );
@@ -315,7 +359,8 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             diagnostics::println("  pwd       current directory (/)");
             diagnostics::println("  mounts    list mounted paths and permissions");
             diagnostics::println("  fsinfo    show filesystem information for a path");
-            diagnostics::println("  fscheck   check account ext4 metadata without repair");
+            diagnostics::println("  fscheck   check ext4 metadata without repair");
+            diagnostics::println("  chmod PATH MODE | link PATH NAME | symlink PATH NAME");
             diagnostics::println("  umount    sync and detach an external mount");
             diagnostics::println("  ls [path] list a directory");
             diagnostics::println("  mkdir path / touch path   create folder / file");
@@ -325,17 +370,20 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
         }
         "keybinds" => diagnostics::puts(include_str!("../../docs/keybinds.txt")),
         "coretest" => crate::smp::exercise(),
+        "cpustat" => crate::smp::idle::report(),
+        "cpufreq" => crate::smp::frequency::command(args),
         "frames" => {
-            let (ticks, frames, cursor, pixels) = crate::wm::frame_stats();
+            let (ticks, frames, cursor, pixels, blinks) = crate::wm::frame_stats();
             let [n, median, p95, p99] = crate::wm::render_times();
-            diagnostics::println(&alloc::format!(
-                "scene ticks (10ms) n={n} p50={median} p95={p95} p99={p99}"
-            ));
+            diagnostics::record(format_args!(
+                "scene ticks (10ms) n={n} p50={median} p95={p95} p99={p99}\n"
+            ), true);
             for (key, value) in [
                 ("ticks=", ticks),
                 (" frames=", frames),
                 (" cursor=", cursor),
                 (" pixels=", pixels),
+                (" blinks=", blinks),
             ] {
                 diagnostics::puts(key);
                 diagnostics::put_dec(value);
@@ -367,9 +415,6 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             diagnostics::puts(" MiB usable in ");
             diagnostics::put_dec(regions);
             diagnostics::println(" regions");
-            diagnostics::puts("hddm: ");
-            diagnostics::put_hex(crate::limine::hhdm_offset());
-            diagnostics::puts("\n");
             diagnostics::puts("mac: ");
             print_mac(crate::net::mac());
             diagnostics::puts("  link: ");
@@ -383,7 +428,12 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
         "devices" => {
             crate::pci::registry::report();
             crate::pci::iommu::report();
+            crate::usb::report();
             crate::xhci::report();
+            diagnostics::record(format_args!(
+                "[input] pointer buttons={} HID LEDs={}\n",
+                crate::mouse::buttons(), keyboard::led_mask()
+            ), true);
             let (reads, writes, flushes) = crate::nvme::counts();
             diagnostics::puts("[nvme] reads/writes/flushes=");
             diagnostics::put_dec(reads);
@@ -396,6 +446,18 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
                 diagnostics::put_dec(counter.load(core::sync::atomic::Ordering::Relaxed) as u64);
                 diagnostics::puts(" ");
             }
+            diagnostics::puts("waits/IRQs ");
+            for index in 0..2 {
+                let (sleeps, irqs) = crate::pci::device::wait_counts(index);
+                diagnostics::put_dec(sleeps);
+                diagnostics::puts("/");
+                diagnostics::put_dec(irqs);
+                diagnostics::puts(" ");
+            }
+            diagnostics::puts("AP wake IPIs=");
+            diagnostics::put_dec(crate::pci::device::forwarded(0));
+            diagnostics::puts("/");
+            diagnostics::put_dec(crate::pci::device::forwarded(1));
             diagnostics::puts("\n");
         }
         "nvmecheck" => diagnostics::println(
@@ -447,7 +509,10 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             }
             diagnostics::puts("\n");
             let wifi = crate::wifi::snapshot();
-            diagnostics::puts(&crate::net::tools::interfaces());
+            match crate::net::tools::interfaces() {
+                Ok(text) => diagnostics::puts(&text),
+                Err(e) => diagnostics::println(e),
+            }
             diagnostics::puts("Wi-Fi (PCI): ");
             diagnostics::println(wifi.adapter);
             diagnostics::println(&crate::wifi::status());
@@ -484,18 +549,8 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
         },
         "acpi" => {
             crate::acpi::sensors();
-            let rsdp = {
-                let limine = crate::limine::rsdp_address();
-                if limine != 0 {
-                    limine
-                } else {
-                    crate::framebuffer::mb2_rsdp()
-                }
-            };
-            if rsdp != 0 {
-                diagnostics::puts("acpi rsdp=");
-                diagnostics::put_hex(rsdp);
-                diagnostics::puts("\n");
+            if crate::acpi::has_root() {
+                diagnostics::println("acpi: RSDP reported");
             } else {
                 diagnostics::println("acpi: no RSDP reported");
             }
@@ -533,14 +588,23 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             diagnostics::println(" s");
         }
         "clear" => diagnostics::clear_screen(),
+        "suspend" if args.is_some() => diagnostics::println("usage: suspend"),
+        "suspend" => if let Err(e) = crate::acpi::suspend(touch, || {
+            #[cfg(feature = "installed-system")]
+            foreground.end_jobs();
+        }) {
+            diagnostics::record(format_args!("suspend: {e}\n"), true);
+        },
         "shutdown" | "restart" => {
             if args.is_some() {
                 diagnostics::puts("usage: ");
                 diagnostics::println(command);
             } else if !crate::wm::prompt_for_unsaved_draft() {
+                #[cfg(feature = "installed-system")]
+                foreground.end_jobs();
                 match command {
-                    "shutdown" => crate::acpi::shutdown(),
-                    _ => crate::acpi::restart(),
+                    "shutdown" => crate::acpi::shutdown(touch.take()),
+                    _ => crate::acpi::restart(touch.take()),
                 }
             }
         }
@@ -567,24 +631,21 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             let (runtime, live) = accounting();
             for (i, name) in TASK_NAMES.iter().enumerate() {
                 if live[i] {
-                    diagnostics::println(&alloc::format!(
-                        "task {}: {} | {} TSC ticks",
-                        i + 1,
-                        name,
-                        runtime[i]
-                    ));
+                    diagnostics::record(format_args!(
+                        "task {}: {} | {} TSC ticks\n", i + 1, name, runtime[i]
+                    ), true);
                 }
             }
-            diagnostics::println(&alloc::format!(
-                "Kernel heap bytes: {} / {}",
+            diagnostics::record(format_args!(
+                "Kernel heap bytes: {} / {}\n",
                 crate::allocator::used(),
-                crate::allocator::HEAP_SIZE
-            ));
+                crate::allocator::committed()
+            ), true);
         }
         "mounts" => crate::fs::show_mounts(),
         "fsinfo" | "fscheck" => {
             let path = args.unwrap_or("/").trim();
-            #[cfg(all(feature = "installed-system", feature = "ext4-qualification"))]
+            #[cfg(feature = "installed-system")]
             if path == "--system" {
                 let result = crate::fs::system(|root| {
                     if command == "fsinfo" {
@@ -592,7 +653,7 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
                     } else if crate::setup::session_owner() {
                         root.check()
                     } else {
-                        Err(voryael_fs::FsError::PermissionDenied)
+                        Err(voryael_storage::FsError::PermissionDenied)
                     }
                 });
                 match result {
@@ -632,7 +693,7 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
             let result = crate::fs::at(args.unwrap_or("").trim(), false, |fs, path| {
                 let file = fs.open(path)?;
                 if file.is_directory {
-                    return Err(voryael_fs::FsError::InvalidPath);
+                    return Err(voryael_storage::FsError::InvalidPath);
                 }
                 Ok((fs.preview(&file)?, file.size))
             });
@@ -651,10 +712,10 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
                 Err(e) => diagnostics::println(&alloc::format!("cat: {e}")),
             }
         }
-        "mkdir" | "touch" | "put" | "rename" | "rm" | "sync" => {
-            use voryael_fs::{vfs::Edit, FsError};
+        "mkdir" | "touch" | "put" | "rename" | "rm" | "sync" | "chmod" | "link" | "symlink" => {
+            use voryael_storage::{vfs::Edit, FsError};
             let args = args.unwrap_or("").trim();
-            let (path, value) = if matches!(command, "put" | "rename") {
+            let (path, value) = if matches!(command, "put" | "rename" | "chmod" | "link" | "symlink") {
                 args.split_once(' ').unwrap_or((args, ""))
             } else {
                 (args, "")
@@ -669,6 +730,9 @@ fn execute_command(line: &str, history: &[[u8; 128]], history_len: usize) {
                     "touch" => fs.edit(path, Edit::Touch)?,
                     "put" => fs.edit(path, Edit::Write(value.as_bytes()))?,
                     "rename" => fs.edit(path, Edit::Rename(value))?,
+                    "link" => fs.edit(path, Edit::HardLink(value))?,
+                    "symlink" => fs.edit(path, Edit::Symlink(value))?,
+                    "chmod" => fs.edit(path, Edit::Chmod(u16::from_str_radix(value, 8).map_err(|_| FsError::InvalidPath)?))?,
                     "rm" => fs.edit(path, Edit::Delete)?,
                     _ => fs.sync()?,
                 }
@@ -812,26 +876,60 @@ fn shell_task() {
     let mut saved = [Prompt::default(); crate::framebuffer::TAB_LIMIT];
     let mut prompt = Prompt::default();
     let mut next_power = 0;
+    #[cfg(feature = "installed-system")]
+    let mut foreground = crate::native::ipc::foreground::Foreground::default();
 
     loop {
         if timer::ticks() >= next_power {
             next_power = timer::ticks() + 10;
             if crate::acpi::power_button() && !crate::wm::prompt_for_unsaved_draft() {
-                crate::acpi::shutdown();
+                #[cfg(feature = "installed-system")]
+                foreground.end_jobs();
+                crate::acpi::shutdown(touch.take());
             }
+            crate::pci::hotplug::service(false);
+            crate::acpi::poll_sensors();
         }
-        keyboard::poll();
+        // A release or disconnect may have arrived while painting or
+        // servicing storage. Retire HID reports before deciding to repeat.
         crate::usb::poll();
+        keyboard::poll();
+
+        #[cfg(feature = "installed-system")]
+        foreground.advance_jobs();
+
+        // A foreground modal owns input, but the compositor, Browser and
+        // device service paths must keep advancing during a long command.
+        #[cfg(feature = "installed-system")]
+        if foreground.active() {
+            foreground.tick(|| crate::setup::lock(&mut touch));
+            crate::mouse::isolate();
+            if let Some(t) = &mut touch { t.discard(); }
+            crate::wm::tick();
+            yield_desktop(&foreground);
+            continue;
+        }
 
         // Mouse events drive the window manager.
         macro_rules! dispatch {
             ($action:expr) => {
                 match $action {
                     crate::wm::Action::Network(i)=>crate::wm::network_action(i),
-                    crate::wm::Action::Shutdown => crate::acpi::shutdown(),
-                    crate::wm::Action::Restart => crate::acpi::restart(),
+                    crate::wm::Action::Shutdown => {
+                        #[cfg(feature = "installed-system")]
+                        foreground.end_jobs();
+                        crate::acpi::shutdown(touch.take());
+                    }
+                    crate::wm::Action::Restart => {
+                        #[cfg(feature = "installed-system")]
+                        foreground.end_jobs();
+                        crate::acpi::restart(touch.take());
+                    }
                     #[cfg(feature = "installed-system")]
-                    crate::wm::Action::Logout => crate::acpi::restart(),
+                    crate::wm::Action::Logout => {
+                        foreground.end_jobs();
+                        crate::acpi::restart(touch.take());
+                    }
                     #[cfg(not(feature = "installed-system"))]
                     crate::wm::Action::Logout => {
                         prompt = Prompt::default();
@@ -844,7 +942,7 @@ fn shell_task() {
                     crate::wm::Action::Tab(action) => switch_tab(action, &mut saved, &mut prompt),
                     #[cfg(feature = "installed-system")]
                     crate::wm::Action::Foreground(app) => {
-                        if let Err(e) = crate::native::ipc::foreground::run(app) {
+                        if let Err(e) = foreground.launch(app, false) {
                             diagnostics::println(e);
                         }
                     }
@@ -862,17 +960,23 @@ fn shell_task() {
         #[cfg(feature = "installed-system")]
         {
             crate::updater::poll();
-            if let Some((app, path)) = crate::wm::take_selected_app() {
-                if let Err(e) = crate::native::ipc::foreground::open_document(app, &path) {
-                    diagnostics::println(e);
+            if !foreground.active() {
+                if let Some((app, path)) = crate::wm::take_selected_app() {
+                    if let Err(e) = foreground.document(app, &path) {
+                        diagnostics::println(e);
+                    }
                 }
             }
         }
 
-        while let Some(event) = keyboard::take_event() {
+        loop {
             #[cfg(feature = "installed-system")]
-            if event.pressed && event.super_key && event.key == keyboard::Key::Char(b'l') {
-                crate::setup::lock();
+            if foreground.active() { break; }
+            let Some(event) = keyboard::take_event() else { break };
+            #[cfg(feature = "installed-system")]
+            if event.pressed && event.super_key && matches!(event.key, keyboard::Key::Char(b'l' | b'L')) {
+                foreground.end_jobs();
+                crate::setup::lock(&mut touch);
                 if let Some(t) = &mut touch {
                     t.discard();
                 }
@@ -1069,15 +1173,20 @@ fn shell_task() {
                         history[slot][..length].copy_from_slice(&line[..length]);
                         history_index = history_len;
 
-                        execute_command(command, history, history_len);
-                        // Drop reports accumulated while a blocking application
-                        // or the authentication prompt owned input.
+                        execute_command(command, history, history_len, &mut touch,
+                                        #[cfg(feature = "installed-system")] &mut foreground);
+                        // Drop reports accumulated while a command or the
+                        // authentication prompt owned input.
                         if let Some(t) = &mut touch {
                             t.discard();
                         }
                         length = 0;
                     }
-                    diagnostics::puts("voryael> ");
+                    #[cfg(feature = "installed-system")]
+                    let pending = foreground.active();
+                    #[cfg(not(feature = "installed-system"))]
+                    let pending = false;
+                    if !pending { diagnostics::puts("voryael> "); }
                 }
                 keyboard::Key::Backspace => {
                     if length > 0 {
@@ -1090,16 +1199,18 @@ fn shell_task() {
                     crate::clipboard::set(core::str::from_utf8(&line[..length]).unwrap_or(""));
                 }
                 keyboard::Key::Char(b'v') if event.ctrl => {
-                    let text = crate::clipboard::text();
                     // Never submit clipboard contents as a command. Only the
                     // first line is eligible and it must fit the prompt.
-                    let first = text.lines().next().unwrap_or("");
-                    if length + first.len() < line.len() {
-                        line[length..length + first.len()].copy_from_slice(first.as_bytes());
-                        length += first.len();
-                        for &b in first.as_bytes() {
-                            diagnostics::console_putc(b);
+                    let start = length;
+                    crate::clipboard::read(|text| {
+                        let first = text.lines().next().unwrap_or("");
+                        if length + first.len() < line.len() {
+                            line[length..length + first.len()].copy_from_slice(first.as_bytes());
+                            length += first.len();
                         }
+                    });
+                    for &b in &line[start..length] {
+                        diagnostics::console_putc(b);
                     }
                 }
                 keyboard::Key::Char(b'c') if event.ctrl => {
@@ -1121,7 +1232,12 @@ fn shell_task() {
             prompt.history_index = history_index;
         }
 
+        #[cfg(feature = "installed-system")]
+        if foreground.active() { foreground.tick(|| crate::setup::lock(&mut touch)); }
         crate::wm::tick();
+        #[cfg(feature = "installed-system")]
+        yield_desktop(&foreground);
+        #[cfg(not(feature = "installed-system"))]
         yield_now();
     }
 }
@@ -1129,12 +1245,12 @@ fn shell_task() {
 /// Show read-only storage information.
 fn inspect_disks() {
     crate::display::gpu::firmware_console();
-    crate::mouse::flush_events();
+    crate::mouse::isolate();
     #[cfg(feature = "installed-system")]
     crate::setup::disks();
     #[cfg(not(feature = "installed-system"))]
     diagnostics::println(&crate::fs::inspect_gpt());
-    crate::mouse::flush_events();
+    crate::mouse::isolate();
     crate::wm::invalidate();
 }
 
@@ -1157,10 +1273,47 @@ fn heartbeat_task() {
 
 fn idle_task() {
     loop {
-        // IRQs remain enabled; the PIT wakes us within 10 ms for USB polling.
-        unsafe {
-            core::arch::asm!("hlt", options(nomem, nostack));
-        }
+        park(crate::smp::idle::Reason::Idle, || {
+            #[cfg(feature = "installed-system")]
+            if crate::native::ipc::foreground::Foreground::jobs_ready() { return true; }
+            crate::net::pending()
+        });
         yield_now();
+    }
+}
+
+/// Freeze BSP tasks with no lock held. Interrupts still service wake
+/// devices. Exclude the sleep interval from the desktop's service debt
+/// and charge the residency to idle instead.
+pub(crate) fn standby<T>(wait: impl FnOnce() -> T) -> (T, u64) {
+    let _pin = crate::cpu::Pin::new();
+    let start = timestamp();
+    TASKS.lock().queue.pause(start);
+    let first = timer::standby(true);
+    let result = wait();
+    let last = timer::standby(false);
+    let mut manager = TASKS.lock();
+    let now = timestamp();
+    let elapsed = now.saturating_sub(start);
+    manager.runtime[IDLE_TASK] = manager.runtime[IDLE_TASK].saturating_add(elapsed);
+    manager.switched_at = manager.switched_at.saturating_add(elapsed);
+    manager.queue.resume(now);
+    diagnostics::trace::progress();
+    (result, last.wrapping_sub(first))
+}
+
+/// Avoid sleeping across an already delivered RX interrupt. On the BSP
+/// the PIT still bounds polling latency for devices without MSI support.
+pub(crate) fn idle_until_event(ready: impl FnOnce() -> bool) {
+    park(crate::smp::idle::Reason::Wait, ready);
+}
+
+pub(crate) fn park(reason: crate::smp::idle::Reason, ready: impl FnOnce() -> bool) {
+    debug_assert!(crate::interrupt::interrupts_enabled());
+    crate::interrupt::disable_interrupts();
+    if ready() {
+        crate::interrupt::enable_interrupts();
+    } else {
+        crate::smp::idle::halt(reason);
     }
 }

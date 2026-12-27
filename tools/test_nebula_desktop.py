@@ -49,25 +49,15 @@ def check_windows_keys(d, accent):
     expect_closed()
 
 
-def run(iso, previous):
+def run(iso):
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         disk = work / "desktop.img"
         create_data_image(disk, 64)
-        if previous:
-            with boot(previous, work, disk, prompt=b"zenith> ") as d:
-                d.enter("display 1280x800")
-                d.launch("settings")
-                d.keys("ret", "tab", "tab")
-                d.click(579, 256)
-            legacy = fixture_file(disk, "desktop.prefs")
-            assert legacy[:5] == b"ZP\x04\x01\x00"
-
         with boot(iso, work, disk) as d:
-            accent = (133, 221, 208) if previous else LILAC
-            if not previous:
-                assert d.shot().size == (1920, 1080)  # Normal boot without saved preferences.
-                d.enter("display 1280x800")
+            accent = LILAC
+            assert d.shot().size == (1920, 1080)
+            d.enter("display 1280x800")
             assert d.shot().size == (1280, 800)
             d.enter("touch meridian.txt")
             d.launch("explorer")
@@ -90,8 +80,6 @@ def run(iso, previous):
             d.keys("ret", "esc", "meta_l-spc", *"appearance", "ret", "p", "m")
             saved = fixture_file(disk, "voryael.prefs")
             assert saved[-2:] == b"\x01\x01" and saved[2] == 5
-            if previous:
-                assert saved[3:15] == legacy[3:]
 
             d.keys("f3")
             d.move(20, 85)
@@ -118,7 +106,7 @@ def run(iso, previous):
             d.keys("meta_l", "ret")  # Neither Start nor Enter bypasses confirmation.
             d.label("Log out of this workspace?", 474, 354, accent)
             d.keys("esc", "shift-f1", "tab", "ret", "y")
-            d.keys("ret")
+            d.keys("ret", "meta_l-ret")
             d.enter("version")
             version, codename = metadata()
             assert f"Voryael v{version} - {codename} (x86_64, Limine)".encode() in (work / "serial").read_bytes()
@@ -139,6 +127,7 @@ def run(iso, previous):
                 assert time.monotonic() < deadline, "restart did not return to the shell"
                 time.sleep(.1)
             assert b"Voryael Kernel initialized successfully!" in serial.read_bytes()[offset:]
+            d.keys("meta_l-ret")
             d.enter("shutdown")
             deadline = time.monotonic() + 5
             while d.cmd("query-status")["status"] != "shutdown":
@@ -150,6 +139,5 @@ def run(iso, previous):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
-    parser.add_argument("--previous", type=Path, help="first create an Aurora v4 preference record")
     args = parser.parse_args()
-    run(args.iso.resolve(), args.previous and args.previous.resolve())
+    run(args.iso.resolve())

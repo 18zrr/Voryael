@@ -14,14 +14,21 @@ void _start(void) {
         zen_exit(4);
     if (zen_call(43, addr, 4096) || p[0]) zen_exit(5);
     zen_write("committing extents\n", 19);
+#ifdef DENSE
+    /* Commit every page. Sparse writes at the two ends of each 64 KiB
+     * range no longer imply that the fourteen intermediate pages exist. */
+    const unsigned long stride = 4096;
+#else
+    const unsigned long stride = 65536;
+#endif
     for (unsigned pass = 0; pass < 3; ++pass) {
-        for (unsigned long i = 0; i < size; i += 65536) {
-            if (p[i] || p[i + 65535]) zen_exit(6);
+        for (unsigned long i = 0; i < size; i += stride) {
+            if (p[i] || p[i + stride - 1]) zen_exit(6);
             p[i] = (i >> 16) | 1;
-            p[i + 65535] = 90 + pass;
+            p[i + stride - 1] = 90 + pass;
         }
-        for (unsigned long i = 0; i < size; i += 65536) {
-            if (p[i] != (unsigned char)((i >> 16) | 1) || p[i + 65535] != 90 + pass)
+        for (unsigned long i = 0; i < size; i += stride) {
+            if (p[i] != (unsigned char)((i >> 16) | 1) || p[i + stride - 1] != 90 + pass)
                 zen_exit(7);
         }
         if (zen_call(43, addr, size)) zen_exit(8);

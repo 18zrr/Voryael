@@ -17,16 +17,15 @@ impl Host {
         buf[3..].copy_from_slice(params);
         let setup = u64::from_le_bytes([0x20, 0, 0, 0, 0, 0, len as u8, 0]);
         d.ep0.push(setup, 8, 2 << 10 | 1 << 6 | 2 << 16);
-        d.ep0.push(d.buf.addr() + 512, len as u32, 3 << 10);
+        let data = d.ep0.push(d.buf.addr() + 512, len as u32, 3 << 10 | IOC);
         let last = d.ep0.push(0, 0, 4 << 10 | IOC | 1 << 16);
-        self.b.put(self.db + slot * 4, 1);
-        if self.completion(32, last, slot, 1).is_err() {
+        if self.finish_control(slot, Some(data), last).is_err() {
             self.devices[slot].as_mut().unwrap().discovery.fail();
         }
     }
 
     fn hci_device(&mut self) -> Result<&mut Device> {
-        if !self.live {
+        if !self.engine.live() {
             return Err("No USB HCI controller");
         }
         let mut devices = self

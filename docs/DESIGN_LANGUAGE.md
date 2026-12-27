@@ -1,10 +1,14 @@
 # Voryael Design Language
 
 Voryael UI uses a quiet work surface, short accent lines to locate focus,
-and one outlined selection per group. **Afterglow**
-is the theme. **Meridian**, the default wallpaper, draws two sets of orbital
-contours at the actual display resolution. The Nightfall landscape and the
-gradient remain selectable. Pulsar is the current development series codename.
+and one outlined selection per group. **Afterglow** is the theme. Pulsar
+is the current development series codename.
+
+**Lone Pine** is the default wallpaper. First run and Settings → Style cycle
+through Lone Pine, Dunes, Frost, City Rain, Peaks and Onyx in that order.
+Center each image and scale it uniformly to fill the surface. The 640×320
+preview and the desktop can crop different edges. Keep the original colors;
+the sampled accent affects controls. Limine has separate boot artwork.
 
 ## Surfaces and components
 

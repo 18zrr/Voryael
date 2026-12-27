@@ -101,6 +101,7 @@ def exercise(io, work, disk, log, usb):
     if not mouse["current"]:
         hmp(f"mouse_set {mouse['index']}")
 
+    key("meta_l-ret")
     version = "v" + metadata()[0]
     sizes = [(800, 600), (1024, 768), (1280, 720), (1920, 1080),
              (2560, 1440), (3840, 2160), (640, 480)]
@@ -232,6 +233,7 @@ def main():
         devices = ["-usb", "-device", "usb-mouse"] if args.usb else []
         with subprocess.Popen(["qemu-system-x86_64", "-display", "none", "-m", "512", "-nic", "none",
                                "-vga", "std", "-global", "VGA.vgamem_mb=64", "-boot", "d", "-cdrom", str(args.iso),
+                               "-global", "ide-hd.serial=VORYAEL-EXT4",
                                "-drive", f"id=fixture,file={disk},format=raw,if=ide,index=0", *devices,
                                "-serial", f"file:{log}", "-qmp", f"unix:{qmp},server=on,wait=off"]) as vm:
             try:

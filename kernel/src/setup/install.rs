@@ -35,15 +35,33 @@ fn locale() -> &'static str {
 
 fn disk_error(error: &'static str) -> &'static str {
     let spanish = match error {
-        "Missing or changed disk identity. Rescan the target." => "Identidad de disco no válida. Vuelva a buscar.",
-        "Supported capacity: 192 MiB to 50 GiB." => "Capacidad admitida: de 192 MiB a 50 GiB.",
-        "Existing data or partition table detected. Nothing will be erased." => "Hay datos o particiones. No se borrará nada.",
+        "Missing or changed disk identity. Rescan the target." => {
+            "Identidad de disco no válida. Vuelva a buscar."
+        }
+        "Supported capacity: 192 MiB to 2 TiB." => "Capacidad admitida: de 192 MiB a 2 TiB.",
+        "Existing data or partition table detected. Nothing will be erased." => {
+            "Hay datos o particiones. No se borrará nada."
+        }
         "Disk contains data; nothing written" => "El disco contiene datos. No se ha escrito nada.",
-        "Installation media checksum mismatch" => "El medio de instalación no supera la verificación.",
-        "Retry needs the original disk, media and partition sizes." => "Use el disco, el medio y los tamaños de partición originales.",
-        "Disk contains other data. Retry refused." | "New data in profile space. Retry refused." => "Hay otros datos en el disco. No se puede reintentar.",
-        "GPT, bootloader or payload readback failed" => "Error al verificar el sistema, GPT o el gestor de arranque.",
-        "Installation cancelled. Retry an interrupted copy with the same media and partition sizes." => "Instalación cancelada. Reintente con el mismo medio y los mismos tamaños de partición.",
+        "Installation media checksum mismatch" => {
+            "El medio de instalación no supera la verificación."
+        }
+        "hardware entropy unavailable (RDSEED or RDRAND required)" => {
+            "Entropía de hardware no disponible. Se requiere RDSEED o RDRAND."
+        }
+        "Retry needs the original disk, media and partition sizes. Use the same confirmation." => {
+            "Use el mismo disco, medio, particiones y confirmación."
+        }
+        "Disk contains other data. Retry refused."
+        | "New data in profile space. Retry refused." => {
+            "Hay otros datos en el disco. No se puede reintentar."
+        }
+        "GPT, bootloader or payload readback failed" => {
+            "Error al verificar el sistema, GPT o el gestor de arranque."
+        }
+        "Installation cancelled. Retry with the same disk, media, sizes and confirmation." => {
+            "Instalación cancelada. Use el mismo disco, medio, tamaños y confirmación."
+        }
         _ => error,
     };
     tr(error, spanish)
@@ -259,7 +277,13 @@ fn network(ui: &mut Ui, settings: &mut Record) -> bool {
 fn target(ui: &mut Ui) -> Option<Target> {
     let mut index = 0;
     loop {
-        let mut list = Target::scan();
+        let mut list = match Target::scan() {
+            Ok(list) => list,
+            Err(e) => {
+                ui.pick(Step::NoDestinationDeviceFound, tr("Disk scan failed", "Error de búsqueda"), disk_error(e), &[back()]);
+                return None;
+            }
+        };
         if list.is_empty() {
             if ui.pick(
                 Step::NoDestinationDeviceFound,
@@ -283,12 +307,12 @@ fn target(ui: &mut Ui) -> Option<Target> {
             disk.serial,
             match check {
                 Ok(true) => tr(
-                    "Interrupted copy. Retry with the same partition sizes.",
-                    "Copia interrumpida. Use los mismos tamaños."
+                    "Interrupted copy. Use the same sizes and confirmation.",
+                    "Copia interrumpida. Repita tamaños y confirmación."
                 ),
                 Ok(false) => tr(
-                    "A full blank check runs before writing.",
-                    "Se comprobará todo el disco antes de escribir."
+                    "New disk only. Choose a full or quick check at confirmation.",
+                    "Solo discos nuevos. Elija revisión completa o rápida al confirmar."
                 ),
                 Err(e) => disk_error(e),
             }
@@ -436,13 +460,10 @@ fn review(ui: &mut Ui, disk: &Target, settings: &mut Record) -> bool {
                 let Some(token) = ui.ask(
                     Step::Intro,
                     text(Message::OsInstallDialogConfirmTitle),
-                    &format!(
-                        "{detail}\n{}",
-                        tr(
-                            "Type ERASE to write the selected disk. This cannot be undone.",
-                            "Escriba ERASE para escribir en el disco. No se puede deshacer."
-                        )
-                    ),
+                    &format!("{} · {} MiB · {} · {}\n{}",
+                        disk.model, disk.sectors / 2048, disk.route, disk.serial,
+                        tr("This will erase the disk. Type ERASE for a full check.\nFRESH: new blank disks only. Checks installation areas only.\nData elsewhere may be lost. This cannot be undone.",
+                           "Se borrará el disco. ERASE: verificación completa.\nFRESH: solo discos nuevos. Revisa solo las zonas de instalación.\nPuede perder otros datos. No se puede deshacer.")),
                     false,
                     tr("Erase and install", "Borrar e instalar"),
                 ) else {
@@ -454,7 +475,7 @@ fn review(ui: &mut Ui, disk: &Target, settings: &mut Record) -> bool {
                     }
                     continue;
                 };
-                if token.as_slice() != b"ERASE" {
+                if !matches!(token.as_slice(), b"ERASE" | b"FRESH") {
                     ui.message = tr(
                         "Confirmation did not match. Nothing written.",
                         "Confirmación incorrecta. Sin cambios.",
@@ -474,9 +495,11 @@ fn review(ui: &mut Ui, disk: &Target, settings: &mut Record) -> bool {
                 settings[201] = SPANISH.load(Relaxed) as u8;
                 settings[206] = ui.access;
                 ui.log.clear();
+                ui.begin_install();
                 let result = deploy::install(disk, *settings, &token, |phase, n, total| {
                     ui.progress(phase, n, total)
                 });
+                ui.end_install();
                 finished(ui, result);
                 return true;
             }
@@ -504,9 +527,9 @@ fn finished(ui: &mut Ui, result: super::Result<()>) {
             ),
         ),
         Err(e) => {
-            crate::diagnostics::serial_puts(&format!("[install] {e}\n"));
+            crate::diagnostics::record(format_args!("[install] {e}\n"), false);
             let e = disk_error(e);
-            ui.log.push_str(e);
+            if ui.log.try_reserve(e.len()).is_ok() { ui.log.push_str(e); }
             (Step::Failed, text(Message::OsInstallDialogErrorTitle), e)
         }
     };
@@ -526,22 +549,24 @@ fn finished(ui: &mut Ui, result: super::Result<()>) {
                 tr("Shut down", "Apagar"),
             ],
         ) {
-            0 if result.is_ok() => acpi::restart(),
+            0 if result.is_ok() => acpi::restart(ui.touch.take()),
             1 if ui.modal("onServiceLogsLinkClicked", Open("serviceLogsDialog")) => {
                 ui.section = "INSTALL LOG";
+                let log = core::mem::take(&mut ui.log);
                 ui.pick(
                     step,
                     text(Message::OsInstallDialogServiceLogsTitle),
-                    &ui.log.clone(),
+                    &log,
                     &[back()],
                 );
+                ui.log = log;
                 ui.modal("hideServiceLogsDialog", Close("serviceLogsDialog"));
             }
             2 if result.is_ok()
                 || ui.signal("onErrorShutdownButtonPressed")
                     == [Act("os-install-error-shutdown")] =>
             {
-                acpi::shutdown()
+                acpi::shutdown(ui.touch.take())
             }
             _ if result.is_err() && ui.signal("onBack") == [Act("os-install-exit")] => return,
             _ => {}
@@ -569,13 +594,21 @@ fn tools(ui: &mut Ui, diagnostics: bool) {
             &options[..if diagnostics { 4 } else { 6 }],
         ) {
             0 => {
-                let list = Target::scan();
+                let list = match Target::scan() {
+                    Ok(list) => list,
+                    Err(e) => {
+                        ui.pick(Step::Intro, tr("Disk scan failed", "Error de búsqueda"), disk_error(e), &[back()]);
+                        continue;
+                    }
+                };
                 if list.is_empty() {
                     ui.message = tr("No destination disk", "Sin disco de destino").into();
                 }
                 for disk in list {
-                    crate::block::select(&disk.route);
-                    inspect(ui);
+                    match crate::block::select(&disk.route) {
+                        Ok(()) => inspect(ui),
+                        Err(e) => ui.message = e.into(),
+                    }
                 }
             }
             1 => {
@@ -592,8 +625,8 @@ fn tools(ui: &mut Ui, diagnostics: bool) {
                     &[back()],
                 );
             }
-            2 => acpi::restart(),
-            3 => acpi::shutdown(),
+            2 => acpi::restart(ui.touch.take()),
+            3 => acpi::shutdown(ui.touch.take()),
             i @ 4..=5 if !diagnostics => {
                 let Some(id) = ui.ask(
                     Step::Intro,

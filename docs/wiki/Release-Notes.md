@@ -1,8 +1,16 @@
 # Release notes
 
+**Voryael v0.7.1 — Pulsar** ([published release](https://github.com/18zrr/Voryael/releases/tag/v0.7.1)):
+[Advanced Kernel Overhaul](../overhaul-progress.md#advanced-kernel-overhaul)
+and [Final ext4 Migration](../../RELEASE_NOTES.md).
+See [desktop wallpapers](../visual-overhaul-progress.md#desktop-wallpapers),
+[installation on large disks](../filesystem-overhaul-progress.md#installer-performance),
+[Live profiles](Filesystems.md#live-profiles), [media verification and
+offline recovery](../filesystem-overhaul-progress.md). Previous published release:
+
 **[Voryael v0.7.0 — Pulsar](https://github.com/18zrr/Voryael/releases/tag/v0.7.0)**.
 See the [system requirements](../../README.md#pulsar-system-requirements),
-[changelog](../../RELEASE_NOTES.md), [ext4 installer record](../filesystem-overhaul-progress.md#pulsar-kernel-media)
+[changelog](../../RELEASE_NOTES.md), [ext4 installer record](../filesystem-overhaul-progress.md#historical-media-through-v070)
 and [desktop verification](../visual-overhaul-progress.md#pulsar-native-dock).
 The installer includes the new [native dock](../desktop_manual.md#dock),
 shared Launchpad pins, grouped Explorer windows and dock-specific motion

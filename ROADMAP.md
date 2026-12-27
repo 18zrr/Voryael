@@ -2,29 +2,57 @@
 
 ## Pulsar kernel
 
-Follow the [checkpoint record](docs/overhaul-progress.md#pulsar-kernel-checkpoints).
+Follow the [current checkpoint record](docs/overhaul-progress.md#advanced-kernel-overhaul).
 Each stage requires a build, applicable tests and boot evidence.
 
 1. [DONE] Architectural audit, snapshot and pre-change benchmarks.
 2. [DONE] Ownership, interrupt ordering, synchronization and test gates.
 3. [DONE] Per-CPU entry, topology, interrupt controllers and extended state in QEMU.
-4. [PARTIAL] Scoped SMP, affinity, stopped-thread migration and acknowledged
-   shootdowns. Parallel execution within one shared root remains open.
+4. [DONE] Scoped SMP, simultaneous threads in one address space,
+   affinity, stopped-thread migration and acknowledged shootdowns in QEMU.
+   Overlapping CPU masks now use augmenting paths before user dispatch.
+   AP table allocation and partial CPU admission have QEMU coverage.
 5. [PARTIAL] Weighted residency, timer preemption, joins, FIFO waits,
-   process leases and supervised children. APs park; the BSP keeps the ABI tick.
+   process leases, supervised children and independently scheduled installed
+   pipelines. Paired service children share an oldest-eligible dispatch
+   order across parents. Unbrokered native queues, eligible compute
+   families and multithreaded ELF groups can elect locally for up to
+   four ticks. Installed pipeline tests force a timer boundary during
+    dispatch and check both foreground and background progress. APs park;
+    the BSP keeps the ABI tick and publishes work.
+    Native per-thread snapshots and final join accounting have KVM and
+    TCG coverage, including delayed wait admission.
+   Independent admission and migration outside these bounded intervals remain open.
 6. [DONE] Banked multi-region buddy allocation, slabs, shared zeros, demand faults,
-   bounded COW and reclamation with pressure tests. [TODO] Compaction and swap.
+   bounded COW and reclamation with pressure tests. [PARTIAL] Optional
+   encrypted anonymous paging with abandoned-file reclamation, automatic
+    zero-page reclamation and explicit refresh of profile views. Dense
+    fault handling preserves the 64 KiB limit with a pager. Compaction,
+   persistent shared file paging and broader pressure policy remain open.
 7. [PARTIAL] IPC, events, shared-page revocation, cancellable profile
-   reads, pipes, poll and ELF signal support. No general POSIX process model.
-8. [PARTIAL] Built-in lifecycle, DMA grants and QEMU Q35 Intel VT-d.
-   Qualify physical platforms; AMD translation remains open.
-9. [PARTIAL] Supervisor W^X, SMEP/SMAP, clocks, power button, restart and
-   S5. Verify hardware sensors and add live battery status and resume.
-10. [DONE] Batched ext4 reads, bounded NVMe queueing, desktop/network
+   reads, pipes, poll, epoll, timerfd, private ELF `/tmp`, shared anonymous
+   and RAM-file pages, `memfd` seals, signal stacks, non-PI robust futexes
+   and requeue across aliases. `select`, masked waits, synchronous signal
+    receipt, queued realtime signals, `SA_SIGINFO` snapshots, thread-style
+    `clone3`, priority controls, `FUTEX_WAKE_OP` and `futex_waitv` are covered by isolated
+   ELF fixtures. General POSIX process creation, execution, reaping,
+   cross-process signals and job control remain open.
+8. [PARTIAL] Controller drain and quarantine, i440FX Ethernet hotplug,
+   DMA grants and QEMU Q35 Intel VT-d and AMD-Vi. Qualify more platforms.
+9. [PARTIAL] KASLR, user ASLR, guarded stacks, W^X, SMEP/SMAP, clocks,
+    power button, S0 idle, USB wake after reconnect, restart and S5.
+    Verify real sensors, controller recovery, power consumption and HWP.
+   Firmware S3/S4 needs controller support and a resume trampoline.
+10. [DONE] Grouped JBD2 I/O, streaming NVMe transfers, desktop/network
     integration, counters, watchdog and VM crash journal. [TODO] General
-    asynchronous block completion beyond the bounded read paths.
+    asynchronous block completion beyond the bounded NVMe batches.
 11. [DONE] QEMU stress and firmware matrix, before/after benchmarks and
     dual-archived development images. [UNTESTED] Physical deployment.
+12. [WIP] Background pipelines now compete by weighted service. Installed
+    launcher, tiling, overview and panel layout run in a private process.
+    Move more shell, window and compositor work into independent processes.
+    The BSP still brokers grants, makes placement decisions and handles
+    rendering, input and administrative commands.
 
 ## Advanced Afterglow
 
@@ -52,19 +80,19 @@ Each stage requires a build, applicable tests and boot evidence.
 
 ## Pulsar native storage
 
-- [DONE] Clean ext4 inspection, copy-only v5 profile export and disposable
+- [DONE] Clean ext4 inspection, copy-only profile export and disposable
   BIOS/UEFI account installation with JBD2 and independent offline checks.
 - [DONE] Qualify a separate system root for authentication and signed
-  package banks, offline conversion of stock v5 images, Linux mount and
+  package banks, offline conversion of stock images, Linux mount and
   journal replay, and boot rollback on a migrated copy.
 - [PARTIAL] Qualify additional geometries, physical flush behavior, mixed
   failure recovery and desktop workloads. Extend migration to enrolled
   update and package state, and cover persistent logs and bundled apps.
-- [DONE] Package the ext4 installer and matching system kernel in the
-  unpublished Pulsar development ISO. Preserve the previous v5 installer.
-- [BLOCKED] Retire v5 installation and writable paths only after verified
-  migration, explicit confirmation and rollback. Production release remains
-  gated. [Detailed ledger](docs/filesystem-overhaul-progress.md).
+- [DONE] Use native ext4 exclusively for system and account storage, Live
+  sessions, Try and developer images. Keep conversion in a separate historical
+  checkout and retain previous installers. Test USB selection and removal.
+- [PARTIAL] Validate more recovery scenarios and larger desktop workloads.
+  [Detailed ledger](docs/filesystem-overhaul-progress.md).
 
 ## Desktop integration
 
@@ -158,13 +186,13 @@ are built and tested.
 
 ## Phase 3: Core System Components (Mostly completed)
 ### Milestone 3.1: Filesystem
-- [x] Voryael FS core: journaling replay, extents, 64-bit sizes, sparse files
+- [x] Native ext4: JBD2 replay, extents, 64-bit sizes, sparse files
 - [x] Unix `rwx` permissions with `chmod`/`chown` and nested directories
 - [x] Read-only FAT32, NTFS and ext4 drivers
 - [x] Common VFS trait
 - [x] Kernel VFS mount table, path and write checks, explicit GPT selection
-- [x] Bounded FAT32 root-file edits on provisioned images; journal CRC for v5
-- [ ] Persistent snapshots and broader foreign-format support (no migration approved)
+- [x] Bounded FAT32 root-file edits on provisioned images
+- [ ] Persistent snapshots and broader foreign-format support
 
 ### Milestone 3.2: Driver framework
 - [x] Driver abstraction layer in `drivers/`
@@ -207,14 +235,19 @@ and reconnect before any profile can be offered.
 ### Milestone 4.2: Applications
 - [x] Kernel-side terminal shell with real command parsing
 - [x] Built-in System Monitor, Settings and About windows
-- [x] Native Slint offline installer with target identification and full disk readback
+- [x] Native Slint offline installer with target identification, optional
+  full blank check and mandatory payload readback
 - [x] Separate installer kernel, offline BIOS/GPT/ESP payload, disk-only
   first run and later login on QEMU ATA, NVMe and ICH9 AHCI
-- [x] Pulsar ext4 variable GPT layout, expanding private profiles and
+- [x] Published v0.7.0 ext4 variable GPT layout, expanding private profiles and
   offline updater support for 192 MiB–50 GiB blank ATA targets
-- [x] Private ext4 profiles, legacy v5 mounts, Argon2id verification and native Disks inspection
+- [x] Private ext4 profiles, Argon2id verification and native Disks inspection
 - [x] Explicit USB installer preference save/load on a dedicated marked image
-- [ ] Targets beyond 50 GiB, physical-hardware verification, account
+- [x] Development installer: new blank disks through 2 TiB, checked
+  installation areas, ext4 lazy initialization and batched readback.
+  See [benchmarks and safety checks](docs/filesystem-overhaul-progress.md#installer-performance).
+- [ ] Physical storage and firmware verification, large populated profiles,
+  large-image update trials, account
   administration and broader language coverage
 - [ ] Syscall-driven userland API and processes
 - [ ] Wire the `voryael-ui` crate to the live compositor
@@ -234,10 +267,11 @@ and reconnect before any profile can be offered.
 - BIOS disk image, UEFI disk image (+OVMF at 512 MiB) and ISO reach the
   graphical desktop; direct PVH load reaches the text shell.
 - Kernel includes paging, interrupts, PS/2 keyboard and PS/2/USB HID mouse, a
-  CMOS clock, a cooperative scheduler, Voryael FS and a mount table for
+  CMOS clock, a scheduler, native ext4 and a mount table for
   FAT32 (bounded writes), NTFS and ext4 (read-only subsets).
-- Storage-stage locked workspace build passed; 53 tests passed plus the
-  separately invoked FAT power-cut gate.
+- [DONE] v0.7.1 locked workspace build and all-target check passed;
+  169 tests passed plus the separately invoked FAT power-cut test.
+  See the [current media and test results](docs/filesystem-overhaul-progress.md#current-verification).
 
 ## Next Steps
 1. Generalise paging and add APIC-based preemption.

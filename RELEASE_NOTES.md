@@ -1,9 +1,207 @@
+# Voryael v0.7.1 — Pulsar
+
+## Advanced Kernel Overhaul — released in v0.7.1
+
+[DONE] Native thread groups can query a thread's wait state, CPU mask,
+runtime, migrations, slice count and detach flag. A joinable result keeps
+its final counters until collected or detached. The new call is in the
+working source following the `k4j` media build.
+
+[DONE] The scheduler can move planned threads between eligible CPUs when
+overlapping affinity masks leave a CPU idle. Boot memory now tracks the
+number of AP interrupt tables actually needed. The 159 MiB NVMe/xHCI
+login test passed on KVM and TCG with the full 19 MiB Argon2id workspace.
+This result applies to the tested virtual machines.
+
+[DONE] A native wait whose deadline has passed can no longer be woken
+as a successful wait. ELF signal handlers can inspect the sender,
+registers and signal mask with `SA_SIGINFO`. The kernel restores its
+saved context even if the application edits the snapshot.
+
+[DONE] Sequential writes to anonymous memory can allocate up to 256 KiB
+at a time after a full 64 KiB interval has been written. The wider
+allocation is disabled with an active swap pager or under memory pressure.
+Swap remains off by default.
+
+[DONE] Compute-only families and multithreaded ELF programs can keep
+running on their assigned CPUs across timer interrupts when no broker
+work is due. Pipe storage is cache-line aligned. The ELF runner supports
+waiting on up to 128 futex words and receiving queued signal values
+through `rt_sigtimedwait`. Absolute waits and timer descriptors now share
+a fixed clock origin. These interfaces are scoped to one launch.
+
+[DONE] Native boot workloads can switch threads independently on each
+occupied CPU for up to four ticks between placements. `max-run-ticks`
+can shorten the default 90-second limit for a launch and its descendants.
+Crash reports now capture the caller before compiler stack allocation
+can move the trace to a different page.
+
+[DONE] Native applications can reclaim zero-filled private pages and
+reload a file snapshot at the same address. Refresh refuses to discard
+private edits without explicit permission. See the [native ABI](docs/native-app-abi.md).
+
+[DONE] The installed system console now supports [background jobs](docs/terminal_manual.md#background-jobs).
+Use `bg`, `jobs`, `wait` and `fg` to run and collect noninteractive pipelines.
+Locking or accepting suspend ends those jobs. A private Voryael UI process
+plans the installed dock, panel, overview and tiled window positions.
+Live and recovery retain local layout. Graphical startup keeps Terminal closed.
+
+[DONE] A timer interrupt during a pipeline launch no longer leaves available
+processors unused by an uncontested background job. A foreground job that
+can keep running stays eligible after the desktop processes input. Software
+standby checks quiet USB controllers less often and still checks queued
+input on each wake. See [standby and USB tests](docs/overhaul-progress.md#software-standby-and-usb-wake)
+and [installed launch measurements](docs/overhaul-progress.md#installed-launch-latency-on-k4e).
+
+[BUG] One emulated BIOS/ATA [restart after logout](docs/visual-overhaul-progress.md#dock-restart-on-k4e)
+did not return to login within 30 seconds. Four further attempts passed.
+The original timeout remains unexplained.
+
+[PARTIAL] The isolated ELF runner adds a temporary writable directory tree,
+sparse private snapshots, shared RAM-file and anonymous pages, `memfd`
+seals, descriptor limits, `epoll` for streams and counters, `timerfd`,
+alternate signal stacks, futex requeue across aliases and non-PI robust
+locks. It also supports `select`/`pselect6`, `rt_sigtimedwait`, conditional
+futex wake, thread-style `clone3`, nice values and positional vector I/O.
+Shared file changes last only for this launch.
+See the [compatibility inventory](INTERFACES.md#elf-compatibility-and-posix-scope)
+for the exact scope. The native kernel now groups contiguous journal writes,
+streams up to eight NVMe commands and recognizes abandoned paging files
+when swap is next enabled on the account volume.
+
+[DONE] Children of the paired IPC services can execute on other CPUs while
+their parents continue. A shared dispatch order prevents one family from
+monopolizing a pinned CPU. Cancellation waits for a safe return before
+releasing memory. Small stacks and single-page mappings use less backing
+and metadata. The [development record](docs/overhaul-progress.md#current-development-checkpoint)
+lists the guest tests and benchmark controls.
+
+[WIP] Native threads and the separate ELF experiment can run on multiple
+CPUs inside one process. Thread, process, pipeline, descriptor and I/O
+limits are configurable. The heap grows on demand, compositor buffers
+follow the active display and sparse mappings can return individual pages.
+Native applications gain cancellable file and TCP requests with waitable
+completion tickets, private file views and conditional writeback. The kernel
+can reclaim clean ext4 blocks and page private anonymous memory to an
+encrypted file on an explicitly enabled account disk. Paging defaults to
+off. The kernel and nine foreground packages now support
+randomized loading. The tested Q35 configurations isolate DMA from NVMe,
+xHCI and Ethernet devices with Intel VT-d or AMD-Vi. See the [verification
+record and limits](docs/overhaul-progress.md#advanced-kernel-overhaul).
+
+Native boot programs can create children with private copy-on-write
+memory and explicit shared segments. Installed programs run while the
+desktop continues to handle input. **Ctrl+Alt+Esc** cancels a foreground
+job; **Super+L** closes it before locking, so save edits first. Document
+saves check for replacement files even when their bytes are identical.
+The xHCI input driver queues multiple reports during slow USB operations.
+VirtIO-Net and E1000E can wake the network worker on received packets when
+MSI-X or MSI is available. The UDP and TCP diagnostic listeners now require
+`net-echo` on a non-account boot.
+Native programs can wait on up to 256 TCP records using `vor_tcp_poll`.
+The original eight-socket wait remains available. TCP, DNS and profile
+limits can be configured independently on developer boots.
+PCI discovery and MMIO mappings now grow with the detected devices.
+QEMU tests exercised 18 Ethernet adapters with separate DMA domains on
+both remappers. Installed graphical applications share the desktop's
+refresh schedule, reducing repeated painting while typing in Terminal.
+
+**Power and sessions.** `cpustat` shows per-CPU halt counters and topology.
+`cpufreq` reports qualified CPU information. `suspend` enters software
+suspend-to-idle (S0), keeping memory and storage powered. Wake with a
+fresh Escape press or a supported power button. On installed systems the
+owner must authenticate to regain the desktop. Turn Wi-Fi off before
+suspending. The system can refuse sleep if it cannot save preferences,
+flush storage or stop a device safely. Firmware S3/S4 remains unavailable.
+
+**Files and windows.** Explorer keeps an unsaved draft if the underlying
+file changes. Use Save As with an unused name to recover it. The Browser
+keeps selected documents and download permissions tied to the account
+volume that opened its window. A foreground pipeline can open one
+graphical window. The visible editor receives input before a waiting
+Terminal reader. A refused display resize preserves the existing desktop.
+
+**Performance.** The installed console now checks the active package set
+once per pipeline. A four-stage command returned to the prompt in a
+median 1.78 ms versus 2.55 ms at one vCPU, and 2.06 ms versus 2.67 ms
+at four. Single-stage timing at four vCPUs was nearly unchanged.
+Native profile reads now check identity and permissions in one path walk.
+A 4 KiB read cost 44.8% fewer guest TSC units in the one-vCPU test;
+write results varied. See the [paired KVM tests](docs/overhaul-progress.md#profile-access-and-application-launch)
+for workloads, baseline and limitations.
+The tests cover virtual devices. Physical power consumption, storage
+durability and radio operation still require hardware qualification.
+
+## Desktop wallpapers — v0.7.1
+
+First run and **Settings → Style** now offer six wallpapers: Lone Pine
+(default), Dunes, Frost, City Rain, Peaks and Onyx. Click the wallpaper
+name to cycle through them. Existing Meridian, Landscape and Gradient
+selections now show Lone Pine, Dunes and Frost respectively.
+
+## Desktop startup — v0.7.1
+
+The desktop starts with no windows open after login and in Live and Try.
+Use **Super+Enter** or the dock's **Terminal** icon for the system console.
+The text recovery console still opens immediately.
+
+## Large-disk installation — v0.7.1
+
+Setup accepts blank 192 MiB–2 TiB targets with 512-byte logical sectors.
+Type `ERASE` for a full blank check. Type `FRESH` **only for a known new
+blank disk**. It checks installation areas and can miss other data, which
+may be lost. Retry a partial copy with the same ISO, device, partition
+sizes and confirmation word.
+
+The installer batches disk transfers, avoids rescanning profiles, initializes
+ext4 groups on demand and shows remaining time for the current step.
+It retains post-flush readback and native JBD2 recovery.
+
+In QEMU/KVM, installing the same system on a new NVMe image with `FRESH`
+took a median of 1.99 s at 64 GB and 2.18 s at 2 TB. The v0.7.0
+installer refused both sizes. On an 8 GiB disk with the full `ERASE`
+check, the median fell from 55.97 to 24.40 s. Timing starts at final
+confirmation and ends at installation success, before first boot. See the
+[QEMU measurements](docs/filesystem-overhaul-progress.md#installer-performance)
+and [recovery guide](docs/filesystem-overhaul-progress.md#installer-and-recovery-guide).
+Physical storage performance and durability remain [UNTESTED].
+
+## Final ext4 Migration — v0.7.1
+
+System files, private profiles, live sessions and development disks now
+use native ext4 with JBD2. Limine still boots through the FAT32 ESP.
+Ordinary Live and Try sessions are temporary. To keep documents and Browser
+data, [prepare and select a dedicated USB image](docs/wiki/Filesystems.md#live-profiles).
+Explorer can copy sparse files larger than its whole-file read limit.
+The shell adds `chmod`, `link` and `symlink` for private profiles.
+Settings → Storage identifies the actual profile medium. The read-only
+Disks view includes both profile and system volume information.
+
+**Back up before changing systems.** Older non-ext4 installations require
+a separate copy-based conversion. The installer accepts a blank target
+after confirmation. No in-place upgrade or automatic conversion is provided.
+Enrolled update configurations and populated package stores are excluded
+from the converter. Keep the original image with its `.updates` directory:
+it can hold the only record of enrollment. See the [media, recovery and test record](docs/filesystem-overhaul-progress.md).
+Physical hardware is [UNTESTED]. **Voryael v0.7.1 — Pulsar was published on
+2026-12-27** as [tag `v0.7.1`](https://github.com/18zrr/Voryael/releases/tag/v0.7.1)
+with the Installer ISO (`cdb5872e3953562f0a930426a4af3bd60eb3a95710069ae604ea6ac8bf6dc98a`),
+the Live ISO (`1338aeabd916dae403bcc255b128441eb4b53e424a3a6c9e7200795dc45f81ef`)
+and the
+[checksum manifest](https://github.com/18zrr/Voryael/releases/download/v0.7.1/voryael-v0.7.1-pulsar-SHA256SUMS).
+Both images were rebuilt from the released source tree, including native
+thread snapshots (call 133) and service placement fixes. They passed a fresh
+installer run, graphical startup, six-wallpaper Live checks, source-archive
+inspection, affinity/family/pipe/election probes and an installed eight-vCPU
+background cross-tick gate; see the
+[release media record](docs/filesystem-overhaul-progress.md#release-v071-media-k4k).
+
 # Voryael v0.7.0 — Pulsar
 
 [Download the installer, Live ISO and checksums](https://github.com/18zrr/Voryael/releases/tag/v0.7.0).
 [View the Pulsar screenshot gallery](README.md#pulsar-screenshots).
-See the [ext4 installer record](docs/filesystem-overhaul-progress.md#pulsar-kernel-media)
-for the current ISO checksum and the [desktop engineering log](docs/visual-overhaul-progress.md)
+See the [ext4 installer record](docs/filesystem-overhaul-progress.md#historical-media-through-v070)
+for the published ISO checksum and the [desktop engineering log](docs/visual-overhaul-progress.md)
 for the desktop baseline, current results and remaining work.
 
 ### System requirements
@@ -79,7 +277,7 @@ that size. Physical hardware remains unverified.
 - [WIP] Added a native Rust ext4/JBD2 driver, read-only inspection of clean
   journaled media, a qualification system root and private profiles, and
   copy-only migration of stock v5 images.
-  The local installer accepts blank ATA primary masters, a single NVMe
+  The installer accepts blank ATA primary masters, a single NVMe
   controller (namespace 1) or ICH9 AHCI port 0 from 192 MiB through 50 GiB.
   Additional space goes to one profile or is split between two. Review
   the planned sizes before typing `ERASE`. Existing partitions are refused.

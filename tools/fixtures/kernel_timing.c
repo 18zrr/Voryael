@@ -1,5 +1,6 @@
 /* Freestanding CPL3 clock checks and timer-driven service measurements. */
 #include "voryael.h"
+#include "kernel_epochs.h"
 
 typedef unsigned long word;
 
@@ -33,6 +34,10 @@ __attribute__((force_align_arg_pointer)) void _start(void) {
     report("denominator", a);
     report("numerator", b);
     report("crystal", c);
+    a = b = c = d = 0;
+    if (limit >= 0x16) __cpuid_count(0x16, 0, a, b, c, d);
+    report("base_mhz", a);
+    report("peak_mhz", b);
 
     if (vor_resolution_ns(8) != -22 || vor_clock_ns(8) != -22) zen_exit(3);
     if (vor_set_affinity(1) || vor_cpu() != 0) zen_exit(4);
@@ -107,9 +112,11 @@ static void measure(word id) {
     do { start = __atomic_load_n(&origin, __ATOMIC_ACQUIRE); } while (!start);
     for (;;) {
         word tick = zen_uptime_ticks();
-        if (tick < start) continue;
-        if (tick - start >= TICKS) break;
-        observed[id][tick - start] = 1;
+        if (tick >= start) {
+            if (tick - start >= TICKS) break;
+            observed[id][tick - start] = 1;
+        }
+        cpu_work();
     }
 }
 
@@ -123,6 +130,9 @@ static void child(word arg) {
 }
 
 __attribute__((force_align_arg_pointer)) void _start(void) {
+    /* A PIT epoch represents service by exactly one thread only if both
+       are bound to CPU 0. A separate workload tests concurrent execution. */
+    if (vor_set_affinity(1) || vor_cpu() != 0) zen_exit(8);
     clock_probe();
     long tid = zen_call3(20, (word)child, 2048, 16384);
     if (tid <= 0) zen_exit(5);
@@ -131,7 +141,11 @@ __attribute__((force_align_arg_pointer)) void _start(void) {
     if (zen_call(28, tid, (word)&result) || result != 100) zen_exit(6);
     unsigned count[2] = {0}, gap[2] = {0}, longest[2] = {0};
     for (unsigned t = 0; t < TICKS; ++t) {
-        if (observed[0][t] + observed[1][t] != 1) zen_exit(7);
+        if (observed[0][t] + observed[1][t] != 1) {
+            report("bad_epoch", t);
+            report("reporters", observed[0][t] + observed[1][t]);
+            zen_exit(7);
+        }
         for (int n = 0; n < 2; ++n) {
             count[n] += observed[n][t];
             gap[n] = observed[n][t] ? 0 : gap[n] + 1;

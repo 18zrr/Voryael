@@ -6,7 +6,7 @@ use alloc::{
     format,
     string::{String, ToString},
 };
-use voryael_fs::FsError;
+use voryael_storage::FsError;
 mod navigation;
 mod transfer;
 mod listing;
@@ -47,6 +47,7 @@ pub(super) struct Files {
     read_failed: bool,
     cursor: usize,
     original: String,
+    document: Option<crate::fs::Destination>,
     name_input: String,
     anchor: Option<usize>,
     close_window: bool,
@@ -60,7 +61,7 @@ pub(super) struct Files {
 const TOOLS: [&str; 9] = [
     "Up", "Open", "+ File", "+ Folder", "Rename", "Copy", "Delete", "Edit", "Properties",
 ];
-const NOTE_LIMIT: usize = 4096;
+const NOTE_LIMIT: usize = crate::clipboard::LIMIT;
 const KIND_COLUMN: i32 = 112;
 
 impl Files {
@@ -83,6 +84,7 @@ impl Files {
             read_failed: false,
             cursor: 0,
             original: String::new(),
+            document: None,
             name_input: String::new(),
             anchor: None,
             close_window: false,
@@ -158,21 +160,17 @@ impl Files {
             self.status = "Use a single non-empty filename".into();
             return false;
         }
-        let name = new_name.unwrap_or(&self.entries[self.selected].0);
-        let path = format!("{}/{}", self.tab.dir, name);
-        let result = volume(|fs| {
-            if new_name.is_some() { fs.create_with_data(&path, self.input.as_bytes()).map(|_| ()) }
-            else { let id = fs.resolve(&path)?; fs.write(id,self.input.as_bytes()) }
-        });
+        let new_path = new_name.map(|name| format!("{}/{}", self.tab.dir, name));
+        let result = self.document.as_mut().ok_or(FsError::FileNotFound).and_then(|document|
+            document.save_note(new_path, self.original.as_bytes(), self.input.as_bytes()));
         match result {
             Ok(()) => {
                 self.original.clear();
                 self.original.push_str(&self.input);
                 if let Some(name) = new_name {
-                    let name = name.to_string();
                     self.tab.query.clear();
                     self.refresh();
-                    let Some(index) = self.entries.iter().position(|(n,_)| n == &name) else {
+                    let Some(index) = self.entries.iter().position(|(n,_)| n == name) else {
                         self.status = "File saved; refresh the folder to reopen it".into();
                         return true;
                     };
@@ -212,6 +210,7 @@ impl Files {
 
     fn tool(&mut self, index: usize) {
         self.mode = Mode::Browse;
+        self.document = None;
         self.input.clear();
         if index == 0 {
             let Some((parent, child)) = self.tab.dir.rsplit_once('/') else { return; };
@@ -275,15 +274,19 @@ impl Files {
                     self.status = "No application for this file type".into();
                     return;
                 }
-                match volume(|fs| {
-                    let id = fs.resolve(&path)?;
-                    if fs.stat(id)?.1 { return Err(FsError::InvalidPath); }
-                    fs.read_range(id, 0, NOTE_LIMIT + 1)
-                }) {
-                    Ok(data) if data.len() <= NOTE_LIMIT && data.iter().all(|b| matches!(b, b'\n' | 32..=126)) => {
+                match crate::fs::Destination::note(path, NOTE_LIMIT) {
+                    Ok((document, mut data)) if data.len() <= NOTE_LIMIT && data.iter().all(|b| matches!(b, b'\n' | 32..=126)) => {
+                        self.original.clear();
+                        self.name_input.clear();
+                        if data.try_reserve_exact(NOTE_LIMIT - data.len()).is_err()
+                            || self.original.try_reserve_exact(NOTE_LIMIT).is_err()
+                            || self.name_input.try_reserve_exact(56).is_err() {
+                            crate::notifications::post("Editor", "Insufficient memory for the draft");
+                            return;
+                        }
+                        self.document = Some(document);
                         self.input = String::from_utf8(data).unwrap();
                         self.cursor = if index == 1 { 0 } else { self.input.len() };
-                        self.original.clear();
                         self.original.push_str(&self.input);
                         self.anchor = None;
                         self.mode = Mode::Edit;
@@ -327,30 +330,16 @@ impl Files {
             .entries
             .get(self.selected)
             .map(|(n, _)| format!("{}/{}", self.tab.dir, n));
-        let mut copy_too_large = false;
         let result = volume(|fs| match mode {
             Mode::File | Mode::Folder => fs.create_path(&dest, mode == Mode::Folder).map(|_| ()),
             Mode::Rename => fs.rename(src.as_deref().ok_or(FsError::FileNotFound)?, &self.input),
             Mode::Copy => {
                 let id = fs.resolve(src.as_deref().ok_or(FsError::FileNotFound)?)?;
-                // Sparse files may have a logical size far larger than RAM.
-                // Until the filesystem supports streamed writes, bound copies.
-                if fs.stat(id)?.0 > 256 * 1024 {
-                    copy_too_large = true;
-                    return Err(FsError::DiskFull);
-                }
-                let data = fs.contents(id)?;
-                fs.create_with_data(&dest, &data)?;
-                Ok(())
+                fs.copy_file(id, &dest)
             }
             Mode::Delete => fs.unlink(src.as_deref().ok_or(FsError::FileNotFound)?),
             _ => Ok(()),
         });
-        if copy_too_large {
-            self.mode = Mode::Browse;
-            self.status = "Copy limit is 256 KiB".into();
-            return;
-        }
         if let Err(e) = result {
             self.status = format!("Operation failed: {e}. Change the name or Esc to cancel.");
             crate::notifications::post("Explorer", &self.status);
@@ -422,8 +411,9 @@ impl Files {
             match key {
                 Key::Escape => self.mode = Mode::Edit,
                 Key::Enter => {
-                    let name = self.name_input.clone();
+                    let name = core::mem::take(&mut self.name_input);
                     self.save(Some(&name));
+                    self.name_input = name;
                 }
                 Key::Backspace => { self.name_input.pop(); }
                 Key::Char(b @ 32..=126) if !event.ctrl && self.name_input.len() < 56 => self.name_input.push(b as char),
@@ -445,12 +435,15 @@ impl Files {
                 return;
             }
             if event.ctrl && key == Key::Char(b'v') {
-                let text = crate::clipboard::text();
-                if !text.is_empty() && self.input.len() - self.selection().len() + text.len() <= NOTE_LIMIT {
+                let fits = crate::clipboard::read(|text| {
+                    if text.is_empty() { return true; }
+                    if self.input.len() - self.selection().len() + text.len() > NOTE_LIMIT { return false; }
                     self.erase_selection();
-                    self.input.insert_str(self.cursor, &text);
+                    self.input.insert_str(self.cursor, text);
                     self.cursor += text.len();
-                } else if !text.is_empty() {
+                    true
+                });
+                if !fits {
                     self.status = "Paste would exceed 4 KiB".into();
                 }
                 return;

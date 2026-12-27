@@ -73,6 +73,24 @@ fn name(id: u8) -> &'static str {
         .unwrap_or("")
 }
 impl Wm {
+    /// The strip includes the largest animated popups. For a settled dock
+    /// without one, reserve the panel, shadow, tooltip and space buttons.
+    pub(in crate::wm) fn caret_exposed(&self, r: Rect) -> bool {
+        let strip = self.dock_strip();
+        if strip.w == 0 || self.motion_pending || self.bar.pending { return false; }
+        if strip.intersection(r).is_none() { return true; }
+        let p = self.bar.layout.panel;
+        self.bar.preview.value() == 0 && self.bar.hover.is_none()
+            && self.switcher().is_none_or(|s| s.intersection(r).is_none())
+            && Rect::new(p.x - 64, p.y - 64, p.w + 128, p.h + 128).intersection(r).is_none()
+    }
+
+    /// A later dock animation must not restore the previous blink phase.
+    pub(in crate::wm) fn invalidate_underlay(&self, damage: Rect) {
+        let mut cache = self.bar.under.borrow_mut();
+        if cache.rect.intersection(damage).is_some() { cache.rect = ZERO; }
+    }
+
     fn dock_strip(&self) -> Rect {
         let p = self.bar.rest;
         let r = p.panel;
@@ -700,7 +718,7 @@ impl Wm {
         }
         draw_text_centered(f, w, h, r.x + 80, cy - 21, time.as_str(), self.colors.fg);
         if let Some(t) = self.clock {
-            draw_text_centered(f, w, h, r.x + 80, cy + 1, &rtc::date(t), self.colors.muted);
+            draw_text_centered(f, w, h, r.x + 80, cy + 1, TextBuffer::date(t).as_str(), self.colors.muted);
         }
     }
     fn thumbnail(&self, id: u8) -> bool {

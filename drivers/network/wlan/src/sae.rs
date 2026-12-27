@@ -4,10 +4,11 @@
 
 use crate::Mac;
 use crate::crypto::{self, hmac_sha256, kdf_sha256};
-use alloc::vec::Vec;
+use arrayvec::ArrayVec;
 use p256::elliptic_curve::ff::{Field, PrimeField};
 use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
 use p256::{AffinePoint, EncodedPoint, FieldBytes, FieldElement, ProjectivePoint, Scalar};
+use zeroize::Zeroizing;
 
 pub const GROUP_19: u16 = 19;
 
@@ -121,10 +122,11 @@ fn scalar_bytes(s: &Scalar) -> [u8; 32] {
 }
 
 /// (max, min) of the two MAC addresses.
-fn macs(a: &Mac, b: &Mac) -> Vec<u8> {
+fn macs(a: &Mac, b: &Mac) -> [u8; 12] {
     let (lo, hi) = crypto::min_max(a, b);
-    let mut v = hi.to_vec();
-    v.extend_from_slice(lo);
+    let mut v = [0; 12];
+    v[..6].copy_from_slice(hi);
+    v[6..].copy_from_slice(lo);
     v
 }
 
@@ -134,10 +136,10 @@ pub fn pwe_hunting_and_pecking(password: &[u8], a: &Mac, b: &Mac) -> Option<Proj
     let mut found: Option<(FieldElement, FieldElement, u8)> = None;
     let mut counter: u8 = 1;
     while counter <= 40 || (found.is_none() && counter < 255) {
-        let base = hmac_sha256(&key, &[password, &[counter]]);
-        let seed = kdf_sha256(&base, b"SAE Hunting and Pecking", &P, 256);
-        let seed: [u8; 32] = seed.try_into().unwrap();
-        if seed < P {
+        let base = Zeroizing::new(hmac_sha256(&key, &[password, &[counter]]));
+        let mut seed = Zeroizing::new([0; 32]);
+        kdf_sha256(&*base, b"SAE Hunting and Pecking", &P, &mut *seed);
+        if *seed < P {
             let x = fe(&seed)?;
             let y2 = curve_rhs(&x);
             let y: Option<FieldElement> = y2.sqrt().into();
@@ -186,16 +188,17 @@ fn sswu(u: &FieldElement) -> ProjectivePoint {
 /// The H2E password element base PT (independent of the MAC addresses, so
 /// it can be computed once per network).
 pub fn h2e_pt(ssid: &[u8], password: &[u8], identifier: Option<&[u8]>) -> ProjectivePoint {
-    let mut ikm = password.to_vec();
+    let mut extract = hkdf::HkdfExtract::<sha2::Sha256>::new(Some(ssid));
+    extract.input_ikm(password);
     if let Some(id) = identifier {
-        ikm.extend_from_slice(id);
+        extract.input_ikm(id);
     }
-    let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(ssid), &ikm);
-    let mut v1 = [0u8; 48];
-    let mut v2 = [0u8; 48];
-    hk.expand(b"SAE Hash to Element u1 P1", &mut v1).unwrap();
-    hk.expand(b"SAE Hash to Element u2 P2", &mut v2).unwrap();
-    sswu(&fe_reduce(&v1)) + sswu(&fe_reduce(&v2))
+    let (_, hk) = extract.finalize();
+    let mut v1 = Zeroizing::new([0u8; 48]);
+    let mut v2 = Zeroizing::new([0u8; 48]);
+    hk.expand(b"SAE Hash to Element u1 P1", &mut *v1).unwrap();
+    hk.expand(b"SAE Hash to Element u2 P2", &mut *v2).unwrap();
+    sswu(&fe_reduce(&v1[..])) + sswu(&fe_reduce(&v2[..]))
 }
 
 /// PWE = val * PT with val = H(0, max(mac)||min(mac)) mod (q-1) + 1.
@@ -236,7 +239,7 @@ pub struct Sae {
     pmkid: [u8; 16],
     send_confirm: u16,
     /// Anti-clogging token to include in the next commit.
-    pub token: Option<Vec<u8>>,
+    token: Option<ArrayVec<u8, 254>>,
 }
 
 impl Drop for Sae {
@@ -308,22 +311,23 @@ impl Sae {
     }
 
     /// Commit message body (after the auth algorithm/seq/status fields).
-    pub fn commit(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(100);
-        b.extend_from_slice(&GROUP_19.to_le_bytes());
+    pub fn commit(&self) -> ArrayVec<u8, 355> {
+        // 98 fixed bytes plus one token container (3 + at most 254).
+        let mut b = ArrayVec::new();
+        b.extend(GROUP_19.to_le_bytes());
         if let Some(t) = &self.token
             && !self.h2e
         {
-            b.extend_from_slice(t);
+            b.extend(t.iter().copied());
         }
-        b.extend_from_slice(&scalar_bytes(&self.scalar));
-        b.extend_from_slice(&encode_point(&self.element));
+        b.extend(scalar_bytes(&self.scalar));
+        b.extend(encode_point(&self.element));
         if let Some(t) = &self.token
             && self.h2e
         {
             // Anti-Clogging Token Container element.
-            b.extend_from_slice(&[0xFF, (t.len() + 1) as u8, 93]);
-            b.extend_from_slice(t);
+            b.extend([0xFF, (t.len() + 1) as u8, 93]);
+            b.extend(t.iter().copied());
         }
         b
     }
@@ -334,12 +338,21 @@ impl Sae {
             return Err(SaeError::BadMessage);
         }
         let rest = &body[2..];
-        let token = if self.h2e && rest.len() >= 3 && rest[0] == 0xFF && rest[2] == 93 {
-            rest[3..(2 + rest[1] as usize).min(rest.len())].to_vec()
+        let token = if self.h2e {
+            let [0xff, length, 93, token @ ..] = rest else {
+                return Err(SaeError::BadMessage);
+            };
+            if usize::from(*length) != token.len() + 1 {
+                return Err(SaeError::BadMessage);
+            }
+            token
         } else {
-            rest.to_vec()
+            rest
         };
-        self.token = Some(token);
+        if token.is_empty() {
+            return Err(SaeError::BadMessage);
+        }
+        self.token = Some(ArrayVec::try_from(token).map_err(|_| SaeError::BadMessage)?);
         Ok(())
     }
 
@@ -378,9 +391,10 @@ impl Sae {
             return Err(SaeError::BadPeer);
         }
         let kx = encode_point(&k);
-        let keyseed = hmac_sha256(&[0u8; 32], &[&kx[..32]]);
+        let keyseed = Zeroizing::new(hmac_sha256(&[0u8; 32], &[&kx[..32]]));
         let ctx = scalar_bytes(&(self.scalar + peer_scalar));
-        let kp = kdf_sha256(&keyseed, b"SAE KCK and PMK", &ctx, 512);
+        let mut kp = Zeroizing::new([0; 64]);
+        kdf_sha256(&*keyseed, b"SAE KCK and PMK", &ctx, &mut *kp);
         self.kck.copy_from_slice(&kp[..32]);
         self.pmk.copy_from_slice(&kp[32..64]);
         self.pmkid.copy_from_slice(&ctx[..16]);
@@ -410,12 +424,13 @@ impl Sae {
     }
 
     /// Confirm message body: send-confirm counter + confirm.
-    pub fn confirm(&mut self) -> Vec<u8> {
+    pub fn confirm(&mut self) -> [u8; 34] {
         self.send_confirm = self.send_confirm.saturating_add(1);
         let (ps, pe) = (self.peer_scalar.unwrap(), self.peer_element.unwrap());
         let c = self.confirm_hash(self.send_confirm, &self.scalar, &self.element, &ps, &pe);
-        let mut b = self.send_confirm.to_le_bytes().to_vec();
-        b.extend_from_slice(&c);
+        let mut b = [0; 34];
+        b[..2].copy_from_slice(&self.send_confirm.to_le_bytes());
+        b[2..].copy_from_slice(&c);
         b
     }
 
@@ -449,6 +464,7 @@ impl Sae {
 mod tests {
     use super::*;
     use crate::eapol::tests::rng;
+    use alloc::vec::Vec;
 
     const STA: Mac = [0x02, 0, 0, 0, 0, 1];
     const AP: Mac = [0x02, 0, 0, 0, 0, 2];
@@ -488,7 +504,7 @@ mod tests {
         .unwrap();
         let mut sae = Sae::with_rand_mask(pwe, false, rand, mask);
         assert_eq!(
-            sae.commit(),
+            sae.commit().as_slice(),
             h(
                 "13002e2c0f0db52440ad146d967114ce005ce1eab0aa2c2e5c2871b774f6c2575c65d5ad9e00829707aa36ba8b859738fc961d08243505f47c035376d7ac4bc8d7b95083bf43827d0fc31ed778dd3671fd21a46d1091d64b6f9a1e1272621325dbe1"
             )
@@ -591,5 +607,29 @@ mod tests {
         let c = a.commit();
         assert_eq!(c.len(), 2 + 20 + 96);
         assert_eq!(&c[2..22], &[9; 20]);
+        req.resize(257, 0);
+        assert_eq!(a.set_token_from(&req), Err(SaeError::BadMessage));
+        assert_eq!(a.commit(), c);
+    }
+
+    #[test]
+    fn token_container_requires_an_exact_nonempty_length() {
+        let pt = h2e_pt(b"home", b"pw", Some(b"identifier"));
+        let mut s = Sae::new_h2e(&pt, STA, AP, &mut rng());
+        let mut body = GROUP_19.to_le_bytes().to_vec();
+        body.extend_from_slice(&[0xff, 255, 93]);
+        body.extend_from_slice(&[7; 254]);
+        s.set_token_from(&body).unwrap();
+        let saved = s.commit();
+        assert_eq!(saved.len(), 355);
+        assert_eq!(saved[98..], body[2..]);
+        for end in 0..body.len() {
+            assert_eq!(s.set_token_from(&body[..end]), Err(SaeError::BadMessage));
+        }
+        for len in [0, 1, 2, 254] {
+            body[3] = len;
+            assert_eq!(s.set_token_from(&body), Err(SaeError::BadMessage));
+        }
+        assert_eq!(s.commit(), saved);
     }
 }

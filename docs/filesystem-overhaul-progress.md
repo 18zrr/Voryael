@@ -1,21 +1,1365 @@
-# Voryael v0.7.0 — Pulsar: native ext4 qualification
+# Voryael v0.7.1 — Pulsar: Final ext4 Migration
 
-**[WIP] Development record, 2026-12-20.** The local Pulsar installer ISO
-now creates native ext4 system and account volumes on a new blank disk.
-The installed kernel expects this layout. Existing v5 systems require a
-separate copy-based conversion. Production release and v5 retirement remain
-blocked by the [remaining gates](#remaining-production-gates).
+**2026-12-27 · Published Voryael v0.7.1 — Pulsar release, `overhaul/rebirth`.**
+The installed system, accounts, images, Live and Try use native ext4. Boot
+media retain ISO9660 and the FAT32 ESP. Source and logs from the
+original migration experiment are outside the workspace build and the ISOs.
+Historical test results below describe their original binaries.
 
 ## Development installer ISO
 
-[DONE] `./build_iso.sh` built the installer-only ISO with the
-`ext4-qualification` feature in both kernels. `build_installer.sh` creates
+[DONE] `./build_iso.sh` pairs `installer-media` with `installed-system`.
+`build_installer.sh` creates
 a six-entry GPT payload, leaves the profile and system locations blank,
 and verifies the FAT32 ESP and the partition table. The image is ISO9660
 with Limine BIOS and UEFI boot entries. The **installed filesystems** are
 formatted by the native installer after target confirmation and readback.
 
 ### Pulsar kernel media
+
+[DONE] Both directories contain the following byte-identical images and
+`voryael-v0.7.1-pulsar-SHA256SUMS`. The project is `/mnt/Data/Voryael/`;
+the archive is `/mnt/Data/Voryael-files/All-iso/` via `VORYAEL_ISO_ARCHIVE_DIR`.
+The versioned unsuffixed ISO is the installer alias. The latest `voryael.iso`
+is Live in both locations, built last.
+
+#### Release v0.7.1 media (k4k)
+
+[DONE] Both canonical images were rebuilt from the current `k4k` working
+tree with the verified cached Browser bundle. `target/p071/k4/final-media-check.log`
+records independent byte comparisons, both aliases and manifest verification
+in both directories. The SHA-256 of each manifest is
+`0205a127a84c81b77fa86d60c11573eab4fa1fe465110c54bc2e029639d6edb6`.
+These images are the published v0.7.1 assets.
+
+| File | Bytes | SHA-256 |
+|---|---:|---|
+| `voryael-v0.7.1-pulsar-x86_64-installer.iso` | 268435456 | `cdb5872e3953562f0a930426a4af3bd60eb3a95710069ae604ea6ac8bf6dc98a` |
+| `voryael-v0.7.1-pulsar-x86_64-live.iso` | 134217728 | `1338aeabd916dae403bcc255b128441eb4b53e424a3a6c9e7200795dc45f81ef` |
+| `final-pair/kernel.bin` | 21734624 | `e226afd2ce60ce6a2c431105833fd9947465be40f805eaa4dd9e902a865010af` |
+| `final-pair/system.bin` | 23493648 | `6985a718b89f83269b8ad39f9617337216eab046a26fe5b1b01c0e2a938456f1` |
+| `final-live-pair/kernel.bin` | 10008728 | `7d9b68fe6222167382cd4dbf1b2b53eefeb93a5f060997e09c41f26c39d2f6b9` |
+| `final-pair/disk.img` | 201326592 | `d0aaecb352275150c898b092a82ed8061637e17435ce0bacfabc8e2d4be4ce9e` |
+
+[DONE] `final-inspect` verified the installer source archive against the
+checkout across 886 entries, including 262 locked crates and 12 Chromium
+inputs (3,239 lines), plus the six-partition GPT, 24-file FAT32 ESP,
+embedded firmware, artwork and notices. The installer ZIP SHA-256 is
+`69efba813d9944aead585e988f671c8442056b99906fa8f6a94caba22a782fd0`.
+`final-live-inspect` verified the Live source archive across the same 886
+entries and 262 crates; its ZIP SHA-256 is
+`181531c488e69b097f873de5cbbac4ae18343dcc4f6994abafbbd1077e4afb1e`.
+The Live kernel matches the independently linked
+`target/p071/k4/k/native.bin` byte for byte, and the installed kernel
+matches `k/system.bin`. Browser, home page, notices, AX211 firmware and all
+six wallpapers were compared with their sources. `final-startup` verified
+that Terminal starts closed, ignores input until opened from the dock, and
+`final-wallpapers` matched all six wallpapers with wraparound to Lone Pine.
+[DONE] `final-install-fresh` on the released Installer ISO completed an
+offline `--fresh --kvm` installation (114.137 s from confirmation to
+success), verified the GPT/ext4 layout with `debugfs`, booted the installed
+disk without the ISO, authenticated and checked session reset and private
+profiles. [DONE] `final-probes` passed affinity, family, pipes and election
+probes at 4, 8 and 32 vCPUs on the released Live kernel. [DONE] The final
+locked workspace build and test run passed 286 tests with one ignored FAT
+recovery case. [DONE] `final-cross-tick2` passed the installed NVMe
+eight-vCPU background gate with `--background --cross-tick`, including one
+PIT crossing after five loans, exact stage CPU placement `0xfe` with writer
+on CPU 2, foreground idle service zero, jobs, grants, cancellation and
+session teardown, with unchanged adjusted frames (489190). [BUG] The first
+`final-cross-tick` invocation omitted `--nvme` and attached the NVMe-enrolled
+QA disk to IDE; boot stopped at `Installation incomplete`. That failed
+receipt is retained; the corrected invocation passed.
+
+#### Previous media: k4j
+
+[DONE] `target/p071/k4/j-media-check.log` records both byte comparisons,
+aliases and manifests. The SHA-256 of each manifest is
+`e09d823ac173eeba7dc5598a3cc5cc14c384d3318ce52e47e51c83517b298f21`.
+The archive and project directory share one host filesystem. These
+development images preceded `k4k` and retain the same release identity.
+
+| File | Bytes | SHA-256 |
+|---|---:|---|
+| `voryael-v0.7.1-pulsar-x86_64-installer.iso` | 268435456 | `61d8e2b997578a0fcab237447b67dafd4a26a23d49c7fedf89c85308d510beee` |
+| `voryael-v0.7.1-pulsar-x86_64-live.iso` | 134217728 | `92406fe97eaf8c55f1e792331a39e3214e5d2b9765dff2f264e967059ef0cbf6` |
+| `k4j-pair/kernel.bin` | 21734504 | `f78a69bd39b634874f3c8d7eaeef132f797a076a557b60ea5397ace138d9fac1` |
+| `k4j-pair/system.bin` | 23488800 | `0423ed50d0673a383216c9801a8690edbd9f80abd33f8e01d504f507d05eea18` |
+| `k4j-pair/live.bin` | 9994120 | `14d1402cdea746ad3819c4c090f097ec4313d4f19c1e00b6b178a826a15a27e8` |
+| `k4j-pair/disk.img` | 201326592 | `8c36d406e035b07b70fb699aa0ae10425c4c1f791c281c0e3bd40e878cacab4f` |
+
+`j-stage` verified the six-partition GPT and clean 24-file FAT32 ESP.
+`j-pair-test` matched the independently linked Live and installed kernels,
+all 885 source entries including 262 locked crates, and both disposable
+test disks. Only eight FAT timestamp bytes differed per staged disk
+(creation and write times of `SYSTEM  BIN` and `LIMINE~1CON`).
+`j-frozen` checked 723 files in `target/p071/k4/k4j.tar` (SHA-256
+`edd679b48afe3338616c74eac89e5025503564cd795300e124a94935e53c2d47`).
+
+[DONE] `j-checked-disk-inputs` verified 88 KVM and TCG boots, 34 stopped
+ext4 volumes and 56 frame recoveries, including 34 paging and error cases.
+`j-verify-residency` checked the content of six test ISOs and the guest
+transcripts. In both paged guests 32 touched pages became 16 resident
+pages after evicting 16. The untouched neighbour remained ineligible.
+
+[DONE] `j-install-verification` checked seven fresh BIOS/UEFI installs
+on disposable ATA, AHCI and NVMe images, including 42 stopped volumes
+and 81 screenshots. `j-verified-recovery` verified rejection of one
+corrupt media byte without target changes, nonblank checks, cancellation,
+retry and recovery under KVM and TCG. PCI replay checked 22 boots, 148
+states, 100 snapshots, 2,274 tables and 66,096 translation entries.
+The external filesystem and interchange runs covered FAT32, NTFS and ext4.
+
+[DONE] `j-checked-ovmf-r3` checked 13 UEFI boots against the actual FAT
+chains and block traces. `SYSTEM.BIN` starts 14 sectors into a 64-sector
+window and occupies 45,877 sectors. It contains 716 full windows and the
+Browser contains 2,533. Each boot recorded 3,488 reads of 64 sectors,
+3,710 total reads on NVMe or 3,712 on ATA/AHCI, and 115,106,304 bytes
+read. The NVMe trace had 4,761 request/completion pairs. The first audit
+assumed an earlier file boundary; the second assumed six absent guards
+regardless of CPU count. Both failures are retained. The final audit
+checks `4 + 2 × CPUs` guards, per-CPU IDTs and the worker stack mappings.
+These results cover QEMU and OVMF only.
+
+#### Historical k4i media
+
+[DONE] `target/p071/k4/i-media-check.log` records a full byte comparison
+of each ISO between the two directories, checks both aliases and verifies
+both copies of the manifest (SHA-256
+`8324d602cb489db681e56cd66fe718ad7a746ea9bd0aa3ad4fc0c1086a591365`).
+Both directories are on one host filesystem. This development build
+replaces the affected `k4h` images. Earlier tables describe historical
+bytes.
+
+| File | Bytes | SHA-256 |
+|---|---:|---|
+| `voryael-v0.7.1-pulsar-x86_64-installer.iso` | 268435456 | `16d6ee2826178f625b05dd1642c03e7f52bb7a6e8938183a78e9b12ec98bcdd7` |
+| `voryael-v0.7.1-pulsar-x86_64-live.iso` | 134217728 | `e73a997eafdb95aa2ddc6f06c2613a441ba1acd6968943ef681c49d7e0e035c0` |
+| `k4i-pair/kernel.bin` | 21734416 | `61a9bc6116923436a50b5c53a3839552c61d0813773ecfe2562f533036ccacb8` |
+| `k4i-pair/system.bin` | 23484208 | `3e25bd96b58c61acc25841a8ae898e4084c6c4fa4df139df98e486be29ace580` |
+| `k4i-pair/live.bin` | 9989528 | `0d70e66b38b616876cb08036d3ea0b0e49ddf4868b1d3a4175fd79fa0933c619` |
+| `k4i-pair/disk.img` | 201326592 | `a2b98892ce031819e706d1f6e43fe305d3eeed88319bedfe259e89a1492524da` |
+
+`i-stage` checked the six-partition GPT and clean 24-file FAT32 ESP.
+`i-pair-test` matched the independently linked Live and installed kernels.
+Each separately staged ATA and NVMe **test disk** differed in eight
+timestamp bytes: offsets 14–15 and 22–23 in each of `SYSTEM  BIN` and
+`LIMINE~1CON`. Both source archives matched all 884 entries, including
+262 locked crates. `i-frozen` verified the 722 files in
+`target/p071/k4/k4i.tar` (SHA-256
+`771532b96a897b4dcabae5154981254a00a9502ce9f2e92411961e2efe3427e8`).
+
+[DONE] `i-checked-disk-inputs` verified 88 guest boots and 34 stopped
+ext4 volumes, including 34 paging and error-path boots. See the
+[three-kernel comparison](overhaul-progress.md#paging-correction-on-k4i).
+The earlier `i-paging-audit` requested a Live extraction before packaging;
+`i-paging-audit-r2` used the independent link subsequently matched to Live.
+
+[DONE] `i-install-verification` checked seven fresh installations:
+BIOS ATA and AHCI under KVM, BIOS NVMe under TCG, UEFI ATA under TCG,
+UEFI AHCI under KVM and UEFI NVMe under both accelerators. It verified
+42 stopped volumes and 81 screenshots in 152 files (manifest SHA-256
+`79cf067ff7659164717f1cea77ff7d99f27fcb7a0ccf590a484a8a604fa096b2`).
+The [low-memory login tests](visual-overhaul-progress.md#installed-desktop-and-live-k4i)
+used separate snapshots of previously enrolled disks.
+
+#### Intermediate k4h media
+
+[BUG] The `k4h` media include the native wait correction and a regression
+in page-out eligibility with an active swap pager. `h-media-check` verified
+both copies and aliases, with manifest SHA-256
+`3939e41ab5db4e5a414f750947dce7601dab31efd2d89b8b897abfd7b90a282c`.
+The 884-entry source ZIPs matched the independently staged sources.
+`h-pair-test` found exactly eight FAT timestamp differences per test
+disk and no other differences. `h-frozen` archived 722 working files in
+`target/p071/k4/k4h.tar` (SHA-256
+`88301f2c3c6b6d221584afba9921ecf6faaac5c81e0c195477c0654bc53740dc`).
+
+| File | Bytes | SHA-256 |
+|---|---:|---|
+| `voryael-v0.7.1-pulsar-x86_64-installer.iso` | 268435456 | `ae39fb54ae3a002e3b575a87b3c48633b1a4839ad52e63ad73664a16a90f4317` |
+| `voryael-v0.7.1-pulsar-x86_64-live.iso` | 134217728 | `ee02ba2e386e06ad5f24847474b26ffb335d0496f411eacb501ee2e854e2a2bd` |
+| `k4h-pair/kernel.bin` | 21734416 | `b558b4852cbcd393d83f650c51d82389da25d5a653141634f8d633966f331e69` |
+| `k4h-pair/system.bin` | 23484208 | `e2b18da03064dbec325735e5bb7aa53b69ffbb79527be694a4cda8673f187f02` |
+| `k4h-pair/live.bin` | 9989528 | `b9792d18bc0bdb025cc7d7feb169dc991253688e0d551968f14fb633f2f27bed` |
+
+#### Earlier k4g media
+
+| File | Bytes | SHA-256 |
+|---|---:|---|
+| `voryael-v0.7.1-pulsar-x86_64-installer.iso` | 268435456 | `25f3e662d78c365db243e361dd538af0f05970633577f65f62c34537b14cc21f` |
+| `voryael-v0.7.1-pulsar-x86_64-live.iso` | 134217728 | `f4e8ce5d74a1db99a16f59ef8a0763198f7d634413c1f5623f3f83709c879fd9` |
+
+[DONE] `target/p071/k4/g-media-check.log` verified `k4g` in both locations,
+including the aliases and both manifests (SHA-256
+`3ca67f2900b6a96312f33cd24055948997a018f402607055c63370b124172ed4`).
+The directories share a host filesystem. All three kernel payloads are
+ET_DYN with four W^X segments.
+
+| Extracted payload in `target/p071/k2/tests/k4g-pair/` | Bytes | SHA-256 |
+|---|---:|---|
+| `kernel.bin` (installer) | 21734416 | `fdc24b27c994d15ffe08166bf7a4603c456921f233215a77a22c14868f4ca6a7` |
+| `system.bin` (installed) | 23475744 | `93751b1751aebf19aa889350f87db9372633c83738a839b6bd4c2860f234a885` |
+| `live.bin` | 9981056 | `2e51eda60d557c14dc5012c075fbff9a66a985ded3279bdd1d5b60c263374071` |
+| `disk.img` | 201326592 | `172b263d20950ac6e7254cc4150c1d8b4b8f44b11a210c85ea38dc7df47a9d0a` |
+
+[DONE] `g-stage.log` verified six GPT entries and a clean FAT32 ESP with
+24 files. `g-pair-test.log` matched both independent kernel links. Only
+creation and modification timestamps differed on the independent test
+disks: eight bytes each in the two short FAT entries named below. The
+installer and Live source ZIPs contained identical bytes for all 883
+entries, including 262 crates. Their respective SHA-256 values were
+`6208a0c1ff0be5ce1238d5f83906acdc02f2b239655427768140b0bf374576e5`
+and `b424e0d8b063fbf6cb6eec132720c87a01b27798e18939fcf86534bcfe1658fa`.
+
+[BUG] The `k4g` native wait probe reproduced a wake after an already
+expired deadline. Retain its results separately from subsequent builds.
+
+[DONE] `g-checked-install` verified seven fresh installations on disposable
+ATA, AHCI and NVMe images under BIOS and UEFI, including 42 stopped volumes
+and 81 screenshots. `g-verified-recovery` verified one-byte media damage,
+unchanged targets, cancellation, retry and recovery. The offline source
+rebuild and Linux ext4 interchange passed. Both transports passed the
+receipt tests, including eight damaged or missing receipt cases. The
+standalone disk audit covered 88 boots and 34 stopped ext4 volumes.
+
+#### Earlier k4e media
+
+| Earlier image | Bytes | SHA-256 |
+|---|---:|---|
+| Installer | 268435456 | `e786ec842a57e8678513eb233fdca1fd93d2e64ae645e632475d17ed2e1dae89` |
+| Live | 134217728 | `e514a355caea184703a1d1eba5370df0a1dfc54cfe62f75deb58fb149f17e64a` |
+
+[DONE] `target/p071/k4/e-media-check.log` compares the `k4e` images,
+aliases and manifests in both directories on the same host filesystem.
+SHA-256 of both manifests:
+`74fbc7d26acbac29547529db06cc98642bbe4db77c8581cd861f81e942a9709a`.
+No Git release was created.
+
+| Extracted payload in `target/p071/k2/tests/k4e-pair/` | Bytes | SHA-256 |
+|---|---:|---|
+| `kernel.bin` (installer) | 21734400 | `e559406805a2cfc3a0482ecf0957e4decdcd02f4303927144212ae7428bc541a` |
+| `system.bin` (installed) | 23453384 | `67a273a34148565313340ca6ff0e02f2b6856cea494ada98046760a128293999` |
+| `live.bin` | 9962592 | `9588a93888efaa6fdcee4ccaf93611a459ce73f2ae421625d0e265fdccaee8bb` |
+| `disk.img` | 201326592 | `dfa27170911f5edd94b96b0da7de5326426333e9fc7316fdcf75145a4f0c5543` |
+
+[DONE] `e-stage.log` records the six-partition GPT and clean 24-file FAT32
+ESP. All three kernel payloads use ET_DYN with four W^X segments.
+The installed system has 1,711,928 bytes of update headroom.
+The two source ZIPs and the independently built bundle have the same
+876 entries, including 262 locked crates. Installer ZIP SHA-256:
+`6f6f09a9695d5438aa37bed917fbbfb399d0ed853b5f3edefe52be7c41fa0c1a`.
+Live ZIP: `7289c18a03154c21c48f5baa992bea358c32f954b68d65582dac6d6698e697c1`.
+
+[DONE] `e-pair-test-r2.log` verified both separate kernel links and
+compared the independently staged ATA and NVMe fixtures to the versions
+in `target/p071/k2/build/k4e-installed/`. Each disk differed in eight
+bytes: FAT creation and modification times at offsets 14–15 and 22–23
+within the short entries for `system.bin` and `limine.conf`. The verifier
+walked the root FAT chain, compared both files and checked every other
+byte, including all profile data. Its first pass selected both `LIMINE~1.SYS`
+and `LIMINE~1.CON` by prefix; the second selected the exact short names.
+This timestamp exception applies only to the independently staged fixtures.
+The ISO copies and aliases must match byte for byte.
+
+#### Installation checks on k4e
+
+[DONE] `target/p071/k4/e-checked-install.log` verified seven fresh
+installations on disposable disks: BIOS ATA and AHCI under KVM, BIOS
+NVMe under TCG, UEFI ATA under TCG, UEFI AHCI under KVM and UEFI NVMe
+on both accelerators. The verification covered 42 stopped volumes,
+81 screenshots, the GPTs and the original installed kernel. These tests
+used the process-local QEMU [event monitor control](wiki/Troubleshooting.md#cold-ovmf-diagnostics).
+
+[DONE] `e-offline-qa` extracted the installer sources, checked 876 entries
+and built `native-run`, `installer-media`, `installed-system` and the
+interchange probe using the local crate cache and staged app archive.
+The separate probe read and wrote the 16 MiB ATA and 32/64 MiB NVMe
+fixtures. `e-epoll-records` verified four ATA/NVMe receipt configurations
+and eight damaged-record cases. Both NVMe traces recorded 17 receipt
+pairs, each read with one submission doorbell. The damaged cases checked
+torn publication, an older valid copy, a newer valid copy and loss of
+both copies on each bus.
+
+[DONE] `e-verified-recovery` verified 76 files across KVM and TCG.
+One-byte corruption was refused with an unchanged target. Installation
+checks also covered a nonblank target, cancellation, retry after interrupted
+copy and interrupted publication. `e-ext4-exchange` checked Linux reads,
+writes, wrapped JBD2 replay and clean unmount on 16/32/64 MiB fixtures.
+Voryael verified each export over both ATA and NVMe, including rejected
+selectors, a dirty remount, UID/GID, mode, contents and a clean detach.
+The independent guest and `e2fsck` were verification tools. Voryael
+itself used native ext4/JBD2 throughout.
+
+[DONE] `e-peripherals-followup` covered writable FAT32, malformed metadata,
+read-only NTFS and ext4, dirty and hibernated media refusal, cold USB
+remount and protection of the local system disk. No physical device was
+used as a test target.
+
+#### Installed storage measurements on k4e
+
+Seven alternating KVM pairs at each CPU count, using disposable copies
+of the same enrolled profile. Median command times in milliseconds,
+post-ext4 reference → `k4e`:
+
+| Controller | vCPUs | Durable `put` | Cached `cat` | Writes per `put` |
+|---|---:|---:|---:|---:|
+| ATA | 1 | 102.844 → 93.527 | 1.010 → 0.976 | 112 → 10 |
+| ATA | 4 | 94.221 → 85.259 | 0.746 → 0.767 | 112 → 10 |
+| NVMe | 1 | 50.737 → 45.661 | 2.368 → 2.354 | 14 → 10 |
+| NVMe | 4 | 46.236 → 44.555 | 1.975 → 2.173 | 14 → 10 |
+
+`e-checked-ata` and `e-checked-nvme` each checked 28 transcripts and
+28 stopped ext4 volumes. Writes preserved 57,344 bytes and five flushes
+per replacement. NVMe flush counts come from the controller trace. The
+four-vCPU cached reads grew slower on both buses, with no block reads
+in the measured intervals. Host scheduling and terminal response are
+included. These measurements cannot establish physical durability.
+
+The separate lower-contention profile test on `k4e` improved stat,
+byte, block and EOF reads in all seven pairs. Durable write median
+increased from 134,554,624 to 135,826,054 TSC, with three improved
+pairs. Writes fell from 97 to 71 for the same 394,240 bytes and 42
+flushes. The seven-run flush totals were about 269–276 ms. Keep these
+profile timings separate from the installed `put` measurement.
+
+#### Cold firmware boots on k4e
+
+[DONE] `e-checked-ovmf` checked 13 actively observed disk-only UEFI
+boots. The 110-file audit located 714 complete aligned 32 KiB windows
+inside `system.bin` and 2,534 inside `browser.elf` on each disk. A
+redundant second invocation encountered the existing proof file; the
+separate `e-ovmf-extents-verified.json` matched `e-ovmf-verified.json`
+byte for byte. KVM timing in seconds:
+
+| Bus | Boots | Start to first kernel banner | Banner to login |
+|---|---:|---:|---:|
+| ATA | 2 | 51.1498–53.0578 | 0.3867–0.4026 |
+| AHCI | 2 | 4.5542–6.2411 | 0.2565–0.3166 |
+| NVMe | 6 | 3.8497–4.2375 | 0.2416–0.3919 |
+
+The other three TCG boots reached the banner at 53.3883, 12.4058
+and 6.8331 s respectively. On KVM ATA the bootloader's Browser reads
+alone occupied approximately 34.04–34.47 s. See the [earlier host
+diagnosis](overhaul-progress.md#separating-firmware-delays-from-kernel-startup)
+and the separate [BIOS restart case](visual-overhaul-progress.md#dock-restart-on-k4e).
+
+#### Historical local media
+
+These are the superseded `k4b` development hashes:
+
+| File | Bytes | SHA-256 |
+|---|---:|---|
+| `voryael-v0.7.1-pulsar-x86_64-installer.iso` | 268435456 | `16fa2d5e8af4f56c17f62c970d330d76f2c2ff320fcd187bd9c9ac4c3348b156` |
+| `voryael-v0.7.1-pulsar-x86_64-live.iso` | 134217728 | `59b793896784bc17f69c4d08f9bf98c6c0e5e9a87f905599d7275b73ca0af284` |
+
+[DONE] `target/p071/k4/b-media-check.log` compares the `k4b` images,
+aliases and manifests. Both manifest copies have SHA-256
+`ae4969ba78be791d8d9d2dec7ee81737c48d13481a4c5dfa153b676d1610bfe7`.
+Both directories are on one host filesystem. This is a local development
+build; no release was published.
+
+| Extracted payload in `target/p071/k2/tests/k4b-pair/` | Bytes | SHA-256 |
+|---|---:|---|
+| `kernel.bin` (installer) | 21734400 | `d855de2600a1fd940f7c0e434daae778e926878ddc5f2e7591f611863bfd166a` |
+| `system.bin` (installed) | 23449256 | `0190dcf008921d32592c8ebf3768c77122176314865d79fdd6ccc006130546b6` |
+| `live.bin` | 9958496 | `f2b16513ba5b0aa82b2dfc02f168a65cd41767c46b9a071319cf67d07d3101d2` |
+| `disk.img` | 201326592 | `4de8dd90204bc68bf974d8fde2853e509eb8ac3ee89fdaabaf65cf293aed88f1` |
+
+[DONE] `k4b-inspect.log` verified the six-partition GPT and 24-file FAT32
+ESP. All three kernel payloads use ET_DYN with four W^X segments. The
+installed binary leaves 1,716,056 bytes below the signed update limit.
+The installed and Live kernels match the separate release links. The
+two ZIPs contain identical files across 876 entries including 262 locked
+crates. Installer ZIP SHA-256:
+`9623e4362a57a618fad85538e14dd34494974cac76bdbeed97a017434b6ddcbd`.
+Live ZIP: `2124f782969f3a36849ad54499110c627fb017ef727420832f000286182c06af`.
+
+[BUG] The intervening `k4a` development images passed package checks,
+then failed the [crash trace test](overhaul-progress.md#build-and-crash-regression-on-k4b).
+Their installer and Live SHA-256 values were respectively
+`bc27b6e07a36ac87f39fb44f0985b1a673b246fd09cd9f897bfdd4008d4668f2`
+and `9f9f8bb76e8560d1371b88c938fc44d65754d453e65591c6a746dde0d25f5efd`.
+`k4b` replaced both canonical development files after staging. The
+following table identifies the older `k3z` images for the historical
+installation and performance results below.
+
+| Historical file | Bytes | SHA-256 |
+|---|---:|---|
+| `voryael-v0.7.1-pulsar-x86_64-installer.iso` | 268435456 | `8ecf4935a2dbd0b04e0bdfdd40f19b5838644431887d88b7efc33014c449d5c3` |
+| `voryael-v0.7.1-pulsar-x86_64-live.iso` | 134217728 | `6544bbf4475a631ed18a94ea9ca2b46e8b85bf909dd6f1502800f9ce737bf6fa` |
+
+[DONE] `target/p071/k3/z-media-check.log` records independent comparisons
+of copies, aliases and manifests for `k3z`. The two manifests have SHA-256
+`b53f9660aa6811ae18d39c0c5d9a675661675cc33a9e85ed4def76d1f6196945`.
+The directories share a host filesystem. Published images are unchanged.
+
+| Extracted payload in `target/p071/k2/tests/k3z-pair/` | Bytes | SHA-256 |
+|---|---:|---|
+| `kernel.bin` (installer) | 21725672 | `5b12f0a300243a0a9c5b4b34fe638abac0fc1b34cd90e3b137c52dbd0ef36314` |
+| `system.bin` (installed) | 23422760 | `167992dec21d0f937bf6a36cf0b1512da1ab7299d75b19082aac0e5c97d812de` |
+| `live.bin` | 9951744 | `28809d2af379841e70ac6a25c810ebc9c43b6df9ef402e3c500ce77ba53ee00c` |
+| `disk.img` | 201326592 | `9dbebb2dc6b4f1cb0c830c0f0fe3ed12e4d707eed2221fd7db9c0678c7d313dc` |
+
+[DONE] `k3z-inspect.log` verified the six-partition GPT and 24-file FAT32
+ESP. All three kernel payloads are ET_DYN with four W^X segments. The
+installed binary leaves 1,742,552 bytes below the signed update limit.
+The source ZIPs have identical contents across 870 entries, including
+262 locked crates. Installer ZIP SHA-256:
+`9723dfc182bb4581155809548f14e31b2242e737c91d44cb7ed24f76e2044cb2`.
+Live ZIP: `37a29a3c57b875642c732d966088ad9b95c16935ab1f4e184120570b39a51af9`.
+`z-staged-compare.log` finds only creation and write timestamp differences
+in two FAT directory sectors on each of the preliminary and final fixtures.
+`z-replay-receipts` verified four ATA/NVMe configurations and eight
+damaged-receipt boots. Both NVMe traces showed one submission doorbell for
+each of 17 pairs of nonadjacent receipt sectors.
+
+#### Installation checks on k3z
+
+[DONE] `z-verified-install.log` checked seven new disposable disks, 42
+stopped volumes (`e2fsck -fn`), ownership and mode 0700, both menu entries,
+the exact installed kernel and 81 screenshots. The additional frame
+relative to `k3y` is the completed KVM/UEFI NVMe safe-graphics boot.
+The 152-entry index `target/p071/k2/tests/k3z-installed-verified.json`
+has SHA-256 `b7805d744ec20f104541d7698d47041538dfa44e13314d350eb161166310ada8`.
+These are single observations under concurrent host load, from confirmation
+to completion. NVMe used a manual 32 MiB second profile and `FRESH`;
+the others used `ERASE`. Use `FRESH` only on a known blank disk.
+
+| Controller | Firmware | Accelerator | vCPUs | Target MiB | Seconds |
+|---|---|---|---:|---:|---:|
+| ATA | BIOS | KVM | 1 | 192 | 132.717 |
+| ATA | UEFI | TCG | 1 | 192 | 35.442 |
+| ICH9 AHCI | BIOS | KVM | 4 | 192 | 28.085 |
+| ICH9 AHCI | UEFI | KVM | 4 | 192 | 48.268 |
+| NVMe | BIOS | TCG | 4 | 256 | 14.556 |
+| NVMe | UEFI | KVM | 4 | 256 | 3.278 |
+| NVMe | UEFI | TCG | 4 | 256 | 19.837 |
+
+[DONE] `z-checked-recovery` and `z-shipping-recovery` checked both
+accelerators. Cases included one changed byte on the medium, an unchanged
+target after refusal, nonblank checks, cancellation, copy retry, interrupted
+enrollment, torn publication, unbound records and changed plans. The two
+audits cover 26 and 76 files with some overlap. The signed update replay
+uses test keys. It checked the two sets on ext4, unused raw payload banks,
+interrupted writes, epoch and sequence checks, account isolation and a
+rollback restoring the exact packaged `system.bin` (`z-update-traces`).
+
+[DONE] `z-offline-qa` extracted 870 entries and rebuilt `ext4-probe`,
+`native-run`, `installer-media` and `installed-system` offline with the
+cached dependencies and apps. `z-interop-r2` checked 16, 32 and 64 MiB
+exports from three installations. A separate Linux guest read the original
+file, wrote `fromlinux` and replayed a wrapped native JBD2 transaction
+at each size. The native probe read each result on ATA and NVMe, wrote
+`persisted`, recovered a dirty remount and detached cleanly. The 28
+negative selector tests kept the export unchanged. Checks included
+`e2fsck -fn`, bytes, UID, GID and mode. The 97-file index is
+`target/p071/k3/z-exchange-r2-verified.json` (SHA-256
+`231eafa24e72957e09155732e1eb490d01dc525eae1354d73ab4c2cd35179b21`).
+The 32 MiB case used a fresh installation. The original boot failure
+and disk are preserved separately below.
+
+#### Cold firmware boots on k3z
+
+[DONE] `z-verified-ovmf` checked 13 actively monitored disk-only boots
+with independent kernel and direct-map layouts, fresh variable stores and
+unchanged base images. KVM times to the kernel banner were 45.657–47.532 s
+on ATA, 4.273–4.736 s on ICH9 AHCI and 3.468–4.196 s on NVMe. The next
+0.147–0.259 s took the guest to login. ATA spent about 29.71–30.50 s
+reading the Browser extent before entry (2,533 contiguous 64-sector reads).
+The installed workload reads 115,106,304 bytes in total. NVMe issued and
+completed 4,761 requests. The [earlier compression test](../DECISIONS.md#voryael-v071--pulsar-file-selection-and-installed-launches)
+failed on a supported small BIOS guest, so the ELF remains uncompressed.
+
+[BUG] The initial manual 256 MiB NVMe interchange installation passed
+GPT verification, then OVMF reported `No bootable option or device was
+found` before the kernel banner. `z-exchange/manual/blank.img` has SHA-256
+`1f6ad0720ad2f212a1ade624c48fbf07694dd3b9439a8f00c5b69fa9d46540c9`.
+The installed kernel and menu matched their original bytes. Opening QMP
+can change event processing. `tools/test_ovmf_boot.py` therefore freezes
+serial output, elapsed time and the trace length before connecting. It
+uses temporary overlays and checks the stopped disk hash after each boot.
+The [diagnostic procedure](wiki/Troubleshooting.md#cold-ovmf-diagnostics)
+describes the optional host control.
+
+The following are **paired KVM observations on this host** with QEMU
+11.2.0. Success means reaching the specified marker within the original
+observation window. The control requested QEMU's fallback fd monitor for
+one process at a time. Traces showed three io_uring descriptors in the
+default process and three epoll descriptors in the control. The groups
+used different host affinities and observation windows. The totals do
+not estimate the failure probability of a particular machine.
+
+| Disk or standalone program | Goal | Seconds allowed | Default | Control |
+|---|---|---:|---:|---:|
+| Historical `k3y`, ATA and NVMe | Login | 70 | 4/4 | 4/4 |
+| `k3z` ATA | Login | 70 | 4/4 | 4/4 |
+| `k3z` AHCI | Login | 70 | 3/4 | 4/4 |
+| `k3z` NVMe | Login | 70 | 1/4 | 4/4 |
+| `k3z` NVMe repeat | Login | 40 | 2/4 | 4/4 |
+| Original unenrolled disk | Setup | 22 | 3/6 | 6/6 |
+| Same disk, new observer | Setup | 40 | 3/4 | 4/4 |
+| EFI checksum, single ESP and six-partition GPT | Checksum | 12 | 20/20 | 20/20 |
+| EFI Block I/O, six-partition GPT | 3,500 reads | 12 | 5/10 | 10/10 |
+| Same standalone read program | 3,500 reads | 40 | 6/8 | 8/8 |
+
+All 17 missed goals preceded kernel or standalone program entry. Each
+had a pending eventfd and unchanged main-thread scheduling counters
+for at least 10.5 s across consecutive samples. The observed submission
+and completion ring heads matched their tails. Several successful boots
+also had long pauses. The standalone six-partition disk had the same
+partition types, offsets and lengths as the failed install, entirely
+zero non-ESP partitions and no Limine or Voryael payload. Two 40-second
+trials produced the same OVMF `Not Found` error after the same first 69
+disk reads (147,456 bytes). The five shorter misses are timeouts, without
+a discovery verdict. The initial read driver also detected a change to
+the host observer at its final input check; `ovmf_observer_v1.py` preserves
+the exact earlier hash. The 40-second replay used stable inputs.
+
+`z-quiet-first-audit.log` independently reconciles all 136 records and
+40 older IRQ, clock and fd-monitor observations. The 1,327-file index
+`z-firmware-controls-verified.json` hashes to
+`6fe02dc4ebc607dcb1d4ff2ff7019706c24da3bc7180874169732a4cb4813000`.
+The reproduction establishes a pre-entry failure independent of the OS
+payload. The owner of the pending event and the precise host or firmware
+defect remain unknown. No host configuration or production boot policy
+was changed. Physical firmware and controller durability are [UNTESTED].
+
+#### Previous images: k3y
+
+These are historical hashes for the preceding local build.
+
+| File | Bytes | SHA-256 |
+|---|---:|---|
+| `voryael-v0.7.1-pulsar-x86_64-installer.iso` | 268435456 | `f803936c62658c19ed155bde76c9899b17958d13119e3fa36a74ee16c2292b09` |
+| `voryael-v0.7.1-pulsar-x86_64-live.iso` | 134217728 | `514a4e3a8b764be8772e6d8e992f511a4f6c828b8de662d2ae2d24f9088bd4fa` |
+
+[DONE] `target/p071/k3/y-media-check.log` records independent byte
+comparisons, aliases and `sha256sum -c` for `k3y`. Each manifest hashes to
+`86dba4701ddf2efedca4c0251dc58ba4c7efff02ab398046500751588026090d`.
+Both paths use the same host filesystem. This is local development media;
+the published v0.7.0 release is unchanged.
+
+| Extracted payload in `target/p071/k2/tests/k3y-pair/` | Bytes | SHA-256 |
+|---|---:|---|
+| `kernel.bin` (installer) | 21725672 | `7a96ec0849682ea57094c237e13f1e2bd71836305cd0f4a5707707445a09266c` |
+| `system.bin` (installed) | 23399440 | `4c689f26c67cf65991bff844bca6e66059df4f2ed1457a008ef647cb8caa1d33` |
+| `live.bin` | 9914912 | `9f8eee5b8d92cfc376c80da756c8de2b91b710516729dbb8194b27ae8859d576` |
+| `disk.img` | 201326592 | `1ebb15a096d9cdc36c7132a7bf7034047bf4d98b6e4bda2ccfbef70b42260401` |
+
+[DONE] `k3y-inspect.log` checked the GPT, six partitions, empty slots
+and 24-file FAT32 ESP. Each kernel is ET_DYN with four W^X segments.
+The [tested kernels](overhaul-progress.md#previous-checkpoint-k3y)
+match `live.bin` and `system.bin`. The two source ZIPs match entry by
+entry across 867 files, including 262 locked crates. Installer ZIP:
+`c3f266915805640ba352edd8ef20c11da9a3953d7b15861d8b145f808b46dade`.
+Live ZIP: `52bd02a20afa345a90998d80f5faf0dc5a197bb89258f5ae5e79867dde85a0ab`.
+The enrolled comparison fixtures prepared before packaging differ from
+the ones staged from the Installer only in FAT directory timestamps.
+`y-staged-compare.log` identifies both sectors per disk and the matching
+system, Browser and menu contents.
+
+#### Previous images: k3w
+
+These hashes identify the checkpoint before the profile and package
+selection changes. Its verification records refer to the original bytes.
+
+| File | Bytes | SHA-256 |
+|---|---:|---|
+| `voryael-v0.7.1-pulsar-x86_64-installer.iso` | 268435456 | `b6b8b10daa8c589f87de2f3a002b12c48c01a50548ebdabff54b1a1aedf6cbb3` |
+| `voryael-v0.7.1-pulsar-x86_64-live.iso` | 134217728 | `e12e920e951d1dc0710222cf82ad9339d65ff7bd15a7fb32b858fc945e3b7edf` |
+
+[DONE] `target/p071/k3/w-media-check.log` records both SHA-256 checks,
+byte comparisons, aliases and manifests. The SHA-256 of each checksum
+list is `a802a69a2f2898fa84ba73d811232fd133656365da12a547bbfc84f3776dcf06`.
+The existing archive override uses uppercase `Data`; both directories
+are on the same host filesystem. The images are local development builds.
+
+| Extracted payload in `target/p071/k2/tests/k3w-pair/` | Bytes | SHA-256 |
+|---|---:|---|
+| `kernel.bin` (installer) | 21720448 | `552c1bb899e303e8d802452d265cfdf83fb34790c31e49daf1778701e65ab014` |
+| `system.bin` (installed) | 23398368 | `204376207a268d4598f44738b6028f09c271ff69cc3863c06cac631e6e4c0c35` |
+| `live.bin` | 9905792 | `7ef4f56361e3f2aa30aa8f1449ef8559b1efc58c263d6ba9b25f45090d7d4014` |
+| `disk.img` | 201326592 | `fc7945b68e42f4d3ba63d529fcc44d8b144c7b33b8a964275c47d35b5e0e9149` |
+
+[DONE] `k3w-inspect.log` checked the six-partition GPT, blank slots
+and 24-file FAT32 ESP. Each kernel is ET_DYN with four W^X segments.
+The Live kernel matches the [tested image](overhaul-progress.md#kernel-and-concurrency-verification).
+The two ZIPs have identical contents across 866 entries, including 262
+crates matched to `Cargo.lock`. The installer source ZIP SHA-256 is
+`f4d660551c56b27610c4301d9c43ed16fe71d918c900d61c9d988615fcb2746e`;
+the Live ZIP is `75fbb81ad455b7343b7be403b7dca18a50d64e7f4f6b24024da8639e4ffb72b7`.
+Browser, home page, notices, account notices and AX211 firmware were
+compared with their shipped counterparts. `w-offline-qa.log` records
+the four extracted `x86_64-unknown-none` feature builds and subsequent
+interchange checks. `w-offline-stable.log` compiled all four, but the
+test environment lacked `mcopy` on `PATH`. The successful builds used the
+1.100.1 compiler and matching sysroot, cached dependencies, staged app tar
+and the deployment disk hash. System Rust 1.101.0 rejected that sysroot.
+
+[DONE] `k3w-corrupt` refused a damaged ESP payload without modifying
+the target. `k3w-fresh` verified backup-area detection, full scan, cancel,
+identity and policy changes, a successful retry and an untouched free
+sector. `w-run-persistence` covers RAM fallback, conflicting profiles,
+protected media, cold USB persistence, replacement through root and hub
+ports and unchanged local disks. `w-run-external` covers FAT32 mutation
+and recovery, malformed media, NTFS and ext4 read-only access and denials.
+
+#### Previous images: s0z
+
+The following checksums describe the earlier images before replacement.
+
+| File | Bytes | SHA-256 |
+|---|---:|---|
+| `voryael-v0.7.1-pulsar-x86_64-installer.iso` | 268435456 | `f09783513aa039a08b2290a35c4023c09d4c7d4e2190393ec883e044aa98f03a` |
+| `voryael-v0.7.1-pulsar-x86_64-live.iso` | 134217728 | `893090838ed4e6e174fe91577d60ac45d91de8b390d2f6bf92fafbc4690e0737` |
+
+[DONE] `target/p071/k2/tests/s0z-pair-check.log` records independent byte
+comparisons, alias checks and `sha256sum -c` in both locations. Manifest
+SHA-256: `98f41e8a963ef5682a406b8b617d82bbc336fd9ed4fc9d4fe5c99530d19b8223`.
+`s0z-manifest-recheck.log` repeated the comparisons against that
+workspace and both archived copies after qualification.
+The lowercase default `/mnt/data` was unavailable. The configured archive
+is a second directory on the same host filesystem. This is local development
+media. Published releases remain unchanged.
+
+| Extracted payload in `target/p071/k2/tests/s0z-pair/` | Bytes | SHA-256 |
+|---|---:|---|
+| `kernel.bin` (installer) | 21288016 | `bf9c2c2cea79334db1abf05d0ff633ef1ca4c2ee6e78ea17e64785e37f887540` |
+| `system.bin` (installed) | 22895560 | `6d4f52f21a945a5e4cb76d736d41d0435060605028a38d4075487fb8c9f40a53` |
+| `live.bin` | 9498896 | `c237ae5f153e8f6f83d9536180a090bc18747e68411858bec58220ba1c93b6ff` |
+| `disk.img` | 201326592 | `a5c9bbfd52f06731dc7a49010680025ef676c9b0bcc87a79f14cb70f17e325ab` |
+
+[DONE] `s0z-inspect.log` covers GPT, blank slots, the 24-file FAT32 ESP,
+source and artwork. All three kernel images are ET_DYN with four W^X
+segments and relative relocations only. The Live payload equals the
+[tested native kernel](overhaul-progress.md#linked-kernel-qualification).
+The installer and Live archives have identical entry contents: 852
+entries including 262 crates checked against `Cargo.lock`. The installer
+ZIP SHA-256 is `81311d79e47afc21042ab988c088c0a5059bd49af43492b2ba8a77d05adac079`;
+the Live ZIP is `4318bcc50d83f6a007e5cd5c178cdd00239451763cba43b8971b72e518b0bf60`.
+Browser, home page, notices and AX211 firmware matched the ESP. The
+account notices include `triomphe` and `arrayvec`.
+`s0z-pair-final.log` rechecked both aliases, images, manifests and embedded
+payloads. `s0z-source-renewal.log` compared a freshly generated bundle
+against all 852 entries in each archive, including their contents. The
+additional [family stress test](overhaul-progress.md#repeated-process-families)
+is host-side QA with a disposable user module, outside the two source ZIPs.
+
+#### Source and interoperability checks
+
+[DONE] `target/p071/k2/build/s0z-offline.log` records extraction of the
+installer source ZIP and offline locked builds for `x86_64-unknown-none`
+with `ext4-probe`, `native-run`, `installed-system` and `installer-media`
+separately. They used the cached Rust 1.100.1 sysroot and Cargo cache,
+the staged application archive and the extracted deployment disk hash.
+The ZIP contains the selected kernel dependencies. Other workspace
+targets have additional locked packages. A standalone rebuild on an
+empty host remains [UNTESTED]. The linked `ext4-probe` used the Makefile
+Limine path with a host static library, SHA-256
+`1ab8acd56e38979ad97835f935550d623e5f69689402fc49f98565e637036bc2`.
+
+[DONE] `s0z-linux` used a separate Linux 7.3.10 guest with two private
+virtio-blk disks. It read a native 32 MiB profile, wrote `fromlinux`
+and replayed a wrapped native JBD2 transaction on the second disk.
+The original fixture `target/p071/final/bios224/logout-1000.ext4` has a
+mode 0600 private file. An earlier 0644 export failed that precondition
+and was preserved. `s0z-linux-{ata,nvme}` read the Linux-written file on
+each boot, wrote and renamed a second file, recovered the dirty volume
+and unmounted cleanly. `debugfs` verified the bytes, mode 0600 and
+UID/GID 1000. `e2fsck -fn` passed. The 17-file manifest is
+`target/p071/k2/tests/s0z-storage-verified.json`.
+
+[DONE] `s0z-external` checked NTFS and ext4 reads, write denials, dirty
+and hibernated media, malformed fixups, attributes, extents and geometry.
+`s0z-live-support` used the native kernel with test media for RAM fallback,
+ambiguous or protected USB disks, cold persistence, root and hub device
+replacement and unchanged local disks. `s0z-hardware` also exercised
+the packaged Live ISO over USB optical media, HID and hub enumeration,
+NVMe interrupt I/O, PIIX3 32-bit writes and 16-bit fallback.
+
+#### Installer and recovery checks
+
+[DONE] `target/p071/k2/tests/s0z-instaudit.log` independently checked
+seven installations. Every GPT passed verification, every ESP contained
+the exact `system.bin` above and both boot entries selected the intended
+controller with KASLR and HHDM randomization enabled. The audit covered
+42 clean ext4 images (system and two profiles, after enrollment and again
+after logout), mode 0700 directories owned by the correct UID/GID, 81
+screenshots and 152 distinct files. `s0z-installed-verified.json` SHA-256:
+`b037b349e684f329f21cb1918dac76bafce85527edddc786b8d390f80bde7dd4`.
+
+| Controller | Firmware | Accelerator | vCPUs | Target MiB | Confirmation to completion, s |
+|---|---|---|---:|---:|---:|
+| ATA | SeaBIOS | KVM | 1 | 192 | 171.976 |
+| ATA | OVMF | TCG | 1 | 192 | 59.450 |
+| AHCI | SeaBIOS | KVM | 4 | 192 | 85.386 |
+| AHCI | OVMF | KVM | 4 | 192 | 47.907 |
+| NVMe | SeaBIOS | TCG | 4 | 256 | 11.091 |
+| NVMe | OVMF | KVM | 4 | 256 | 12.447 |
+| NVMe | OVMF | TCG | 4 | 256 | 10.639 |
+
+These are individual functional tests on a shared host, including key
+entry and serial detection. ATA and ICH9 AHCI used `ERASE`; the new
+NVMe images used `FRESH` with a 32 MiB second profile. The tests removed
+the ISO for first boot and verified authentication, private data and
+session reset. The OVMF cases also authenticated in installed safe mode
+and verified that `gpu on` retained the firmware display. For this last
+step `tools/test_installer.py` replaces the menu on its disposable disk
+with just the shipped safe entry and zero timeout. The original menu
+is saved as `installed.conf`. The ISO is unchanged. See
+[boot and desktop evidence](visual-overhaul-progress.md#pulsar-kernel-media-checks).
+Earlier intermittent OVMF boot failures remain relevant to reliability.
+
+[DONE] `s0z-fresh2` verified sparse-super backup protection, full scan,
+cancellation, changed policy and identity refusal, successful retry and
+preservation of the marker outside allocated sectors. `s0z-corrupt`
+changed a byte of a private ESP payload and verified refusal with the
+destination unchanged. `s0z-bios-ata-k` refused a substituted root UUID
+and verified repair of inconsistent counters on a separate copy with
+original image and file contents preserved.
+
+[DONE] Both `s0z-recover-tcg` and `s0z-recover-kvm2` stopped at
+`Verifying disk` before profile preparation. Both refused login after
+the interruption, retried using the same media, survived interrupted
+enrollment and reached a cold login. The tests covered torn publication,
+unbound records and changed plans or data. With hardware entropy removed,
+the installer reported zero writes and barriers and both input disks
+retained their hashes. `s0z-recovery-audit.log` independently checked 26
+files, including both stopped transcripts and peer disks. Earlier `s0z-fresh`
+and `s0z-recover-kvm` attempts exceeded the welcome-screen timeout. The
+reruns used separate CPU sets and the same boot deadlines. All destructive
+checks used disposable files.
+
+#### Disk-only firmware timings
+
+[DONE] `tests/s0z-firmware4-{ata,nvme}` under `target/p071/k2/` booted
+snapshots of the enrolled **BIOS** installations through **OVMF**. These
+two disks retained their original dual-entry menus. The test compared
+both menus and `system.bin` with the saved copies, used a private copy
+of the same clean firmware variables for each launch and rehashed the
+original disks after every boot. `s0z-firmware-verified.log` covers 39
+files and `s0z-fw.png` shows a login frame per configuration.
+
+| Disk | Accelerator | Boots | QMP resume to kernel banner, s | Banner to login, s |
+|---|---|---:|---:|---:|
+| ATA, 1 vCPU | KVM | 2 | 42.989–43.923 | 0.151 |
+| ATA, 1 vCPU | TCG | 2 | 42.710–43.033 | 0.352–0.421 |
+| NVMe, 4 vCPUs | KVM | 5 | 3.231–4.407 | 0.100–0.151 |
+| NVMe, 4 vCPUs | TCG | 2 | 4.299–4.515 | 0.453–0.502 |
+
+The measurements sampled serial output every 50 ms and block counters
+about once per second. Before the banner, ATA had already read at least
+112,273,920 of the 114,483,712 bytes read by login. QEMU reported no
+failed reads. These observations locate most of the delay before the
+first kernel message. They do not explain all prior firmware timeouts
+or the intermittent NVMe `Not Found` error. The initial diagnostic
+attempts used an output-free monitor helper for `info registers`, then
+discovered the private UEFI disks had safe-only menus. Those trials are
+excluded. See also the [installed I/O comparison](overhaul-progress.md#installed-storage).
+
+### Previous kernel and desktop checkpoints
+
+[DONE] The `s0y` pair preceded the change to physical frame bank
+selection. Installer SHA-256 `ce337abb792f1ac10ad9e50baa319115ab53b7a75b742cb13664775cae3d99a5`,
+Live `e264cd0f57d46ed3686f96f194d38a0b5e6ce451e40e33a63066eed3980e4e68`.
+`target/p071/k2/tests/s0y-instaudit.log` independently checked nine
+installations, 54 stopped ext4 volumes and 104 screenshots. BIOS covered
+ATA, AHCI and NVMe; UEFI covered all three and authenticated safe graphics.
+`s0y-recovery-done.log` checked KVM and TCG evidence for no-entropy
+refusal, copy interruption, torn publication and invalid enrollment.
+The earlier `s0w` and `s0x` tests stopped at the old 180-second host
+limit before ATA verification. The interruption test now allows the
+same 600 seconds as deployment, requires the verification phase and
+rejects any prior profile preparation or completion. It retains the
+serial transcript taken with the VM stopped.
+
+The post-ext4, pre-overhaul reference had these checksums:
+
+| File | Bytes | SHA-256 |
+|---|---:|---|
+| `voryael-v0.7.1-pulsar-x86_64-installer.iso` | 268435456 | `87482de214ab825cbf3d8e26a1ad09dbe67eac21050b80ce2839c5deebcbca5b` |
+| `voryael-v0.7.1-pulsar-x86_64-live.iso` | 134217728 | `9e36097e0fbb28f4834516a08acc5632f3cbfe94f3c7a13b4754cbad0c442ab4` |
+
+[DONE] The [desktop wallpaper change](visual-overhaul-progress.md#desktop-wallpapers)
+rebuilt both ISOs. `target/p071/paper-final-checksums.log` records both
+byte comparisons, aliases, previous images and manifest SHA-256
+`4a4f4750f0ffe94acfc214b11694835c15c2c8b624b34318919ff83fd65145b8`.
+`paper-final-inspect.log` and `paper-final-audit.log` cover GPT, FAT32,
+the blank template slots, all six original images, license notice and
+matching source bundles (763 entries, 261 locked crates). Extracted
+artifacts are in `target/p071/wallpaper/final/pair/`.
+
+[DONE] On 2026-12-23, at the owner's explicit request, all superseded
+`v0.7.1` development ISOs and hash-suffixed development aliases were
+removed from both directories. Only the canonical installer, Live and
+alias files above remain for this version; published `v0.7.0` and older
+artifacts were not touched. `tools/archive_iso.py` now verifies a staged
+copy and atomically replaces the canonical files in place for unpublished
+development builds, without creating history copies. Tagged releases
+remain immutable. `target/p071/iso-cleanup.log` records each removed path,
+size and SHA-256; the archived `SHA256SUMS-*` history files were retained.
+
+### Previous desktop builds
+
+These superseded local development builds were removed from both
+directories at the owner's request. Their hashes remain for historical
+verification logs. The first pair used the original first-run preview
+geometry, the second the old gallery.
+
+| File | Bytes | SHA-256 |
+|---|---:|---|
+| `voryael-v0.7.1-pulsar-x86_64-installer-7f6e8b5b6caac6ab.iso` | 268435456 | `7f6e8b5b6caac6ab57b15e96c66a9b7d7be55a6afa466e164fca1b81d3208f74` |
+| `voryael-v0.7.1-pulsar-x86_64-live-ee634738095da250.iso` | 134217728 | `ee634738095da25079d768ef255a80bd9d8c80cf7d43a7ee16b6eea619c18be7` |
+| `voryael-v0.7.1-pulsar-x86_64-installer-d8b91967d6000efe.iso` | 268435456 | `d8b91967d6000efea54ac653c25f7afed0b12aeffe3ae57d4c2a65f90459eabb` |
+| `voryael-v0.7.1-pulsar-x86_64-live-01ffb57995eb4c8f.iso` | 134217728 | `01ffb57995eb4c8fd8771ca34d825dd9c293233565a42075121f8a3cadb468ef` |
+
+[DONE] The [desktop startup change](visual-overhaul-progress.md#desktop-startup)
+rebuilt both ISOs. `target/p071/clean-start-checksums.log` records the
+two byte comparisons, aliases, previous images and manifest SHA-256
+`724fc81459a7a03dcee74e6b0accec9174599b2dfc8289b75118ee052cf5d588`.
+`clean-start-inspect.log` and `clean-start-audit.log` cover the paired
+payload, GPT, ESP and matching 756-entry source bundles. The extracted
+files are in `target/p071/desktop-start/pair/`.
+
+### Previous installer performance builds
+
+The storage benchmarks and `opt-*` checks below used the preceding
+local pair. Those superseded ISOs were removed from both directories at
+the owner's request; their hashes remain for the historical logs, and the
+extracted inputs and evidence remain under `target/p071/opt/`:
+
+| File | Bytes | SHA-256 |
+|---|---:|---|
+| `voryael-v0.7.1-pulsar-x86_64-installer-ffec0d1733dd7392.iso` | 268435456 | `ffec0d1733dd739256620aa8cade7a733dd1f10776e9e65f65574d5bad5ead4a` |
+| `voryael-v0.7.1-pulsar-x86_64-live-3185ac5a5dfc9f43.iso` | 134217728 | `3185ac5a5dfc9f43ce65257139f49f553ef298f252ada9da58c5625e781ebb76` |
+
+`target/p071/opt-checksums.log` records independent SHA-256 and byte
+comparisons, the aliases, preservation of the previous images and the two
+manifest checks. `opt-package-final.log` also checks the previous source
+inventory, both source bundles and the two developer disk images.
+The manifest SHA-256 at that checkpoint was
+`8a318d92ed0a60f9a2caefc2b5661b1ec8de6a43bb6134527cdc8d7baf335ddf`.
+`opt-inspect.log` and `opt-audit.log` verify the GPT, FAT32 ESP, media
+binding and source archives (756 entries each, including 261 locked
+crates and 12 Chromium inputs). Both source bundles match the build
+inputs. The three kernel symbol scans and blank template slots passed.
+
+| Extracted artifact under `target/p071/opt/pair/` | SHA-256 |
+|---|---|
+| `disk.img` | `0ee7e4728c992a041e8ea00fc36edb6b4adcb9a1d13b71b28b5e8a40efa94f57` |
+| `kernel.bin` (installer) | `295dd36ccadf341d6947cac06f839415bd05a7ac083aa25aef518477b1090c2e` |
+| `system.bin` (installed) | `6767ec2037175a24e466cc5f1472a9a22f95c6f4336822b602763f7b18f65ef7` |
+| `live.bin` | `b3dc65f6119a08b6726c2337686a78abf875d41c16c6f4ed09f6c2fdda0dc11a` |
+
+### Current verification
+
+- [DONE] See [Pulsar kernel media](#pulsar-kernel-media) for the current
+  pair. The [wallpaper checks](visual-overhaul-progress.md#desktop-wallpapers)
+  and [desktop startup checks](visual-overhaul-progress.md#desktop-startup)
+  describe earlier builds.
+  The `opt-*` results below refer to those historical performance builds;
+  their logs and extracted inputs remain under `target/p071/opt/`.
+- [BUG] With the pre-overhaul installer, the 256 MiB QEMU NVMe disk passed
+  installation and GPT verification, then KVM/OVMF reported `Not Found`
+  before kernel entry (`target/p071/paper-final-ovmf-nvme.log`). A copy of
+  the same installed bytes (SHA-256
+  `46ed167667e5c992a6807ac6373d9e1eb94f4bd13a5354d854258d27eb48e69d`)
+  reached first run in 4.51 seconds with fresh firmware variables and
+  QEMU restricted to host CPUs 12–19. Both accounts, private profiles,
+  system and profile `fscheck`, lock, logout and the 800×600 safe entry
+  passed (`paper-final-ovmf-pinned.log`). The [earlier investigation](#nvme-firmware-investigation)
+  describes similar intermittent failures. The cause remains open.
+- [DONE] `target/p071/opt-final-{build,all,tests,bare}.log`, `opt-userland.log`:
+  locked workspace build, all targets, **170 passed, zero failed**, `test_build.sh`
+  and `build.sh`. The opt-in FAT recovery test passed separately in
+  `opt-fat-final.log`. `opt-bare-{installer,system,live}.log` covers the
+  three offline `x86_64-unknown-none` feature builds. `opt-iso-{installer,live}.log`
+  covers the linked Limine images. Compiler warnings remain, including
+  dead code and the dependency future-compatibility warning for `argon2`.
+- [DONE] `opt-rebuild.log`: recompiled `installer-media`, `installed-system`,
+  `native-run` and `ext4-probe` offline for `x86_64-unknown-none` from the
+  extracted installer source archive, with the cached toolchain, dependencies,
+  application archive and matching template hash. For the developer images,
+  supplemented the extracted tree with `build_image.sh`, `build_uefi_image.sh`,
+  `tools/make_fat_image.py` and `tools/make_fat32_image.py` from the checkout.
+  Both 128 MiB images passed QEMU snapshot boot, write, read and `fscheck /`.
+  Their hashes were unchanged after the test. `opt-pvh.log` also checks
+  the direct PVH entry, demand fault, VGA text, shell and scheduler counters.
+
+| Developer image under `target/p071/opt/rebuild/` | SHA-256 |
+|---|---|
+| `voryael-v0.7.1-pulsar-x86_64-bios.img` | `3951283fceb42b6f601f6eae4368a2612a65235b0bbe321e3f8f8bcaf5b02518` |
+| `voryael-v0.7.1-pulsar-x86_64-uefi.img` | `0c0e8010328e086422a03a591d8e5a50e42ab64babb11d1da9d4093cafb665d6` |
+
+- [DONE] `opt-condensed-tests.log`: 33 release-mode storage and ext4 cases,
+  including all 16 journal tests. The multi-group case covers the 2 TiB
+  bound and a 2,000,001 MiB volume with a short final backup group,
+  stale table/bitmap bytes, the first allocation after lazy formatting,
+  interruption, replay and independent `e2fsck -fn`. `opt-host-io.log`
+  checks sparse partition extraction against full-byte hashing.
+- [DONE] `opt-191.log` and `opt-2097153.log`: 191 MiB and 2 TiB + 1 MiB
+  refused with zero QEMU target writes. `opt-corrupt.log` verifies refusal
+  of an altered ESP with unchanged target hash. `opt-screens.log` records
+  cancellation during a full 64 GB scan with no writes. `opt-fresh-guards.log`
+  covers a nonzero backup area, cancellation in copy, policy and serial
+  mismatch, and successful same-policy retry. An unrelated marker in free
+  space outside the checked areas remained in place. This demonstrates why
+  `FRESH` requires an independently known blank target.
+- [DONE] `opt-guards.log`: named USB preference save/load, read-only
+  refusal, missing entropy, nonblank media and an unchanged second disk.
+  An incomplete copy denied login. An explicit retry and interrupted
+  enrollment recovered. Prepared and torn enrollment records recovered to
+  login; unbound records were refused. A changed policy, a changed profile
+  plan or new data in the full scan range each prevented retry without
+  further disk changes.
+- [DONE] `opt-iofault.log`: QEMU `blkdebug` injected I/O errors at LBA
+  124,704,784 on two new 64 GB NVMe files. A failed preflight read resulted
+  in zero writes. Failure of the second 8 KiB write of a pair left the first
+  8 KiB matching the source and the failed range blank. The driver took
+  the namespace offline. Setup stopped with a retry record and no first-run locator.
+  After a restart and explicit confirmation the same ISO completed the copy.
+  The affected 64 KiB window matched the template and both filesystems passed.
+- [DONE] `opt-spanish.log`: safe graphics at 800×600, Spanish high contrast
+  and large text. Lowercase confirmation made no writes. Cancelling during
+  readback kept the receipt and left the first-run locator blank.
+  `opt-visual-diagnostics.log` and `opt/diag/` cover the read-only menu
+  and GPT inspection on a blank image. `opt-usb.log` covers two cold boots
+  with the Live xHCI persistence entry and an independently read file.
+- [DONE] `opt-visual-720.log` and `opt/visual/` cover the progress screens
+  and service log at 1280×720. `opt-live.log` and `opt-try.log` cover
+  SeaBIOS and OVMF, volatile storage, cold starts, audits and unchanged
+  installed media in Try.
+- [DONE] The four dual-account installations below booted from the target
+  alone. Each passed enrollment, authentication, session locking, wrong
+  password and cross-account denial, logout, SDK sample, Code save, Browser,
+  offline ext4 inspection and an ESP `system.bin` match against the ISO.
+  The OVMF case also authenticated using the installed safe graphics entry
+  and read the saved file. The firmware used a private variables file.
+  These are functional tests with a separate timing protocol.
+
+| Log in `target/p071/` | Firmware and transport | Disk | Check | Profile MiB, first + second |
+|---|---|---:|---|---:|
+| `opt-ata.log` | SeaBIOS ATA LBA48 | 256 GB | `FRESH` | 121,990 + 121,990 |
+| `opt-ahci.log` | SeaBIOS ICH9 AHCI | 512 GB | `FRESH` | 244,061 + 244,060 |
+| `opt-nvme.log` | OVMF NVMe | 2 TB | `FRESH` | 1,843,188 + 64,000 (manual) |
+| `opt-nvme-full.log` | SeaBIOS NVMe | 256 MiB | `ERASE` | 48 + 48 |
+
+- [DONE] `opt-max-ata.log`: at exactly **2 TiB**, a nonzero final byte
+  prevented installation with no target writes. A separate blank run
+  passed GPT checks, disk-only boot, enrollment, login, write, logout,
+  login, readback and independent verification of the private volume.
+  `opt-functional-proof.log` verifies the ready account hashes, UUIDs,
+  profile geometry, installed kernels, cleared retry records and final
+  GPT positions for this and all four two-account runs.
+  `opt-limit-nvme.log` covers a separate single-account NVMe installation
+  at 2 TiB through the pending first-run state. Each transport read
+  428,295,680 bytes and wrote 131,552,256, with 56 successful barriers.
+- [DONE] `opt-interop.log` and `opt/interop/`: enrolled a copy of the
+  2 TB NVMe install and wrote a private file. A separate Linux guest
+  read and wrote the exported profile and replayed a separate dirty
+  journal fixture. A native boot with the returned profile read both
+  files, wrote a third and passed `fscheck /`. `e2fsck -fn` and `debugfs`
+  verified the closed volume and final contents. The guest used private
+  images only. `opt-legacy-readback.log` also checks the previous geometry
+  against all nine original profiles.
+- [DONE] `opt-geometry.log` checks the metadata fit for every whole-MiB
+  profile size from 16 to 2,096,976 MiB by calculation. `opt-sparse-host-edges.log`
+  checks 36 combinations of sparse extent boundaries, fallback reads and
+  full hashing, plus four invalid ranges. `opt-profile-doc-tests.log`
+  checks both policies and the media digest in `/var/install.log`.
+- [UNTESTED] Physical drives, firmware, unexpected removal or power loss
+  on hardware, fully populated multi-terabyte volumes and full-size update
+  staging. The updater still fingerprints every logical byte of both
+  profiles. See [memory and namespace limits](#journal-cache-and-recovery).
+
+### Installer performance
+
+The comparison uses two **local v0.7.1 development installers** on the
+same host. `target/p071/opt/` holds `before-installer.iso`, `before-live.iso`,
+the 591-file source inventory (`before-tree.sha256` and `before/`), the
+optimized pair's extracted inputs (`pair/`) and the per-run evidence.
+`opt-cross-reference.log` matches the project files from each ISO to its
+respective sources. The original and current `system.bin` have 20,878,360
+and 20,883,984 bytes respectively. Each installer deployed its own bound
+192 MiB template. Both used the same single-account plan.
+
+**Method.** `tools/bench_installer.py` boots the real ISO under SeaBIOS,
+QEMU 11.2.0/KVM, `-cpu host`, four vCPUs and 2 GiB RAM. Each target is a
+new sparse raw file on the same Btrfs filesystem with `cache=writeback`.
+The main comparison uses one NVMe namespace. The host CPU is an Intel
+Core i7-12700H. GB and TB are
+decimal; MiB and GiB are binary. The host monotonic timer runs from Enter
+after typing the confirmation word to the serial `Installation complete`
+event. It includes media validation, preflight, copy, verification, ext4
+and publication. Boot, interactive choices, first-run setup, screenshots
+and independent checks are outside that interval. Phase boundaries are
+sampled every ~15 ms; a transfer near a boundary may fall into the adjacent
+phase. Medians of individual phases need not sum to the median total.
+
+Relative to `target/p071/`, `opt/measurements.csv` lists **54 completed timed installations** with
+paths to the raw observations: 42 on NVMe and 12 on ICH9 AHCI, three per
+configuration. Two initial NVMe runs overlapped a separate guard test
+(`opt-fresh-guards.log`). We excluded both by confirmation timestamp:
+64 GB at 1.9762 s and 256 GB at 2.1898 s. The replacements in `opt/isolated/`
+took 1.9582 and 2.0376 s respectively. The replacements and AHCI runs
+used the same exclusive `opt/bench.lock` as the main benchmark.
+Use `opt/controlled.json` and `opt/trials.csv` for NVMe results. The
+earlier `opt/summary.json` includes the two excluded observations.
+`opt-controlled.log` records the selection. `opt-collect.log` checks the
+ISO, QEMU arguments, phase totals, I/O counts and filesystem results.
+`opt-recheck-gpt.log` independently verifies the protective MBR, both
+GPT header and table CRCs, all six partitions and first-run publication on
+the 54 accepted disks, both excluded disks and the 2 TiB NVMe boundary case.
+
+**Bottlenecks before changes.** At 1 GiB the median first scan took 2.617 s,
+copy 5.171 s, verification 8.723 s and profile preparation 2.442 s.
+At 8 GiB these were 20.699, 5.102, 8.612 and 20.717 s. The repeated scan
+of the private partition explains most of the second capacity-dependent
+delay. The 1 GiB copy and verification phases recorded about 215,000
+writes and 394,000 reads, respectively. Single-sector operations dominated
+these two phases. There was no compressed payload to extract and no
+whole-device zero pass. The original 50 GiB limit was enforced **before
+installation**: `opt/before-large/` records refusal and zero QEMU target
+writes at all five requested capacities. An elapsed time or speedup at
+those capacities for that build is unavailable.
+
+**Comparable sizes.** Median seconds over three runs per cell. The
+`ERASE` column retains the original full-disk blank check. The `FRESH`
+column includes the saving from checking only installation areas. Percentage
+reductions use the recorded medians and the original installer as denominator.
+
+| Disk | Original `ERASE` | New `ERASE` | Reduction | New `FRESH` | Reduction |
+|---|---:|---:|---:|---:|---:|
+| 192 MiB | 15.7714 | 1.9758 | 87.47% | 1.9723 | 87.49% |
+| 1 GiB | 19.8483 | 4.2976 | 78.35% | 1.9623 | 90.11% |
+| 8 GiB | 55.9716 | 24.3992 | 56.41% | 1.9904 | 96.44% |
+
+At 8 GiB with the full check, the first scan itself increased from 20.699
+to 22.963 s. Copy fell from 5.102 to 0.354 s, verification from 8.612 to
+0.431 s and profile preparation from 20.717 to 0.081 s. With `FRESH`,
+the initial target check took 0.554 s. At the 192 MiB minimum both policies
+cover the same bytes. Sub-interval differences there are within timing noise.
+
+| 8 GiB target, QMP medians | Read bytes | Written bytes | Reads | Writes |
+|---|---:|---:|---:|---:|
+| Original `ERASE` | 17,218,140,160 | 122,570,752 | 2,471,101 | 239,396 |
+| New `ERASE` | 8,775,939,584 | 110,572,544 | 1,071,463 | 14,049 |
+| New `FRESH` | 389,498,368 | 110,572,544 | 47,728 | 14,049 |
+
+The 8 GiB case required 94.13% fewer writes by count in either mode.
+Guest and QMP byte counts match for the optimized tests. QMP's NVMe
+backend reports zero flush operations; the separate kernel trace counted
+56 successful device barriers per completed single-account run. These
+counts cannot establish physical drive write-cache behavior.
+
+**Large targets, NVMe.** All rows use `FRESH` on known new blank images.
+This explicit choice omits unused profile space and can miss data there.
+The full `ERASE` scan still depends on capacity. Times are in seconds;
+the range is the minimum and maximum of three runs. Preflight measures
+the installation-area check. Profile includes creation and verification
+of the private ext4 volume. Byte counts cover the complete timed interval.
+
+| Disk | Median s | Range s | Preflight s | Profile s | Read bytes | Written bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| 64 GB | 1.9895 | 1.9582–2.0331 | 0.5661 | 0.0807 | 390,153,728 | 110,978,048 |
+| 256 GB | 2.0067 | 1.9881–2.0376 | 0.5527 | 0.0958 | 392,340,992 | 112,403,456 |
+| 512 GB | 2.0488 | 2.0208–2.0497 | 0.5816 | 0.1111 | 396,727,808 | 114,996,224 |
+| 1 TB | 2.0943 | 2.0661–2.1098 | 0.5968 | 0.1564 | 407,078,400 | 119,682,048 |
+| 2 TB | 2.1784 | 2.1543–2.2192 | 0.5979 | 0.2169 | 424,515,072 | 128,709,632 |
+
+With the same payload, a 31.25× increase in capacity added **0.1889 s
+(9.49%)** to the median. Combined reads and writes increased from 477.917
+to 527.596 MiB (10.40%) and from 61,924 to 68,283 operations. The largest
+change in a phase median was profile preparation (+0.1362 s). Copy stayed
+between 0.3406 and 0.3545 s and verification between 0.4294 and 0.4299 s.
+The sampling interval limits the precision of small phase differences.
+These runs hold the installed system constant; they do not measure scaling
+with different payload sizes or the cost of a full scan on a 2 TB target.
+
+**Effect of available bandwidth.** A separate ICH9 AHCI experiment kept
+the host, cache, RAM, CPU, ISO and `FRESH` policy fixed. `opt/rates.py`
+appended `throttling.bps-total=50331648` or `251658240` to the QEMU
+`-drive` argument returned by `bench_installer.device_args(disk, "sata")`.
+The limit covers reads and writes together. Each of three rounds ran
+64 GB and 2 TB at 48 MiB/s, then both at 240 MiB/s, on new files.
+
+| Disk | QEMU cap | Median s | Range s | Read + write MiB / elapsed s |
+|---|---:|---:|---:|---:|
+| 64 GB | 48 MiB/s | 10.3722 | 10.3610–10.3901 | 46.08 |
+| 2 TB | 48 MiB/s | 11.4128 | 11.4030–11.4186 | 46.23 |
+| 64 GB | 240 MiB/s | 6.7409 | 6.3976–7.0320 | 70.90 |
+| 2 TB | 240 MiB/s | 7.0160 | 6.9637–7.4843 | 75.20 |
+
+The same bytes moved as on NVMe. At 2 TB, raising the cap saved 4.3968 s
+(38.53% of the lower-cap time). Increasing capacity from 64 GB to 2 TB
+added 1.041 s at the lower cap and
+0.275 s at the higher one. The higher cap was well above the achieved rate.
+The single-command AHCI path moves at most 4 KiB per command; the 2 TB
+trial issued 103,775 reads and 31,854 writes. All 12 trials recorded 56
+flushes in both QMP and the guest (`opt-rate-calc.log`). These caps do
+not reproduce seek time, flash behavior, firmware or physical cache latency.
+The experiment measures storage sensitivity in QEMU. HDD, SATA SSD and NVMe
+hardware timings remain [UNTESTED].
+
+**Responsiveness.** Setup polls input separately from progress redraws.
+The guest measures the longest interval between polling opportunities,
+including the gaps at the start and end of deployment. Across the 15
+large-disk NVMe runs the per-run maxima ranged from 48 to 66 ms. The
+largest was 67 ms across all 33 optimized NVMe runs and 108 ms across
+the 12 AHCI runs. Two separate ATA tests recorded 308 ms in the one-CPU
+visual check and 324 ms at exactly 2 TiB (`opt/visual/serial-1280x720.txt`,
+`opt/max-ata/installer.log`). These are guest clock observations. Device
+waits and rendering can delay input; there is no hard latency bound.
+The [rendered progress screens](visual-overhaul-progress.md#voryael-v071--pulsar-installer-progress)
+show a time estimate for the current step once there is measurable progress.
+Cancellation is available through readback and disabled for provisioning
+and publication.
+
+**Memory.** Two separate `FRESH` installations used 1 GiB RAM and the
+same four virtual CPUs. The QEMU monitor sampled the value returned by
+`allocator::used()` in the unmodified installer ELF, at roughly 5 ms
+intervals (`opt-heap-used.log`, `opt-heap.log`, `opt/heap/*/heap.csv`).
+At confirmation the counter was 6,505,344 bytes on both targets. The
+largest samples were 6,996,136 bytes on 64 GB (363 samples) and 9,021,984
+bytes on 2 TB (419 samples). Both copy phases held steady at 6,606,352
+bytes. These are observations of occupied heap space. They can miss brief
+peaks and exclude fixed reservations such as the 128 MiB installer heap,
+the separate 192 MiB Limine module, page tables and DMA pages. Neither run
+contributes to the timing medians.
+
+**What changed.** The installer hashes immutable 2 MiB slices in order.
+On non-ATA routes a second worker can locate the two boot selectors
+concurrently. The worker count in the log counts distinct CPUs used over
+all slices. A single CPU performs both operations when needed. The
+deployer keeps two small GPT buffers, boot-sector patches and one 64 KiB
+transfer window. It batches nonzero runs, respects gaps, flushes before
+readback and checks the relocated payload. One checked plan per profile
+replaces the duplicate scan. The system log now shares the system-root
+mount with account staging. The root still gets its own bounded blank check
+and cold readback. The journal and final locator keep ordered barriers.
+
+Group zero contains the journal and initial inodes. The last group always
+has a block bitmap. Other eligible groups use `INODE_UNINIT` and
+`BLOCK_UNINIT` with checksummed descriptors. First allocation builds the
+necessary maps and updates counts, checksums and flags in the JBD2
+transaction. Recovery reads the live descriptors, checks exact metadata
+positions and prevents replay from hiding a materialized map. Sparse
+backups remain real writes. `opt-independent-profile.log` checked the final
+GPT LBA, both Limine selectors, FAT32 integrity, `system.bin` and descriptor
+flags on one installation of each requested size. At 2 TB the active
+profile had 14,900 groups, of which 14,897 retained both lazy flags after
+creation. Larger targets therefore still have a measurable metadata cost.
+
+**Reproduction.** Run each command separately from the tree root. Use
+new output directories on a sparse-file filesystem, KVM and the host
+test dependencies under [Reproduction](#reproduction). Every completed
+trial checks both GPT offsets, the cleared retry sector, the pending
+locator, the account hash and UUIDs, both ext4 filesystems with
+`e2fsck -fn`, `/profile` ownership and mode, and the blank 16 MiB reserve.
+`result.json` includes the ISO digest, configuration, QMP counters, timing
+and guest telemetry. Log and screenshot files remain beside it.
+
+```sh
+iso=voryael-v0.7.1-pulsar-x86_64-installer.iso
+old=voryael-v0.7.1-pulsar-x86_64-installer-6da82060fc7d8aca.iso
+python3 tools/bench_installer.py "$old" target/bench/refused --mode refused
+python3 tools/bench_installer.py "$old" target/bench/baseline --mode erase --mib 192 1024 8192 --repeat 3
+python3 tools/bench_installer.py "$iso" target/bench/full --mode erase --mib 192 1024 8192 --repeat 3
+python3 tools/bench_installer.py "$iso" target/bench/small --mode fresh --mib 192 1024 8192 --repeat 3
+python3 tools/bench_installer.py "$iso" target/bench/large --mode fresh --repeat 3
+python3 tools/test_installer_media.py "$iso" --fresh-guards --work target/bench/guards
+python3 tools/test_installer_media.py "$iso" --kvm --work target/bench/retry
+python3 tools/test_installer.py "$iso" --kvm --fresh --nvme --uefi --gb 2000 --manual 64000 --safe-graphics --apps
+```
+
+### Preserved migration baseline
+
+The following `final-*` results refer to the previous v0.7.1 development
+pair. Both directories retain these bytes under suffixed filenames:
+
+| Previous file | Bytes | SHA-256 |
+|---|---:|---|
+| `voryael-v0.7.1-pulsar-x86_64-installer-6da82060fc7d8aca.iso` | 268435456 | `6da82060fc7d8acac057498416fedd0e844df608c57985a6e496bda33f480eee` |
+| `voryael-v0.7.1-pulsar-x86_64-live-d761e2bf0681f8aa.iso` | 134217728 | `d761e2bf0681f8aa56cf69c815513a5e7d5fe6dba9b812ca6539682293b5d6ce` |
+
+`target/p071/` is the local evidence directory. `final-checksums.log` records
+both manifest checks (manifest SHA-256
+`2780bb40a6d76fed5d5cd37484777857e51f5a6e3314276122cf113268d06516`),
+the alias comparisons and preservation of the first development pair as
+`*-installer-bcd53ddac603ea91.iso` and `*-live-12ef87db4a636098.iso` in
+both directories. `final-history.log` covers 49 pre-change hashes including
+the original test disk and preserved rolling aliases. `final-inspect.log`
+verified GPT, FAT32, the embedded payload binding, source files against
+the working tree and the checksums of 261 crates. `final-audit.log`
+compared all 755 entries of both source archives, inspected all three
+kernel symbol tables and binaries, and checked blank profile and system
+slots. The three distribution kernels have no retired driver, converter,
+probe-only mount selection or old account fallback. `ext4-probe` is
+compiled separately for the ATA and NVMe interoperability tests.
+
+`final-validation.log`, `final-payload-verify.log` and `final-scan2.log`
+cover the locked dependency trees, complete raw ISOs, source ZIP entries,
+development disks, selected installed disks and both converted layouts.
+The old superblock signature includes the format version. The four-byte
+creator ID in the standalone ACPI test fixture shares its prefix and is
+unrelated to storage. The three kernel ELFs have distinct build IDs and
+no writable executable load segment. `final-archives2.log` repeats the
+manifest, alias and historical checks after the guest tests.
+`final-recheck-sha.log` and `final-iso-sources.log` confirm both destinations
+and compare the 493 project files, 261 locked crates and dependency inventory
+directly from both ISOs with the final workspace.
+`final-file-inventory.log` and `final-package-check.log` match the
+extracted kernels, template and source ZIPs to the media and compare the
+Browser, home page and notices with the ESP. `final-crate-scan.log`
+found no retired driver identifiers in 9,960 files from the 261 locked
+crates, 1,337 entries in `notices.zip` or 130 entries in `accounts.zip`.
+
+| Extracted artifact | SHA-256 |
+|---|---|
+| `final/paired/disk.img` | `41128123cc27fd151dbe72ee02b555fbbc49bb2d4b8a0e7c5d7a7b2dec88d1fe` |
+| `final/paired/kernel.bin` (installer) | `4519a0005137e0d2718d7e06602200e1ddc4409b4953fca1568585fbf94d906d` |
+| `final/paired/system.bin` (installed) | `8f123ba3deab242d7d909bab4c27f372cdaedc01e5eb99c15aed028a85390cec` |
+| `final/paired/live.bin` | `68b9067128992db1926e62ff7817e456a377e87270f90545bdf451672a04f579` |
+
+The two 128 MiB developer images in the project root have a different
+layout from an installed disk. `final-disk-hashes.log` verifies the short
+aliases, the marker against the profile UUID and read-only `e2fsck`:
+
+| Developer disk | SHA-256 |
+|---|---|
+| `voryael-v0.7.1-pulsar-x86_64-bios.img` | `eb69a064f4848ac93223e35170e269c455e9d22445087342bdd6957721cc212a` |
+| `voryael-v0.7.1-pulsar-x86_64-uefi.img` | `72c6537afba5a19d1a199ef836ad8cec4a3b776cb5dc5c0a57fb55eca4f9fb7e` |
+
+### Migration verification before installer optimization
+
+- [DONE] `final-build.log`, `final-check.log`, `final-tests.log`,
+  `final-fat.log`, `final-userland.log`, `final-build-script.log` and
+  `final-meta.log`: locked workspace build and all-target check, **169
+  tests passed, zero failed**; the one ignored FAT recovery case passed
+  separately. The hosted check now uses the host allocator, panic handler
+  and memory shims. `final-offline.log` and `final-none.log` cover offline
+  `x86_64-unknown-none` builds from the ISO source archive for `installer-media`,
+  `installed-system`, `native-run` and `ext4-probe` with cached dependencies,
+  matching sysroot and the installed app archive. The booted Limine images
+  use the project's normal host-target static library link.
+- [DONE] `final-journal.log`: 16 optimized cases including 23 injected
+  failures, 144 sector cuts, 80 mixed-sector replacement cuts, ring wrap,
+  allocation exhaustion, serialized concurrent writers, and multi-group
+  volumes. `final-tests.log`: link confinement, permission changes,
+  stale handles, failed cold check, copy exhaustion, cross-directory
+  rename, short sparse copies, interrupted publication and a sparse
+  copy with 8.5 MiB of contiguous data plus
+  ten separated writes beyond 8 GiB. `storage-bench.log` records a
+  regular-file sample: 32 × 4 KiB creates at 30.99 ops/s and reads at
+  84.17 MiB/s. It does not measure physical device throughput.
+- [DONE] `final-firmware.log`, `final-live-desktop.log`, `final-menu2.log`,
+  `final-usb.log`, `final-fallback.log`: BIOS and OVMF Live, RAM, Explorer editing and copy,
+  link and permission checks, unknown disk protection. Selected persistence
+  in the actual Live menu, verified USB data on a second cold boot and
+  independently through `debugfs`. Duplicate, damaged, protected and
+  conflicting selections stayed in RAM with identical disk hashes.
+  Unplug and replacement denied cached reads, sync and writes. Choosing
+  USB without a device displayed `RAM (temporary)` in Settings. Captures:
+  `final/{usb-menu,fallback,live-bios,live-ovmf}/`. `final-text.log` and
+  `final/text/recovery.png` cover the shipped text recovery entry, RAM
+  files, sync and a zero-error audit. This entry does not mount a stopped
+  installed system for repairs; use [offline repair](#offline-repair).
+- [DONE] `final-usb-browser2.log`: a second boot through the Live USB
+  persistence entry restored 1280×800 and reopened a saved bookmark.
+  Independent reads of the USB image verified the downloaded HTML bytes
+  and the bookmark and history in `BrowserData/browser.sqlite`. With the
+  same disk attached, the default Live entry used a fresh RAM profile,
+  could not see the USB test file and left the disk SHA-256 unchanged.
+- [DONE] `final-try.log`: BIOS and OVMF Try sessions with an installed
+  test disk attached, then diskless cold boots. Data disappeared as
+  expected and attached image hashes stayed unchanged. Always give OVMF
+  a private writable variable store. A previous run with only firmware code
+  caused OVMF to create `NvVars` on the test ESP, changing eight sectors.
+- [DONE] The four installs below used the final installer ISO in QEMU/KVM.
+  Each passed disk-only first boot, both accounts, invalid credential
+  rejection, the SDK sample, Code, Browser, lock, logout, private file
+  isolation and offline profile checks. `system.bin` matched the template
+  at each ESP offset. The NVMe run also passed safe graphics.
+  Timings cover confirmation through installation, with other tests
+  running on the host. They are individual observations.
+
+  | Log | Firmware and target | Profiles (MiB) | ESP byte offset | Seconds |
+  |---|---|---:|---:|---:|
+  | `final-bios.log` | SeaBIOS, 192 MiB ATA | 16 / 16 | 35,651,584 | 211.791 |
+  | `final-bios224.log` | SeaBIOS, 224 MiB ATA | 32 / 32 | 69,206,016 | 216.152 |
+  | `final-ahci.log` | SeaBIOS, 192 MiB ICH9 AHCI | 16 / 16 | 35,651,584 | 91.167 |
+  | `final-nvme.log` | OVMF, 256 MiB NVMe | 64 / 32 manual | 102,760,448 | 53.647 |
+
+- [DONE] `final-guards.log`, `final-corrupt.log` and `final-refuse.log`:
+  no writes to rejected targets at 191 and 51,201 MiB, nonblank media or
+  unrelated disks. Tested missing entropy, corrupt payload, cancellation,
+  interrupted copy and same-media retry, changed layout, interrupted
+  enrollment, torn publication and unbound records. `final-bios.log` also
+  covers refusal of a substituted root UUID, detection of inconsistent
+  free-block counts and repair to a separate file. `final-display.log`
+  and `final-recovered.log` cover booting snapshots of the original and
+  repaired installations, the private file, link permissions and both
+  integrity checks. See the [rendered desktop results](visual-overhaul-progress.md).
+- [DONE] `final-development.log`, `final-hardware.log`, `final-storage.log`:
+  developer BIOS/UEFI snapshots, xHCI and NVMe selection, storage timeout,
+  USB optical boot, PIIX3 PIO, FAT32 read/write and recovery, NTFS and
+  external ext4 reads, malformed and dirty media rejection. The desktop
+  retained files and resolution across boots. `final-servo.log` covers
+  guest HTTP, DOM input, tabs, downloads, opening HTML from Explorer,
+  persisted history, bookmark and a diskless session. One supplemental
+  UEFI developer snapshot timed out before kernel entry (`final-dev-disk.log`).
+  Both `final-dev-uefi.log` (TCG) and `final-dev-uefi-kvm.log` passed
+  with longer deadlines, including all three external mounts, boot count,
+  profile audit and unchanged source.
+- [DONE] `final-bios224.log`: a separate Linux VM read and wrote the 32 MiB
+  owner profile from the 224 MiB install, replayed a wrapped native JBD2
+  transaction on a second volume and unmounted cleanly. `final-ata.log`
+  and `final-nvme-return.log` tested private copies of Linux's output:
+  Voryael read the Linux file, wrote its own, remounted after forced
+  shutdown, checked and detached. `e2fsck`, contents, UID/GID and mode
+  checks passed on both buses.
+- [DONE] `final-large-gui.log`: Explorer on a disposable installed ATA
+  disk copied an 8,589,943,519-byte sparse file both within the folder
+  and into a subdirectory. `debugfs` and direct block reads after logout
+  confirmed mode `0600`, UID/GID `1000:1000`, 192 allocated 4 KiB blocks
+  per file, matching payloads and unallocated trailing holes.
+- [DONE] `final-cut-gui.log`: stopped the VM during Explorer's next copy
+  while the profile journal start was 32. Rebooted one copy through the
+  installed kernel and ran `tools/repair_ext4.py` independently on the
+  interrupted image to create another. Both recovered the original file,
+  the two earlier copies and exactly 128 KiB of the next copy in a private
+  `.copy-4-0.part`. The requested destination was absent. The native audits
+  and offline `e2fsck` passed. The stopped image's SHA-256 remained
+  `98aa464c768ed8141c384331ff99b4d2746ad791c913fec6bf2fa1fd49bf0c85`.
+  This exercise stopped the guest during writeback; it did not interrupt
+  power to the host storage.
+- [DONE] `final-apps.log`, `final-smp.log`: installed CPL3 applications,
+  streams, signed packages, private documents, runtimes, budgets and reboot
+  isolation. The four-CPU test ran 39 distinct launches, retained 449,303
+  free frames before and after and leaked no process leases.
+  `final-native.log`, `final-abi.log` and `final-core.log` cover native ELF,
+  the v1 ABI, asynchronous reads, IPC, memory pressure, crash recovery and
+  1, 2, 4, 8, 16 and 32 vCPUs.
+- [DONE] `final-update-converted.log` and `final-update-oobe.log`: enrolled
+  test keys on copies of a converted installation and the new 192 MiB
+  ATA install. Both passed HTTPS validation, truncated download rejection,
+  offline staging, approval in Settings, key rotation, interrupted package
+  writes, failed boot isolation and authorized rollback. Both signed sets
+  were independently read from ext4; the former payload sectors stayed
+  empty. The private file and replay floor survived rollback. These tests
+  enrolled fresh keys after conversion; existing trust state cannot yet
+  be migrated.
+- [UNTESTED] Physical disks, USB bridges, firmware and controller power
+  loss. No physical target was selected. Persistent snapshots, arbitrary
+  foreign ext4 writes and a general-purpose partition editor remain outside
+  the implementation. See [remaining production gates](#remaining-production-gates).
+
+### Historical media through v0.7.0
+
+The following build records through the source review are historical.
+Old build flags, test paths and hashes apply only to those checkpoints.
+Use [current reproduction](#reproduction) for this tree.
 
 [DONE] **Voryael v0.7.0 — Pulsar**, local kernel checkpoint `p11-pool`.
 Both images were built and independently checked against
@@ -1065,7 +2409,7 @@ the earlier migrated disk, not a second update trial on this ISO.
 | E — consumers | [PARTIAL] | Code, Browser, login/lock/logout, separate accounts and signed system/package updates exercised. Signed package sets are on ext4. Bundled tools and the boot modules are still kernel/ESP payloads; a general persistent system log is outstanding. |
 | F — installation | [PARTIAL] | Independent UUID-bound root and per-account `/`. QEMU ATA, NVMe and ICH9 AHCI installs and disk-only boots. Blank disks only, manual private split only, no physical qualification. |
 | G — recovery/export | [PARTIAL] | Verified profile export and offline conversion to a new installed image for the stock v5 layout. Enrolled systems and nonempty package state require a separate transfer protocol. No automatic retirement or installed migration UI. |
-| H — release | [BLOCKED] | Enrolled-disk migration, broader fault qualification and retirement remain. Local development ISO only. Physical hardware unverified. |
+| H — release | [PARTIAL] | Previous driver retired from the active system. Enrolled-disk migration and broader fault qualification remain. Local development media only. |
 
 ## Source review
 
@@ -1085,7 +2429,7 @@ e2fsprogs `76b5934a82daa43cd54125c7f31c66139c49bd3c` and Limine
 `7166c8600f2aba95b4ea171f4cf4131515f8ea1e`. No Linux runtime or Linux
 filesystem code is linked. The workspace driver uses locked `bitflags` and
 `spinning_top`, local Castagnoli CRC32C and a trusted clock/owner callback.
-The host export example uses the existing `sha2`. The Limine stack request
+The isolated historical exporter uses `sha2`. The Limine stack request
 is 256 KiB after a QEMU early-boot stack fault (`qemu/fault.log`).
 
 ## Compatibility matrix
@@ -1093,9 +2437,8 @@ is 256 KiB after a QEMU early-boot stack fault (`qemu/fault.log`).
 | Media | Access | Contract |
 |---|---|---|
 | Selected external ext4 | Read only | Clean state, extent feature, 1/2/4 KiB blocks, at most 16,384 groups. Optional clean internal journal at inode 8. `ext4.rs::inspect` is the allowlist. |
-| Native test volumes | Exclusive read/write | 16 MiB system, 16–4,944 MiB installed profile, 32 MiB export, 4 KiB blocks, 256-byte inodes, 64-byte descriptors, 32,768 blocks/group, initialized bitmaps, nonzero UUID. CRC32C `metadata_csum`, `has_journal filetype extent 64bit sparse_super large_file` only, plus transient `needs_recovery`. |
-| Other ext4 | Refused for writes | No external journal, uninitialized groups, journal-less writes, bigalloc, inline data, encryption, casefold, verity, fast commit or arbitrary feature upgrades. Unknown or dirty external media are not repaired. |
-| v5 | Legacy installations and developer fixtures | Account export replays only a private memory snapshot; the original disk remains read-only. |
+| Native volumes | Exclusive read/write | 16 MiB system, 16–2,096,976 MiB installed profile, 16 MiB Live profile, 4 KiB blocks, 256-byte inodes, 64-byte descriptors, 32,768 blocks/group, initialized or validated lazy groups, nonzero UUID. CRC32C `metadata_csum`, `has_journal filetype extent 64bit sparse_super large_file` only, plus transient `needs_recovery`. |
+| Other ext4 | Refused for writes | No external journal, flex groups, journal-less writes, bigalloc, inline data, encryption, casefold, verity, fast commit or arbitrary feature upgrades. Unknown or dirty external media are not repaired. |
 | FAT32 / NTFS | Existing policy | FAT32 edits require its separate provisioned redo trailer. NTFS remains read-only. The ordinary ESP is managed separately. |
 
 Clean inspection additionally allows compatible `ext_attr`, `resize_inode`,
@@ -1106,7 +2449,7 @@ of its mount. A failed mount never retries with feature bits cleared.
 
 ## Journal, cache and recovery
 
-`mkfs.rs` writes initialized ext4 metadata and an internal 1,024-block JBD2
+`mkfs.rs` writes checksummed ext4 metadata and an internal 1,024-block JBD2
 journal. Its superblock is slot zero; the remaining 1,023 slots form the
 ring. It uses 64-bit tags, revoke support, checksum v3 and a UUID-bound
 checksum seed. The formatter publishes the primary superblock after a
@@ -1128,24 +2471,35 @@ payload/commit CRCs, revokes, bounds, journal mapping, immutable geometry,
 descriptor locations, bitmap checksums/counters and reserved bits. All
 installed volumes get a physical block ownership scan and namespace audit
 before checkpoint. Sparse backup superblocks and descriptor tables count
-as metadata. The ownership bitmap uses at most 1,600 KiB. Inode density is
-bounded at 8,192 inodes per filesystem; short final groups retain room for
-metadata and data. The audit checks directory block
+as metadata. The ownership map keeps a variable-length prefix per 128 MiB
+group, typically one byte of bits per unused ordinary group, plus vector
+and allocator overhead. A densely populated 2 TiB volume could require
+64 MiB of bits. Through 512 groups the native formatter uses at most 8,192
+inodes; above that it uses 16 per group, up to 262,144. The inode count
+does not increase the namespace audit limits. The audit checks directory block
 checksums, dot entries, names, duplicates, types, allocation and link counts.
 Limits: 1 MiB per directory, 8,192 entries per directory, 32,768 entries
-in total. A published log without a complete first commit fails closed.
+in total including `.` and `..`. Exceeding those bounds can prevent a
+successful audit or recovery even with free inodes and blocks. A published
+log without a complete first commit fails closed.
 Incomplete trailing records are ignored after a complete transaction.
 A torn primary requires a verified committed replacement or a demonstrable
 split between the recovery bit and its CRC on a clean log. Arbitrary CRC
 damage is not restamped. Failed writes/barriers retire the writer.
 
 The account adapter uses the authenticated UID/GID, checks search access on
-each ancestor and refuses special files, foreign owners, symlinks, multiply
-linked regular files and unsupported inode flags. Grants track a path,
+each ancestor and refuses special files, foreign owners and unsupported
+inode flags. Private profiles accept regular-file hard links and relative
+symlinks with at most 12 traversals, no `..` and no absolute targets.
+System storage, Browser database access and preference brokers reject aliases.
+Grants track a path,
 inode and generation; moves revoke subtree grants. The bounded 128-entry
 grant cache may evict older handles. Account whole-file reads are limited
 to 8 MiB; atomic create/replace requires a contiguous run of at most 2 MiB.
-Core streaming writes use 256 KiB chunks, not a single unlimited transaction.
+Account positional writes are limited to 256 KiB. Explorer streams large
+copies in 128 KiB chunks and skips holes. The final exclusive rename
+publishes the name after flush. Check private `.copy-*.part` files after
+a crash. The desktop serializes operations and can pause during a large file.
 Browser retains its 16 handles, 256 KiB file and 64 KiB request limits.
 
 ## Installer and recovery guide
@@ -1153,16 +2507,25 @@ Browser retains its 16 handles, 256 KiB file and 64 KiB request limits.
 Use **Install Voryael**, select language, keyboard and region, then review
 the automatic Ethernet lease, [try Wi-Fi](wifi.md#setup-and-desktop) or
 continue offline. Choose **Select disk** or Enter. Use a **blank disposable
-QEMU disk from 192 MiB through 50 GiB**, 512-byte sectors: primary ATA,
+QEMU disk from 192 MiB through 2 TiB**, 512-byte sectors: primary ATA,
 one NVMe controller with namespace 1, or Intel ICH9 AHCI port 0. Keep
 the PCI address stable. Review shows model, route, serial, capacity,
 split and settings. Enter initially goes back in the confirmation dialog.
-Type `ERASE` then Enter to authorize the selected plan. Setup checks the
-embedded payload digest, every target sector, drive identity and flush
-support before writing. It rebuilds
-both GPTs for the actual sector count, verifies the relocated payload and
-checks each active profile again before formatting. Cancel is available
-during disk scanning, copy and verification, not provisioning. The BIOS
+Type one confirmation word and press Enter:
+
+- `ERASE` reads every sector and refuses existing data. The full check
+  still scales with capacity. Neither option performs a secure erase.
+- `FRESH` is **only for a disk known to be new and blank**. It checks the
+  boot and receipt areas, both GPTs, the ESP, system and tail, plus the
+  first 16 MiB and last MiB of each profile, the group-one allocation area,
+  sparse-super backups and the final block bitmap. Other data may be
+  missed and lost. Never use this to reuse a disk of unknown origin.
+
+Setup checks the embedded payload digest, drive identity, entropy and flush
+support before writing. It rebuilds both GPTs for the actual sector count,
+verifies the relocated payload after a flush and confines profile creation
+to the previously checked ranges. Cancel is available through verification.
+Provisioning and publication finish in order with cancellation disabled. The BIOS
 and boot/update metadata stay fixed. Two profile
 slots precede a 141 MiB FAT32 ESP and 16 MiB ext4 system root. Limine
 loads the installed kernel from the ESP.
@@ -1177,6 +2540,12 @@ loads the installed kernel from the ESP.
 | 16 GiB | 16,208 MiB | 8,112 MiB each |
 | 50 GB (decimal) | 47,507 MiB | 23,762 + 23,761 MiB |
 | 50 GiB | 51,024 MiB | 25,520 MiB each |
+| 64 GB (decimal) | 60,859 MiB | 30,438 + 30,437 MiB |
+| 256 GB (decimal) | 243,964 MiB | 121,990 MiB each |
+| 512 GB (decimal) | 488,105 MiB | 244,061 + 244,060 MiB |
+| 1 TB (decimal) | 953,498 MiB | 476,757 MiB each |
+| 2 TB (decimal) | 1,907,172 MiB | 953,594 MiB each |
+| 2 TiB | 2,096,976 MiB | 1,048,496 MiB each |
 
 These are partition sizes before filesystem and journal overhead. A single
 account leaves the second 16 MiB slot blank. In automatic mode two users share additional
@@ -1186,9 +2555,11 @@ count and assigns the remainder to the first. No in-place expansion,
 partition deletion, reuse of existing ESPs or dual-boot installation.
 
 If interrupted during copy or verification, preserve the disk. Retry with
-the **same ISO, device identity and layout** and confirm again. `VCOPY001`
-at LBA 4032 permits only an exact partial template or zeroes, including
-the expanded gaps. This authority ends before formatting. If provisioning
+the **same ISO, device identity, layout and confirmation word**. `VCOPY001`
+at LBA 4032 requires every payload sector to match the relocated template
+or be zero and the original profile checks to pass again. It cannot
+authorize a change between `ERASE` and `FRESH`. This authority ends
+before formatting. If provisioning
 was interrupted, preserve the failed disk for inspection and install on
 a fresh blank target. **View logs** shows phases and the last error;
 on success `/var/install.log` stores a root-owned summary. Failed attempts
@@ -1240,51 +2611,98 @@ that partition image. `e2fsck -fn` does not replay a dirty journal. Test
 `e2fsck -fn` and independent content checks. Preserve rejected media for
 offline investigation.
 
-For a stopped v5 installer **regular file**, use a new destination per slot:
+### Offline repair
+
+For an enrolled, stopped **regular image file** with trusted provenance,
+keep a separate backup and enough free space for the entire image plus
+temporary partition copies. Use a private directory on a host with Linux
+OFD locks, `sfdisk`, `e2fsck` and `debugfs`:
 
 ```sh
-cargo run --locked -p voryael-fs --example export_profile -- old.img 3 alice.ext4
-cargo run --locked -p voryael-fs --example export_profile -- old.img 4 blair.ext4
-e2fsck -fn alice.ext4
-debugfs -R 'ls -l /profile' alice.ext4
+python3 tools/repair_ext4.py stopped.img recovered.img
 ```
 
-The exporter validates both GPT copies, v5 allocation and namespace,
-profile geometry and root ownership. It limits logical space including
-holes to 20 MiB, preserves paths, modes, UID/GID, sizes and bytes under
-`/profile`, and reports SHA-256 and policy exceptions. v5 has no stored
-timestamps. A fresh decoder verifies content and metadata after flush.
-Only a verified image is hard-linked to the requested new path. Interruption
-can leave a private `.profile-*.partial`; retry with a fresh destination.
-These 32 MiB exports **do not fit** a 16 MiB installed slot. They do not
-transfer passwords, ESP or package state. Retain the source; retirement
-requires a separate verified conversion and explicit confirmation.
+The host opens the source read-only and refuses existing output paths.
+It runs `e2fsck -pf` on private partition copies with matching identities,
+rechecks them read-only, verifies the complete layout and account binding
+and checks the original hash again before linking the result. Unresolved
+issues require manual review. Preserve both images. Check login and file
+contents in a snapshot before adopting a recovered copy. This does not
+repair partition tables or reconstruct missing application data.
+`repair2.log` and `post-repair.log` cover corrupt counters, an incorrect
+UUID, name collision, unchanged source and independent content readback.
+`e2fsck` 1.47.4 returned zero after declining a counter fix; the host checks
+the C-locale report for declined fixes and warnings as well as the exit code.
 
-### Offline installed copy (qualification only)
+### Offline conversion of older installations
 
-Use the **trusted six-partition `disk.img` template** produced by the private
-installer harness, never `blank.img` (already installed) or `setup.img`
-(installer media). The template provides the new boot payload. Keep both
-inputs stopped; a new regular file in a private directory is required.
+[PARTIAL] Keep the original stopped image and matching boot media. The
+one-time tool is isolated in `target/p071/previous/` (historical checkout
+at `3e60610` plus the local backup wrapper). It is absent from the current
+workspace and both ISOs. Archive that directory separately before cleaning
+`target/` if conversion is still required. From that checkout, run
+`python3 tools/backup_migrate.py SOURCE TEMPLATE NEW_BACKUP NEW_IMAGE`
+with absolute regular-file paths in a trusted private directory. Use
+`/mnt/Data/Voryael/target/p071/final/paired/disk.img` extracted from the
+verified installer as the template. The wrapper requires the [exact template
+SHA-256](#pulsar-kernel-media). It locks inputs, verifies a separate read-only
+backup and converts from the backup. It never replaces an existing output or
+retires the source.
 
-```sh
-python3 tools/migrate_ext4.py old.img target/ext4/tests/bios7/disk.img new.img
-```
+Use the **original filename and directory**. Stop the VM and update manager
+first. Enrollment can reside only in `<image>.updates/state` until the first
+update is published. The wrapper refuses a source with multiple hard links
+or an adjacent `.updates` path for any of the four image names. It cannot
+detect a directory already separated from a renamed or copied disk. If the
+history is unknown, keep the image and its update state together and stop.
+Use only `backup_migrate.py` for this procedure. The underlying historical
+converter does not check the original host directory when given a backup.
 
-The tool locks both inputs read-only, validates the source GPT, requires
-stock empty package metadata and no system update enrollment, and checks
-account names, salts, verifiers and slot ownership. The native exporter
-builds each profile at the **installed 16 MiB size** and rejects policy
-exceptions or insufficient space. An absent second slot must match the
-pristine unused v5 template byte for byte. It generates new UUIDs, retains
-the credential and keyboard records and provisions the root with the same
-Rust code as setup. It verifies all generated partition bytes, GPT,
-`e2fsck`, owner/mode, record digest and unchanged source/template SHA-256
-before non-overwriting publication. A mismatch or error leaves the originals
-in place. On refusal use standalone exports. Keep the original as rollback;
-test the new image on a separate copy before any retirement decision.
+Only stock 192 MiB images with empty package state and no system update
+enrollment qualify. The converter checks both GPTs, the profile namespace,
+credential records, UID/GID, modes, names, sizes, sparse contents and file
+hashes. The original format did not store timestamps. One or two accounts
+must fit the 16 MiB installed slots, including ext4 and journal overhead.
+Unexpected disabled-slot content, owner mismatches and capacity errors
+stop conversion. Do not clear update state to bypass a refusal. Retain
+the original system for rollback and verify authentication, files and
+applications on a snapshot of the new disk before changing systems.
+
+[DONE] `final-backup.log`: source and `final/backup.img` SHA-256
+`7b97efb1c15e3efdb6dde3b7ceb2375e428414c58df367a260c506a354eb1fd9`;
+`final/converted.img` SHA-256
+`2980fdc8a547380882e725bfa02eeb0f179ccf86a0f31e3ce064bd6f329b186e`.
+`final-migration.log`: single and dual profiles, refusal cases, interrupted
+publication, original credentials and files, root isolation, Browser and
+clean logout on the final installer template. `export.log` covers sparse
+data, capacity and damaged metadata. All inputs were disposable fixtures.
+
+[DONE] `final-sidecar-before.log` reproduced host-only update enrollment
+with an unchanged image hash. `final-sidecar-guards.log` verifies refusal
+after the fix, including an unrelated existing update directory, a dangling
+symlink, a hard-linked source, an incorrect template, package data and
+receipts. `final-guarded-interrupt.log` covers interruptions at both file
+publication steps, a destination created during conversion and an update
+directory appearing before publication. No conversion was published in
+those cases; the source and any completed backup stayed intact.
+
+`target/p071/test_backup.py` ran the isolated wrapper again for both
+layouts. `final-guarded-single.log` and `final-guarded-dual.log` cover
+disk-only QEMU snapshots, private file readback, original logins, clean
+profile and system audits, logout, and second-account isolation and Browser
+on the dual image. `final-guarded-hashes.log` confirms the new disks contain
+the expected `system.bin` and match the current ext4 layout checks. Each
+conversion assigns fresh UUIDs. Paths below are relative to `target/p071/`.
+
+| Test | Source and read-only `backup.img` SHA-256 | `converted.img` SHA-256 |
+|---|---|---|
+| `final/guarded-single/` | `4856723346d15af1ca410ff5c7d7c2b34f37d99a3d54685172b8da4f3635c06e` | `9e1db1e3384b605625a5f483b266cd93efcdde11949474325878bfde8bedd7e5` |
+| `final/guarded-dual/` | `7b97efb1c15e3efdb6dde3b7ceb2375e428414c58df367a260c506a354eb1fd9` | `dece56a0a5130198b208f8bb7d6c4ad9206d7842fd971b3ea83306aded3ceaf3` |
 
 ## Verification and performance
+
+Historical qualification evidence follows. For this build see
+[current verification](#current-verification).
 
 Evidence paths below are relative to `target/ext4/tests/`. These are local
 test artifacts, not downloads. `journal.rs` uses regular files and memory
@@ -1380,9 +2798,8 @@ anomalies, and detaching. Linux ran only as an independent test guest.
 - Resolve whole-file size and fragmentation limits for broader desktop
   workloads. Finish system log and application data placement. The
   measured full-data journal has a significant write cost.
-- Keep v5 writable paths and media outside the retirement step until its
-  prerequisites pass. Preserve the baseline installer and source disks.
-  The local development ISO is unpublished.
+- Preserve the baseline installer and source disks. These development
+  images are unpublished.
 
 Optimized local regular-file samples (`perf4.log`, 16 MiB, 32 files per
 size, actual `sync_all` barriers, host caches enabled). Each read batch
@@ -1412,26 +2829,26 @@ and pwrite calls. Use the regular-file results for matched account operations.
 
 Run from the repository root with e2fsprogs, QEMU, OVMF, mtools, Limine,
 sfdisk, dosfstools, Pillow, pycdlib and the project build prerequisites.
-Use fresh output directories. Only the v5 export and migration source is
-a pre-ext4 Pulsar fixture. The scripts never require a physical disk.
+Use fresh output directories and disposable regular files. The scripts
+never require a physical disk.
 
 ```sh
 cargo build --workspace --locked
+cargo check --workspace --locked --all-targets
 cargo test --workspace --locked
 # With a matching x86_64-unknown-none sysroot and the workspace .cargo/config.toml:
-cargo build --locked -p voryael-kernel --target x86_64-unknown-none --features installed-system,ext4-qualification
-cargo build --locked -p voryael-kernel --target x86_64-unknown-none --features installer-media,ext4-qualification
+cargo build --locked -p voryael-kernel --target x86_64-unknown-none --features installed-system
+cargo build --locked -p voryael-kernel --target x86_64-unknown-none --features installer-media
 CARGO_PROFILE_RELEASE_OPT_LEVEL=3 cargo test --release --locked -p voryael-ext4 --test journal -- --test-threads=1 --nocapture
-CARGO_PROFILE_RELEASE_OPT_LEVEL=3 cargo build --release --locked -p voryael-fs --example bench_profiles
-target/release/examples/bench_profiles v5 target/ext4/tests/new-v5.img
-target/release/examples/bench_profiles ext4 target/ext4/tests/new-ext4.img
-python3 tools/test_ext4_export.py target/pulsar/after/bios/blank.img target/ext4/tests/new-export
 out="$PWD/target/ext4/tests"
-make -C kernel image-limine "LIMINE_IMAGE=$out/probe-new.bin" 'CARGO_BUILD_FLAGS=--locked --features ext4-qualification'
-python3 tools/test_ext4.py "$out/probe-new.bin" target/pulsar/after/bios/blank.img "$out/new-export/alice.ext4" "$out/new-ata" --bus ata
-python3 tools/test_ext4.py "$out/probe-new.bin" target/pulsar/after/bios/blank.img "$out/new-export/alice.ext4" "$out/new-nvme" --bus nvme
+mkdir -p "$out"
+cargo run --locked --release -p voryael-storage --example bench_profiles -- "$out/new-ext4.img"
+cargo test --locked -p voryael-storage --test fat_recovery -- --ignored
+make -C kernel image-limine "LIMINE_IMAGE=$out/probe-new.bin" 'CARGO_BUILD_FLAGS=--locked --features ext4-probe'
+python3 tools/test_live_ext4.py "$out/probe-new.bin" "$out/usb"
+python3 tools/test_storage_stage.py "$out/probe-new.bin"
 # Use the same build for disk.img, kernel.bin and ESP system.bin.
-iso="$PWD/voryael-v0.7.0-pulsar-x86_64-installer.iso"
+iso="$PWD/voryael-v0.7.1-pulsar-x86_64-installer.iso"
 pair="$out/paired"
 python3 tools/test_installer_media.py "$iso" --inspect --work "$pair"
 python3 tools/test_installer.py "$iso" --uefi --nvme --manual 32 --apps --safe-graphics
@@ -1441,10 +2858,12 @@ python3 tools/test_installer_media.py "$iso" --corrupt-payload --work "$out/corr
 python3 tools/test_installer_visual.py "$iso" "$out/touch" --touch
 python3 tools/test_ext4_installer.py "$out/new-bios" "$pair/disk.img" "$pair/kernel.bin" "$pair/system.bin" "$(limine --print-datadir)"
 python3 tools/test_ext4_installer.py "$out/new-uefi" "$pair/disk.img" "$pair/kernel.bin" "$pair/system.bin" "$(limine --print-datadir)" --uefi
+python3 tools/test_apps_stage.py "$out/new-bios/blank.img" --keep "$out/apps"
+python3 tools/test_apps_stage.py "$out/new-bios/blank.img" --smp 4 --keep "$out/pipelines"
 python3 tools/test_update_stage.py "$out/new-bios/blank.img" --oobe-fixture
-python3 tools/test_ext4_migration.py target/pulsar/after/bios/blank.img "$pair/disk.img" "$out/new-migration"
-python3 tools/test_update_stage.py "$out/new-migration/converted.img"
-# Optional independent Linux oracle; requires built-in virtio-blk and ext4.
-python3 tools/test_ext4_linux.py "$LINUX_KERNEL" "$out/new-export/alice.ext4" "$out/new-linux"
-python3 tools/test_ext4.py "$out/probe-new.bin" target/pulsar/after/bios/blank.img "$out/new-linux/profile.img" "$out/new-return" --bus ata --linux-written
+# Optional separate Linux VM: use a 32 MiB owner partition from a clean
+# two-account, 224 MiB automatic test_installer.exercise run.
+python3 tools/test_ext4_linux.py "$LINUX_KERNEL" "$OWNER_PROFILE" "$out/new-linux"
+python3 tools/test_ext4.py "$out/probe-new.bin" "$out/new-bios/blank.img" "$out/new-linux/profile.img" "$out/new-return" --bus ata --linux-written
+python3 tools/test_ext4.py "$out/probe-new.bin" "$out/new-bios/blank.img" "$out/new-linux/profile.img" "$out/new-return-nvme" --bus nvme --linux-written
 ```

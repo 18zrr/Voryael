@@ -3,7 +3,7 @@ import hashlib
 import io
 import json
 import socket
-import struct
+import re
 import subprocess
 import sys
 import tempfile
@@ -26,7 +26,7 @@ class Desktop:
         self.io = io
         self.work = work
 
-    def cmd(self, name, **args):
+    def cmd(self, name, /, **args):
         self.io.write(json.dumps({"execute": name, "arguments": args}).encode() + b"\n")
         while True:
             reply = json.loads(self.io.readline())
@@ -38,6 +38,17 @@ class Desktop:
     def hmp(self, line):
         result = self.cmd("human-monitor-command", **{"command-line": line})
         assert not result, (line, result)
+
+    def wait_shutdown(self, timeout=5):
+        """The serial farewell precedes the final render and PM1 writes."""
+        deadline = time.monotonic() + timeout
+        while True:
+            status = self.cmd("query-status")["status"]
+            if status == "shutdown":
+                return status
+            if status != "running" or time.monotonic() >= deadline:
+                raise AssertionError(("expected guest shutdown", status, self.work))
+            time.sleep(.025)
 
     def keys(self, *keys):
         for key in keys:
@@ -106,30 +117,60 @@ def scsi_cd(iso):
             "-device", "scsi-cd,drive=optical,bus=scsi.0,bootindex=1"]
 
 
+def installed_drive(disk, nvme=False):
+    """Keep the QA disk on the controller chosen at install time."""
+    if not disk.is_file() or disk.is_symlink() or "," in str(disk):
+        raise ValueError("use a regular, stopped QA image")
+    if nvme:
+        return ["-drive", f"id=fixture,file={disk},format=raw,if=none",
+                "-device", "nvme,drive=fixture,serial=target01,addr=03.0"]
+    return ["-drive", f"id=fixture,file={disk},format=raw,if=ide,index=0"]
+
+
 @contextmanager
 def boot(iso, work, disk, extra_args=(), nic="none", rtc="base=2026-12-31T23:59:38,clock=vm",
-         prompt=b"voryael> ", boot_media=None, boot_timeout=45):
+         prompt=b"voryael> ", boot_media=None, boot_timeout=45, open_terminal=True, before_start=None):
+    """Prepare a shell for command tests. Use open_terminal=False to inspect startup."""
     log, qmp = work / "serial", work / "qmp"
     log.write_bytes(b"")
     with subprocess.Popen(["qemu-system-x86_64", "-display", "none", "-m", "512",
+                           *(["-S"] if before_start else []),
                            "-vga", "std", *extra_args, "-nic", nic,
                            *(boot_media if boot_media is not None else ["-boot", "d", "-cdrom", str(iso)]),
                            "-rtc", rtc,
+                           *(["-global", "ide-hd.serial=VORYAEL-EXT4"] if iso and disk else []),
                            *(["-drive", f"id=fixture,file={disk},format=raw,if=ide,index=0"] if disk else []),
                            "-serial", f"file:{log}", "-qmp", f"unix:{qmp},server=on,wait=off"]) as vm:
         try:
             deadline = time.monotonic() + boot_timeout
-            while prompt not in log.read_bytes():
-                if time.monotonic() > deadline or vm.poll() is not None:
-                    raise RuntimeError(log.read_text(errors="replace")[-2000:])
-                time.sleep(.1)
+            def wait_prompt():
+                while prompt not in log.read_bytes():
+                    if time.monotonic() > deadline or vm.poll() is not None:
+                        raise RuntimeError(log.read_text(errors="replace")[-2000:])
+                    time.sleep(.1)
+
+            if not before_start:
+                wait_prompt()
             with socket.socket(socket.AF_UNIX) as sock:
                 sock.settimeout(10)
-                sock.connect(str(qmp))
+                while True:
+                    try:
+                        sock.connect(str(qmp))
+                        break
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        if time.monotonic() > deadline or vm.poll() is not None:
+                            raise
+                        time.sleep(.01)
                 with sock.makefile("rwb", buffering=0) as io:
                     io.readline()
                     desktop = Desktop(io, work)
                     desktop.cmd("qmp_capabilities")
+                    if before_start:
+                        before_start(desktop, vm.pid)
+                        desktop.cmd("cont")
+                        wait_prompt()
+                    if open_terminal and prompt == b"voryael> " and b"[wm] compositor " in log.read_bytes():
+                        desktop.keys("meta_l-ret")
                     yield desktop
                     desktop.cmd("quit")
                     vm.wait(timeout=10)
@@ -161,30 +202,21 @@ def clock_check(d):
 
 
 def fixture_file(disk, name):
-    """Read by directory entry and extent, including fragmented fixture files."""
-    volume = memoryview(disk.read_bytes())[4096 * 512:]
-
-    def contents(inode):
-        offset = 512 + inode * 128
-        size, = struct.unpack_from("<Q", volume, offset + 8)
-        magic, runs, _, depth = struct.unpack_from("<4H", volume, offset + 28)
-        assert magic == 0x5A58 and depth == 0  # This small fixture uses inline extents.
-        result = bytearray()
-        for i in range(runs):
-            logical, length, block = struct.unpack_from("<IIQ", volume, offset + 40 + 16*i)
-            assert logical * 512 == len(result)
-            result.extend(volume[block*512:(block+length)*512])
-        return bytes(result[:size])
-
-    parent = 1
-    for component in name.split("/"):
-        for entry, inode in struct.iter_unpack("<56sI4x", contents(parent)):
-            if entry.rstrip(b"\0") == component.encode() and inode:
-                parent = inode
-                break
-        else:
+    """Independently read the bounded ext4 fixture. Never replay on the test disk."""
+    assert all(re.fullmatch(r"[a-zA-Z0-9._ -]+", p) and p not in (".", "..") for p in name.split("/"))
+    with tempfile.TemporaryDirectory() as tmp:
+        image = Path(tmp) / "profile"
+        with disk.open("rb") as src:
+            src.seek(4095 * 512)
+            assert src.read(8) in (b"VDEVEXT4", b"VUSBEXT4")
+            src.seek(2 << 20)
+            assert image.write_bytes(src.read(16 << 20)) == 16 << 20
+        result = subprocess.run(["debugfs", "-R", f'cat "/profile/{name}"', image],
+                                capture_output=True, check=True, env={"LC_ALL": "C"})
+        if b"File not found" in result.stderr:
             raise AssertionError(f"File missing: {name}")
-    return contents(parent)
+        assert len(result.stderr.splitlines()) == 1, result.stderr
+        return result.stdout
 
 
 def view_and_sampling_checks(iso, work, disk):
@@ -346,7 +378,7 @@ def run(iso, work, disk):
         d.launch("settings")
         d.keys("ret", "tab", "tab")  # 2 s sampling, Appearance
         d.click(579, 256)  # mint accent
-        d.click(732, 256)  # gradient
+        d.click(732, 256)  # next wallpaper
         wallpaper_area = (0, 320, 180, 690)
         custom = d.shot().crop(wallpaper_area).tobytes()
         saved = hashlib.sha256(disk.read_bytes()).digest()
@@ -358,8 +390,8 @@ def run(iso, work, disk):
         d.click(580, 347)
         d.click(721, 347)  # confirm
         d.label("Preferences saved to disk", 524, 400, MUTED)
-        landscape = d.shot().crop(wallpaper_area).tobytes()
-        assert landscape != custom
+        default_wallpaper = d.shot().crop(wallpaper_area).tobytes()
+        assert default_wallpaper != custom
         d.click(943, 115)
         d.launch("monitor")
         d.label("ID ascending", 416, 222, LILAC)
@@ -425,11 +457,11 @@ def run(iso, work, disk):
         d.label("CPU ascending", 416, 222, LILAC)
         d.click(924, 175)
         d.launch("settings")
-        # Two seconds survived. The accent and landscape are back at defaults.
+        # Two seconds survived. The accent and wallpaper are back at defaults.
         record = b"ZP\x05\x00\x02\x00\x05\x20\x03\x02\x01\x00\x00\x00\x00\x00\x00"
         assert fixture_file(disk, "voryael.prefs") == record
         d.keys("tab", "tab")
-        assert d.shot().crop(wallpaper_area).tobytes() == landscape
+        assert d.shot().crop(wallpaper_area).tobytes() == default_wallpaper
         d.click(580, 347)
         d.hmp("drive_del fixture")
         d.keys("ret")

@@ -1,12 +1,6 @@
 # Offsets are those of cpu::Local. GS always addresses this CPU while in
 # kernel Rust; IA32_KERNEL_GS_BASE holds it while user code runs.
-.section .rodata
-.balign 64
-.Lclean_fx:
-    .word 0x037f
-    .zero 22
-    .long 0x1f80
-    .zero 804
+.extern kernel_clean_fx
 
 .section .text
 .global native_gdt
@@ -26,7 +20,7 @@ native_gdt:
     ret
 
 .global native_enter
-native_enter:                       # (rip, rsp, cr3, resume, remote); IF masked
+native_enter:                       # (rip, rsp, cr3, resume); IF masked
     push %rbp
     push %rbx
     push %r12
@@ -40,16 +34,6 @@ native_enter:                       # (rip, rsp, cr3, resume, remote); IF masked
     test %rcx, %rcx
     jz .Lfirst_entry
     mov %rdx, %cr3
-    # A broker can wake an AP-affine thread. Dispatch on the saved kernel
-    # stack, never using the broker's saved context as scratch stack space.
-    # native_finish may return directly to our caller on another broker trap.
-    test %r8, %r8
-    jz .Lrestore_user
-    push %rcx
-    mov %rcx, %rdi
-    call *%r8
-    pop %rcx
-.Lrestore_user:
     mov %rcx, %rsp
     mov $0x1b, %eax
     mov %eax, %ds
@@ -75,9 +59,9 @@ native_enter:                       # (rip, rsp, cr3, resume, remote); IF masked
     test %eax, %eax
     jz 1f
     xor %edx, %edx
-    xrstor64 .Lclean_fx(%rip)
+    xrstor64 kernel_clean_fx(%rip)
     jmp 2f
-1:  fxrstor64 .Lclean_fx(%rip)
+1:  fxrstor64 kernel_clean_fx(%rip)
 2:
     mov $0x1b, %eax
     mov %eax, %ds

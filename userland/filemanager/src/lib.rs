@@ -7,9 +7,17 @@
 
 extern crate alloc;
 
+use alloc::borrow::Cow;
+use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
+use voryael_storage::{
+    ext4::PrivateProfile,
+    live,
+    vfs::{AccountVolume, FileSystem},
+    FsError,
+};
 
 /// File manager error types
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -24,53 +32,101 @@ pub enum FileManagerError {
     ResourceFailure,
 }
 
-/// File manager structure
+impl From<FsError> for FileManagerError {
+    fn from(error: FsError) -> Self {
+        match error {
+            FsError::PermissionDenied => Self::PermissionDenied,
+            FsError::FileNotFound => Self::NotFound,
+            FsError::DirectoryNotEmpty | FsError::InvalidPath => Self::InvalidPath,
+            _ => Self::ResourceFailure,
+        }
+    }
+}
+
+/// Standalone client of the same private namespace used by Explorer.
+/// A session can supply a mounted profile; the default is isolated RAM.
 pub struct FileManager {
-    // Current working directory
     current_path: String,
+    profile: RefCell<Option<PrivateProfile>>,
 }
 
 impl FileManager {
-    /// Create a new file manager instance
     pub fn new() -> Self {
         Self {
             current_path: "/".to_string(),
+            profile: RefCell::new(None),
+        }
+    }
+
+    pub fn from_profile(profile: PrivateProfile) -> Self {
+        Self {
+            profile: RefCell::new(Some(profile)),
+            ..Self::new()
+        }
+    }
+
+    fn access<T>(
+        &self,
+        op: impl FnOnce(&mut PrivateProfile) -> Result<T, FsError>,
+    ) -> Result<T, FileManagerError> {
+        let mut mounted = self.profile.borrow_mut();
+        let profile = match mounted.as_mut() {
+            Some(profile) => profile,
+            None => mounted.insert(live::temporary(|| 0)?),
+        };
+        Ok(op(profile)?)
+    }
+
+    fn path<'a>(&self, name: &'a str) -> Cow<'a, str> {
+        if name.starts_with('/') {
+            Cow::Borrowed(name)
+        } else {
+            Cow::Owned(format!(
+                "{}/{}",
+                self.current_path.trim_end_matches('/'),
+                name
+            ))
         }
     }
 
     /// List contents of a directory
-    pub fn list_directory(&self, _path: &str) -> Result<Vec<String>, FileManagerError> {
-        // In a real implementation this would interact with Voryael FS
-        Ok(vec![".".to_string(), "..".to_string()])
+    pub fn list_directory(&self, path: &str) -> Result<Vec<String>, FileManagerError> {
+        let entries = self.access(|fs| fs.list(&self.path(path)))?;
+        Ok(entries.into_iter().map(|(name, _)| name).collect())
     }
 
     /// Create a new file at the specified path
-    pub fn create_file(&self, _path: &str) -> Result<(), FileManagerError> {
-        // Implementation would go here
-        Ok(())
+    pub fn create_file(&self, path: &str) -> Result<(), FileManagerError> {
+        self.access(|fs| fs.create_path(&self.path(path), false).map(drop))
     }
 
     /// Create a new directory at the specified path
-    pub fn create_directory(&self, _path: &str) -> Result<(), FileManagerError> {
-        // Implementation would go here
-        Ok(())
+    pub fn create_directory(&self, path: &str) -> Result<(), FileManagerError> {
+        self.access(|fs| fs.create_path(&self.path(path), true).map(drop))
     }
 
     /// Copy a file from source to destination
-    pub fn copy_file(&self, _src: &str, _dst: &str) -> Result<(), FileManagerError> {
-        // Implementation would go here
-        Ok(())
+    pub fn copy_file(&self, src: &str, dst: &str) -> Result<(), FileManagerError> {
+        self.access(|fs| {
+            let id = fs.resolve(&self.path(src))?;
+            fs.copy_file(id, &self.path(dst))
+        })
     }
 
     /// Move a file from source to destination
-    pub fn move_file(&self, _src: &str, _dst: &str) -> Result<(), FileManagerError> {
-        // Implementation would go here
-        Ok(())
+    pub fn move_file(&self, src: &str, dst: &str) -> Result<(), FileManagerError> {
+        self.access(|fs| fs.move_to(&self.path(src), &self.path(dst)))
     }
 
     /// Delete a file or directory
-    pub fn delete(&self, _path: &str) -> Result<(), FileManagerError> {
-        // Implementation would go here
+    pub fn delete(&self, path: &str) -> Result<(), FileManagerError> {
+        self.access(|fs| fs.unlink(&self.path(path)))
+    }
+
+    pub fn finish(self) -> Result<(), FileManagerError> {
+        if let Some(profile) = self.profile.into_inner() {
+            profile.finish()?;
+        }
         Ok(())
     }
 
@@ -83,4 +139,30 @@ impl FileManager {
     pub fn set_current_path(&mut self, path: &str) {
         self.current_path = path.to_string();
     }
+}
+
+#[test]
+fn profile_operations_are_exclusive_and_confined() {
+    let mut profile = live::temporary(|| 0).unwrap();
+    profile.create_with_data("source", b"private").unwrap();
+    let mut fm = FileManager::from_profile(profile);
+    fm.create_directory("docs").unwrap();
+    fm.set_current_path("/docs");
+    fm.create_file("new").unwrap();
+    assert!(fm.create_file("new").is_err());
+    fm.copy_file("/source", "copy").unwrap();
+    assert!(fm.move_file("new", "/source").is_err());
+    assert!(fm.delete("/docs").is_err());
+    assert!(fm.copy_file("../source", "outside").is_err());
+    fm.move_file("copy", "/renamed").unwrap();
+    fm.delete("new").unwrap();
+    assert!(fm.list_directory("").unwrap().is_empty());
+    let data = fm
+        .access(|fs| {
+            let id = fs.resolve("renamed")?;
+            fs.contents(id)
+        })
+        .unwrap();
+    assert_eq!(data, b"private");
+    fm.finish().unwrap();
 }

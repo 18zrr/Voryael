@@ -1,6 +1,7 @@
 """Offline transactional updates of a stopped Voryael raw VM image (not block devices)."""
 
 import argparse
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -23,11 +24,10 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 ESP = 69632 * 512
-ESP_SIZE = 321536 * 512
 EXT4_ROOT = 358400 * 512
 ROOT_SIZE = 16 << 20
 SIZE = 192 << 20
-MAX_SIZE = 50 << 30
+MAX_SIZE = 2 << 40
 SYSTEM_MEDIA_SIZE = 24 << 20
 MAX_SYSTEM = SYSTEM_MEDIA_SIZE - 512  # VUPSYS01 occupies sector zero
 MARKER = b"VPKGST01" + bytes(472)
@@ -134,36 +134,24 @@ def layout(image):
     table = json.loads(subprocess.check_output(["sfdisk", "--json", image]))[
         "partitiontable"
     ]
-    expected = [
-        (34, 2014),
-        (2048, 2048),
-        (4096, 32768),
-        (36864, 32768),
-        (69632, 321536),
-    ]
-    types = (
-        ["21686148-6449-6E6F-744E-656564454649"]
-        + ["0FC63DAF-8483-4772-8E79-3D69D8477DE4"] * 3
-        + ["C12A7328-F81F-11D2-BA4B-00A0C93EC93B"]
-    )
     with image.open("rb") as f:
         f.seek(2048 * 512)
         locator = f.read(512)
     size = image.stat().st_size
-    if locator[:8] == b"VROOTEXT":
-        shift = extra_bytes(size)
-        expected[-1] = ((ESP + shift) // 512, (EXT4_ROOT - ESP) // 512)
-        expected.append(((EXT4_ROOT + shift) // 512, ROOT_SIZE // 512))
-        types.append(types[1])
-        # Root and ESP are independent of the split. Bound it before opening
-        # the root, then require the exact hash-bound account description.
-        if len(table["partitions"]) != 6:
-            raise ValueError("expected six partitions")
-        second = table["partitions"][3]["size"] // 2048
-        expected[2:4] = [(start // 512, length // 512)
-                         for start, length in profile_ranges(size, True, second)]
-    elif size != SIZE:
-        raise ValueError("unsupported legacy image size")
+    if locator[:8] != b"VROOTEXT":
+        raise ValueError("enrolled ext4 system required")
+    shift = extra_bytes(size)
+    if len(table["partitions"]) != 6:
+        raise ValueError("expected six partitions")
+    second = table["partitions"][3]["size"] // 2048
+    expected = [(34, 2014), (2048, 2048)]
+    expected.extend((start // 512, length // 512)
+                    for start, length in profile_ranges(size, True, second))
+    expected += [((ESP + shift) // 512, (EXT4_ROOT - ESP) // 512),
+                 ((EXT4_ROOT + shift) // 512, ROOT_SIZE // 512)]
+    linux = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+    types = ["21686148-6449-6E6F-744E-656564454649", linux, linux, linux,
+             "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", linux]
     actual = [(p["start"], p["size"]) for p in table["partitions"]]
     if (
         table["label"] != "gpt"
@@ -173,17 +161,22 @@ def layout(image):
     ):
         raise ValueError("unsupported installed GPT layout")
     with image.open("rb") as f:
-        if locator[:8] == b"VROOTEXT":
-            with tempfile.TemporaryDirectory(dir=image.parent) as tmp:
-                root = Path(tmp) / "system.ext4"
-                account = read_root(f, locator, root)
-                if actual[2:4] != [(start // 512, length // 512)
-                                   for start, length in bound_ranges(size, account)]:
-                    raise ValueError("profile partition split does not match accounts")
-                return (locator, digest(root), check_profiles(f, account, image.parent))
-        if locator[:8] != b"VACCOUNT":
-            raise ValueError("installed accounts required")
-        return None
+        with tempfile.TemporaryDirectory(dir=image.parent) as tmp:
+            root = Path(tmp) / "system.ext4"
+            account = read_root(f, locator, root)
+            if actual[2:4] != [(start // 512, length // 512)
+                               for start, length in bound_ranges(size, account)]:
+                raise ValueError("profile partition split does not match accounts")
+            return (locator, digest(root), check_profiles(f, account, image.parent))
+
+
+def check_ext4(copy):
+    """Some e2fsck versions exit zero after declining a summary counter fix."""
+    report = subprocess.check_output(["e2fsck", "-fn", copy], stderr=subprocess.STDOUT,
+                                     env=dict(os.environ, LC_ALL="C"))
+    if b"? no" in report or b"WARNING:" in report:
+        raise ValueError(f"ext4 requires offline repair: {report[-1000:]!r}")
+    return report
 
 
 def read_root(disk, locator, copy):
@@ -199,7 +192,7 @@ def read_root(disk, locator, copy):
         raise ValueError("ext4 system identity, geometry or clean state mismatch")
     with copy.open("xb") as f:
         f.write(data)
-    subprocess.run(["e2fsck", "-fn", copy], check=True, stdout=subprocess.PIPE)
+    check_ext4(copy)
     info = subprocess.check_output(["debugfs", "-R", "stat /etc/accounts", copy],
                                    env=dict(os.environ, LC_ALL="C"), text=True)
     if (not re.search(r"Type:\s+regular\s+Mode:\s+0600\b", info)
@@ -217,7 +210,7 @@ def valid_header(sb, size=ROOT_SIZE):
     blocks = size // 4096
     groups = (blocks + 32767) // 32768
     ipg = (blocks if blocks <= 8192 else 8192 if groups == 1
-           else min(3072, 8192 // groups // 16 * 16))
+           else max(16, min(3072, 8192 // groups // 16 * 16)))
     return (sb[56:60] == b"\x53\xef\x01\x00"
             and struct.unpack_from("<II", sb, 0) == (ipg * groups, blocks)
             and struct.unpack_from("<III", sb, 32) == (32768, 32768, ipg)
@@ -230,21 +223,52 @@ def valid_header(sb, size=ROOT_SIZE):
 
 def copy_profile(disk, start, size, copy, fingerprint=None):
     """Stream a bounded partition, including holes in its fingerprint."""
+    stat_result = os.fstat(disk.fileno())
+    if (not stat.S_ISREG(stat_result.st_mode) or start < 0 or size < ROOT_SIZE
+            or size % (1 << 20) or start + size > stat_result.st_size):
+        raise ValueError("invalid regular-file partition range")
     disk.seek(start)
     with copy.open("wb") as out:
-        for pos in range(0, size, 1 << 20):
-            data = disk.read(1 << 20)
-            if len(data) != 1 << 20:
-                raise ValueError("short profile partition")
-            if fingerprint is not None:
-                fingerprint.update(data)
-            if pos == 0:
-                sb = data[1024:2048]
-            if data.count(0) != len(data):
-                out.seek(pos)
-                out.write(data)
+        # Stopped sparse VM images can hold terabytes of holes. Only skip
+        # host-reported holes when no full-byte update fingerprint is needed.
+        sparse = fingerprint is None and hasattr(os, "SEEK_DATA") and hasattr(os, "SEEK_HOLE")
+        pos = start
+        end = start + size
+        while pos < end:
+            stop = end
+            if sparse:
+                try:
+                    pos = disk.seek(pos, os.SEEK_DATA)
+                except OSError as e:
+                    if e.errno == errno.ENXIO:
+                        if os.fstat(disk.fileno()).st_size != stat_result.st_size:
+                            raise ValueError("disk size changed during extraction") from e
+                        break
+                    if e.errno not in (errno.EINVAL, errno.ENOTSUP):
+                        raise
+                    sparse = False
+                else:
+                    if pos >= end:
+                        break
+                    stop = min(end, disk.seek(pos, os.SEEK_HOLE))
+                    if stop <= pos:
+                        raise ValueError("invalid sparse extent")
+            disk.seek(pos)
+            while pos < stop:
+                count = min(stop - pos, 1 << 20)
+                data = disk.read(count)
+                if len(data) != count:
+                    raise ValueError("short profile partition")
+                if fingerprint is not None:
+                    fingerprint.update(data)
+                if data.count(0) != len(data):
+                    out.seek(pos - start)
+                    out.write(data)
+                pos += count
         out.truncate(size)
-    return sb
+    with copy.open("rb") as f:
+        f.seek(1024)
+        return f.read(1024)
 
 
 def check_profiles(disk, account, parent):
@@ -271,7 +295,7 @@ def check_profiles(disk, account, parent):
                 raise ValueError("ext4 profile identity, features or clean state mismatch")
             # Only pass a private partition-sized file to offline tools. Never
             # perform recovery on the enrolled disk as part of a boot update.
-            subprocess.run(["e2fsck", "-fn", copy], check=True, stdout=subprocess.PIPE)
+            check_ext4(copy)
             info = subprocess.check_output(["debugfs", "-R", "stat /profile", copy],
                                            env=dict(os.environ, LC_ALL="C"), text=True)
             uid = 1000 + slot
@@ -385,8 +409,7 @@ def firmware_args(mode, work):
 def trial_drive(image, snapshot=False):
     """Recreate the installed PCI route without accepting arbitrary QEMU options."""
     with image.open("rb") as src:
-        src.seek(2048 * 512)
-        size = EXT4_ROOT - ESP if src.read(8) == b"VROOTEXT" else ESP_SIZE
+        size = EXT4_ROOT - ESP
         src.seek(ESP + extra_bytes(image.stat().st_size))
         with tempfile.TemporaryDirectory(dir=image.parent) as tmp:
             esp = Path(tmp) / "esp"
@@ -540,7 +563,7 @@ def prepare(image, home, state, source, rollback):
         record_candidate(candidate, state, seq, epoch, active, notes)
         # Bound host FAT tools to this partition, including on corrupt input.
         spec = work / "esp"
-        esp_size = EXT4_ROOT - ESP if profiles is not None else ESP_SIZE
+        esp_size = EXT4_ROOT - ESP
         esp_start = ESP + extra_bytes(image.stat().st_size)
         with candidate.open("rb") as src, spec.open("xb") as dst:
             src.seek(esp_start)
@@ -575,7 +598,7 @@ def prepare(image, home, state, source, rollback):
         with spec.open("rb") as src, candidate.open("r+b") as dst:
             dst.seek(esp_start)
             shutil.copyfileobj(src, dst)
-        if profiles is not None and layout(candidate) != profiles:
+        if layout(candidate) != profiles:
             raise ValueError("boot update changed ext4 account data")
         old.write_bytes(
             b"VORYIMG1"

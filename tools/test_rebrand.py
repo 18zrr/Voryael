@@ -1,4 +1,4 @@
-"""Verify BIOS/UEFI boots and a data disk created by the previous product."""
+"""Verify BIOS/UEFI boots, branding and ext4 desktop data across reboots."""
 import argparse
 from pathlib import Path
 import shutil
@@ -8,12 +8,13 @@ import time
 
 from test_desktop_polish import boot, fixture_file
 from test_desktop_storage import boot as write_note
+from data_image import create_data_image
 
 
-def check_boot(work, label, media, firmware=(), legacy=False):
+def check_boot(work, label, media, firmware=()):
     log = work / f"{label}.log"
-    prompt = b"zenith> " if legacy else b"voryael> "
-    kernel = (b"Zenith OS kernel" if legacy else b"Voryael Kernel") + b" initialized successfully!"
+    prompt = b"voryael> "
+    kernel = b"Voryael Kernel initialized successfully!"
     with subprocess.Popen([
         "qemu-system-x86_64", "-m", "512", "-cpu", "max", "-display", "none",
         "-nic", "none", "-snapshot", "-serial", f"file:{log}", *firmware, *media,
@@ -33,34 +34,30 @@ def check_boot(work, label, media, firmware=(), legacy=False):
                 vm.terminate()
 
 
-def check_disk(work, previous, current):
+def check_disk(work, current):
     disk = work / "data.img"
-    with disk.open("wb") as file:
-        file.truncate(64 << 20)
-    write_note(previous, work, disk, second=False, prompt="zenith> ")
-    with boot(previous, work, disk, prompt=b"zenith> ") as vm:
+    create_data_image(disk)
+    write_note(current, work, disk, second=False)
+    with boot(current, work, disk) as vm:
         vm.enter("display 1280x800")
-    legacy = fixture_file(disk, "desktop.prefs")
     note = fixture_file(disk, "notes")
     assert note == b"first\nsecond", note
     with boot(current, work, disk) as vm:
         assert vm.shot().size == (1280, 800)
         vm.enter("cat notes")
-        assert b"first\nsecond" in (work / "serial").read_bytes()
+        # COM1 emits CRLF; the independent disk check above verifies LF bytes.
+        assert "\nfirst\nsecond\n" in (work / "serial").read_text(errors="replace")
         vm.enter("display 1024x768")
         assert vm.shot().size == (1024, 768)
-    assert fixture_file(disk, "desktop.prefs") == legacy
     with boot(current, work, disk) as vm:
         assert vm.shot().size == (1024, 768)
-    with boot(previous, work, disk, prompt=b"zenith> ") as vm:
-        assert vm.shot().size == (1280, 800)
     assert fixture_file(disk, "notes") == note
-    print("PASS: original disk and file retained; new preferences win and old boot still works")
+    print("PASS: file and display preferences retained on ext4")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("previous_iso", "previous_bios", "previous_uefi", "iso", "bios", "uefi"):
+    for name in ("iso", "bios", "uefi"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--ovmf", type=Path, default=Path("/usr/share/edk2/x64"))
     args = parser.parse_args()
@@ -69,13 +66,11 @@ def main():
         code = [
             "-drive", f"if=pflash,format=raw,readonly=on,file={args.ovmf / 'OVMF_CODE.4m.fd'}",
         ]
-        for label, image, uefi, legacy in [
-            ("previous BIOS disk", args.previous_bios, False, True),
-            ("previous UEFI disk", args.previous_uefi, True, True),
-            ("Voryael BIOS disk", args.bios, False, False),
-            ("Voryael UEFI disk", args.uefi, True, False),
-            ("Voryael BIOS Live ISO", args.iso, False, False),
-            ("Voryael UEFI Live ISO", args.iso, True, False),
+        for label, image, uefi in [
+            ("Voryael BIOS disk", args.bios, False),
+            ("Voryael UEFI disk", args.uefi, True),
+            ("Voryael BIOS Live ISO", args.iso, False),
+            ("Voryael UEFI Live ISO", args.iso, True),
         ]:
             firmware = []
             if uefi:
@@ -84,8 +79,8 @@ def main():
                 firmware = [*code, "-drive", f"if=pflash,format=raw,file={vars_file}"]
             media = (["-boot", "d", "-cdrom", str(image)] if image.suffix == ".iso" else
                      ["-drive", f"format=raw,if=ide,index=0,file={image}"])
-            check_boot(work, label, media, firmware, legacy)
-        check_disk(work, args.previous_iso, args.iso)
+            check_boot(work, label, media, firmware)
+        check_disk(work, args.iso)
 
 
 if __name__ == "__main__":

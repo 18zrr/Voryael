@@ -1,23 +1,25 @@
 //! Browser process and surface broker. Only the desktop task enters this
 //! process. Timer interrupts return to that task even if web content spins.
-use super::{enter, prepare, zen_threads, zenapp, Space, BOOT_NETWORK, BROKER_FRAME, RESUME, SPACE};
+use super::{zen_threads::{Group, Turn}, zenapp, Space};
 use crate::{diagnostics, interrupt::InterruptFrame, limine, net::streams::Streams, sync::SpinLock, timer};
-use alloc::{collections::VecDeque, string::String, vec::Vec};
-use core::{ptr::addr_of_mut, sync::atomic::{AtomicBool, Ordering}};
+use alloc::{string::String, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 #[path = "../../../userland/browser/port/window_abi.rs"]
 pub(crate) mod event;
+#[path = "browser_io.rs"]
+mod browser_io;
 
 struct Process {
-    entry: (u64, u64, u64),
-    resume: Option<super::ipc::Context>,
+    group: Group,
     streams: Streams,
     profile: super::profile::Profile,
 }
 
 struct Window {
     process: Option<Process>,
-    events: VecDeque<([u32; 4], String)>,
+    inbox: browser_io::Inbox,
+    mount: Option<crate::fs::AccountLease>,
     viewport: (u32, u32),
     focused: bool,
     reduce_motion: bool,
@@ -25,15 +27,13 @@ struct Window {
     frame_size: (usize, usize),
     location: String,
     status: String,
-    download_granted: bool,
-    documents: Vec<(String, Vec<u8>)>,
+    download: Option<crate::fs::Download>,
     tabs: (usize, usize),
     error: Option<&'static str>,
 }
 
 static WINDOW: SpinLock<Option<Window>> = SpinLock::new(None);
 static BUNDLED: AtomicBool = AtomicBool::new(false);
-pub(super) static RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Enable only for a desktop entry explicitly identifying the browser module.
 pub(crate) fn init() {
@@ -45,45 +45,48 @@ pub(crate) fn bundled() -> bool { BUNDLED.load(Ordering::Acquire) }
 
 pub(crate) fn open() {
     WINDOW.lock().get_or_insert_with(|| Window {
-        process: None, events: VecDeque::new(), viewport: (640, 400), focused: true, reduce_motion: false,
+        process: None, inbox: browser_io::Inbox::default(), mount: crate::fs::account_lease().ok(),
+        viewport: (640, 400), focused: true, reduce_motion: false,
         pixels: Vec::new(), frame_size: (0, 0), location: String::new(), status: String::new(),
-        download_granted: false, documents: Vec::new(), tabs: (1, 1), error: None,
+        download: None, tabs: (1, 1), error: None,
     });
 }
 
 /// Snapshot a document selected in Explorer. Loading another URL in web
 /// content cannot cause a disk path to be resolved by this broker.
 pub(crate) fn open_document(path: &str) -> Result<(), &'static str> {
-    let mut slot = WINDOW.lock();
-    let w = slot.as_mut().ok_or("Browser window unavailable")?;
-    if w.documents.len() >= 8 { return Err("Close Browser to open more local documents"); }
-    let data = crate::fs::volume(|vol| {
+    // As in tick(), the desktop exclusively owns this window. Release
+    // the registry guard before entering a potentially blocking backend.
+    let mut w = WINDOW.lock().take().ok_or("Browser window unavailable")?;
+    let result = w.inbox.open(|| w.mount.as_ref().ok_or("No account volume")?.apply(|vol, _| {
         let id = vol.resolve(path)?;
         let (size, dir) = vol.stat(id)?;
-        if dir || size > 1024 * 1024 { return Err(voryael_fs::FsError::InvalidPath); }
+        if dir || size > 1024 * 1024 { return Err(voryael_storage::FsError::InvalidPath); }
         vol.contents(id)
-    }).map_err(|_| "Cannot open document (1 MiB maximum)")?;
-    let name = alloc::format!("/opened/{}.html", w.documents.len() + 1);
-    if w.events.len() >= 128 { return Err("Browser is busy"); }
-    w.events.push_back(([event::NAVIGATE, 0, 0, 0], alloc::format!("file://{name}")));
-    w.documents.push((name, data));
-    Ok(())
+    }).map_err(|_| "Cannot open document (1 MiB maximum)"));
+    *WINDOW.lock() = Some(w);
+    result
 }
 
 pub(crate) fn close() {
-    WINDOW.lock().take();
-    super::release();
+    let old = WINDOW.lock().take();
+    drop(old);
 }
 
-pub(crate) fn input(kind: u32, a: u32, b: u32, c: u32, text: &str) {
-    let mut slot = WINDOW.lock();
-    let Some(w) = slot.as_mut() else { return };
-    if kind == event::POINTER_MOVE && w.events.back().is_some_and(|(e, _)| e[0] == kind) {
-        w.events.pop_back();
+pub(crate) fn input(kind: u32, a: u32, b: u32, c: u32, text: &str) -> bool {
+    let result = {
+        let mut slot = WINDOW.lock();
+        let Some(w) = slot.as_mut() else { return false };
+        w.inbox.input([kind, a, b, c], text)
+    };
+    if let Err(message) = result {
+        // Avoid flooding the session history with pointer or repeat events.
+        if !matches!(kind, event::POINTER_MOVE | event::SCROLL | event::KEY) {
+            crate::notifications::post("Browser", message);
+        }
+        return false;
     }
-    if w.events.len() < 128 && text.len() <= 2048 {
-        w.events.push_back(([kind, a, b, c], text.into()));
-    }
+    true
 }
 
 pub(crate) fn configure(width: usize, height: usize, focused: bool, reduce_motion: bool) {
@@ -133,7 +136,7 @@ fn window_call(w: &mut Window, space: &mut Space, f: &InterruptFrame) -> i64 {
         62 => {
             if !(1..=101).contains(&f.rsi) { return -22; }
             let Some(name) = space.data(f.rdi, f.rsi as usize) else { return -14 };
-            let Some((_, data)) = w.documents.iter().find(|(path, _)| path.as_bytes() == name) else { return -2 };
+            let Some(data) = w.inbox.document(name) else { return -2 };
             zenapp::read_resource(space, f.rdx, data)
         }
         64 => i64::from(w.viewport.0) | (i64::from(w.viewport.1) << 16)
@@ -142,6 +145,9 @@ fn window_call(w: &mut Window, space: &mut Space, f: &InterruptFrame) -> i64 {
             let (width, height) = (f.rsi as usize, f.rdx as usize);
             if (width, height) != (w.viewport.0 as usize, w.viewport.1 as usize) { return -11; }
             let Some(rgba) = space.data(f.rdi, width * height * 4) else { return -14 };
+            if w.pixels.try_reserve_exact((width * height).saturating_sub(w.pixels.len())).is_err() {
+                return -12;
+            }
             w.pixels.resize(width * height, 0);
             for (dst, src) in w.pixels.iter_mut().zip(rgba.chunks_exact(4)) {
                 *dst = u32::from_be_bytes([0, src[0], src[1], src[2]]);
@@ -151,33 +157,27 @@ fn window_call(w: &mut Window, space: &mut Space, f: &InterruptFrame) -> i64 {
             0
         }
         66 => {
-            let Some((header, text)) = w.events.front() else { return 0 };
-            let len = 16 + text.len();
-            if len > f.rsi as usize { return -28; }
-            if !space.valid(f.rdi, len, true) { return -14; }
-            // Commit the entire event before copying its first word. A
-            // failed allocation leaves both the output and the queue intact.
-            if space.prime_output(f.rdi, len).is_err() { return -12; }
-            for (i, word) in header.iter().enumerate() {
-                space.write(f.rdi + (i * 4) as u64, &word.to_le_bytes()).unwrap();
+            let (kind, len) = match w.inbox.deliver(f.rsi as usize, |len| space.output(f.rdi, len)) {
+                Ok(Some(item)) => item,
+                Ok(None) => return 0,
+                Err(e) => return e,
+            };
+            if kind == event::DOWNLOAD {
+                w.download = w.mount.as_ref().and_then(|mount| crate::fs::Download::select(mount).ok());
             }
-            space.write(f.rdi + 16, text.as_bytes()).unwrap();
-            if header[0] == event::DOWNLOAD { w.download_granted = true; }
-            w.events.pop_front();
             len as i64
         }
         67 => {
             if f.rsi > 2048 { return -22; }
             let Some(bytes) = space.data(f.rdi, f.rsi as usize) else { return -14 };
             let Ok(text) = core::str::from_utf8(bytes) else { return -22 };
-            w.location.clear();
-            w.location.push_str(text);
+            if let Err(e) = browser_io::replace(&mut w.location, text) { return e; }
             w.tabs = ((f.rdx & 65535) as usize, (f.rdx >> 16) as usize);
             crate::wm::invalidate();
             0
         }
         68 => {
-            if !core::mem::take(&mut w.download_granted) { return -13; }
+            let Some(download) = w.download.take() else { return -13 };
             if f.rdi == 0 { return 0; } // Relinquish a cancelled or failed save.
             if f.rdx > 512 << 10 { return -28; }
             let Some(request) = space.data(f.rdi, 16) else { return -14 };
@@ -185,29 +185,22 @@ fn window_call(w: &mut Window, space: &mut Space, f: &InterruptFrame) -> i64 {
             let len = usize::from_le_bytes(request[8..].try_into().unwrap());
             if !(1..=40).contains(&len) { return -22; }
             let Some(name) = space.data(ptr, len) else { return -14 };
-            if name[0] == b'.' || !name.iter().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(c)) { return -22; }
+            let mut basename = [0; 40];
+            basename[..len].copy_from_slice(name);
             let Some(data) = space.data(f.rsi, f.rdx as usize) else { return -14 };
-            let name = core::str::from_utf8(name).unwrap();
-            crate::fs::volume(|vol| {
-                if matches!(vol.resolve("Downloads"), Err(voryael_fs::FsError::FileNotFound)) {
-                    vol.create_path("Downloads", true)?;
-                }
-                for suffix in 0..64 {
-                    let path = if suffix == 0 { alloc::format!("Downloads/{name}") }
-                               else { alloc::format!("Downloads/{suffix}-{name}") };
-                    if matches!(vol.resolve(&path), Err(voryael_fs::FsError::FileNotFound)) {
-                        vol.create_with_data(&path, data)?;
-                        return Ok(());
-                    }
-                }
-                Err(voryael_fs::FsError::DiskFull)
-            }).map_or(-5, |()| 0)
+            let Ok(name) = core::str::from_utf8(&basename[..len]) else { return -22 };
+            match download.save(name, data) {
+                Ok(()) => 0,
+                Err(voryael_storage::FsError::InvalidPath) => -22,
+                Err(voryael_storage::FsError::PermissionDenied) => -13,
+                Err(_) => -5,
+            }
         }
         69 => {
             if f.rsi > 128 { return -22; }
             let Some(bytes) = space.data(f.rdi, f.rsi as usize) else { return -14 };
             let Ok(text) = core::str::from_utf8(bytes) else { return -22 };
-            w.status = text.into();
+            if let Err(e) = browser_io::replace(&mut w.status, text) { return e; }
             crate::wm::invalidate();
             0
         }
@@ -227,63 +220,35 @@ pub(crate) fn tick() {
 
 fn run_window(w: &mut Window) {
     if w.error.is_some() { return; }
-    if w.process.is_none() && core::arch::x86_64::__cpuid(1).ecx & (1 << 30) == 0 {
+    if w.process.is_none() && super::fill_random(&mut [0; 8]).is_err() {
         w.error = Some("Browser needs CPU entropy (in QEMU use -cpu max).");
         crate::wm::invalidate();
         return;
     }
     let mut p = match w.process.take() {
         Some(p) => p,
-        None => match prepare(true) {
-            Ok(entry) => Process { entry, resume: None, streams: Streams::default(), profile: super::profile::Profile::new() },
-            Err(error) => { super::release(); w.error = Some(error); crate::wm::invalidate(); return; }
+        None => match Group::load("Browser") {
+            Ok(group) => Process { group, streams: Streams::default(), profile: super::profile::Profile::on_mount(w.mount.clone()) },
+            Err(error) => { w.error = Some(error); crate::wm::invalidate(); return; }
         },
     };
     let start = timer::ticks();
-    p.profile.progress();
     p.streams.poll();
-    for _ in 0..32 {
-        if let Some(ctx) = p.resume.as_mut() {
-            if !zen_threads::resume_network(&mut ctx.user, &mut ctx.fx, &p.streams) { break; }
+    let mut budget = 32usize;
+    while budget > 0 && timer::ticks() == start {
+        match p.group.turn(Some(&mut p.streams), Some(&mut p.profile), |s, f| window_call(w, s, f)) {
+            Turn::Idle => break,
+            Turn::Running(n) => budget = budget.saturating_sub(n),
+            Turn::Exit(status) => {
+                diagnostics::serial_puts("[browser] process status=");
+                diagnostics::serial_put_dec(status);
+                diagnostics::serial_puts("\n");
+                w.error = Some("Browser process stopped. Close the window to restart.");
+                w.frame_size = (0, 0);
+                crate::wm::invalidate();
+                return;
+            }
         }
-        RUNNING.store(true, Ordering::Relaxed);
-        BOOT_NETWORK.store(true, Ordering::Relaxed);
-        let resume=p.resume.as_mut().map_or(0, |c| c as *mut _ as usize);
-        let status = enter(p.entry, true, resume, u64::MAX);
-        BOOT_NETWORK.store(false, Ordering::Relaxed);
-        RUNNING.store(false, Ordering::Relaxed);
-        if status != 514 {
-            diagnostics::serial_puts("[browser] process status=");
-            diagnostics::serial_put_dec(status);
-            diagnostics::serial_puts("\n");
-            w.error = Some("Browser process stopped. Close the window to restart.");
-            super::release();
-            w.frame_size = (0, 0);
-            crate::wm::invalidate();
-            return;
-        }
-        let frame_start = RESUME.swap(0, Ordering::Relaxed);
-        let frame = BROKER_FRAME.swap(0, Ordering::Relaxed) as *mut InterruptFrame;
-        if let Some(f) = unsafe { frame.as_mut() } {
-            let space = unsafe { &mut *addr_of_mut!(SPACE) };
-            f.rax = match f.rax {
-                62 | 64..=69 => window_call(w, space, f),
-                50..=60 => zenapp::tcp_call(&mut p.streams, space, f),
-                _ => p.profile.call(space, f).unwrap_or_else(|e| e),
-            } as u64;
-        } else {
-            p.profile.progress();
-        }
-        // The BSP entry stack is shared with foreground SDK processes.
-        // Copy after broker calls have written their return value.
-        // The hardware frame ends at SS. The broker-only fault address and
-        // trailing alignment padding are not on the privilege stack.
-        p.resume = Some(unsafe { super::ipc::Context {
-            fx: (frame_start as *const crate::cpu::State).read(),
-            user: ((frame_start + size_of::<crate::cpu::State>()) as *const crate::interrupt::UserFrame).read(),
-            fault: 0,
-        } });
-        if timer::ticks() != start { break; }
     }
     w.process = Some(p);
 }

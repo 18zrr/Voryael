@@ -1,0 +1,12 @@
+[package]
+name = "voryael-storage"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+voryael-ext4 = { path = "ext4-core" }
+spinning_top = "=0.2.5"
+triomphe = { version = "=0.1.17", default-features = false }
+
+[lib]
+crate-type = ["rlib"]

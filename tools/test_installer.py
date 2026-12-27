@@ -31,9 +31,35 @@ def wait(work, text, count=1, timeout=180):
     raise AssertionError(log[-2000:])
 
 
+def personalize(vm, work):
+    """Check first-run scaling and leave the first account on Mint / Dunes."""
+    from PIL import Image, ImageChops, ImageOps, ImageStat
+
+    wait(work, "Personalize")
+    initial = vm.shot()
+    initial.save(work / "personalize.png")
+    vm.keys("2")
+    wait(work, "Personalize", 2)
+    vm.keys("3")
+    wait(work, "Personalize", 3)
+    dunes = vm.shot()
+    dunes.save(work / "personalize-dunes.png")
+    if initial.size == (1024, 768):
+        # Standard installed layout: omit rounded corners and the accent overlay.
+        assets = Path(__file__).resolve().parents[1] / "kernel/src/wm/wallpapers"
+        for frame, name in ((initial, "lone-pine"), (dunes, "dunes")):
+            with Image.open(assets / (name + ".jpg")) as source:
+                ref = ImageOps.fit(source, (333, 136), method=Image.Resampling.BILINEAR)
+            actual = frame.crop((112, 386, 413, 469))
+            diff = ImageChops.difference(actual, ref.crop((16, 13, 317, 96)))
+            error = ImageStat.Stat(diff).mean
+            assert max(error) < 7, (name, error)
+    vm.keys("ret")
+
+
 def exercise(iso, work, uefi, safe_graphics=False, apps=False, *, qualification_disk=None,
              require_ext4=False, disk_bytes=192 << 20, nvme=False, manual=None, sata=False,
-             kvm=False):
+             kvm=False, fresh=False):
     disk = work / "blank.img"
     with disk.open("xb") as file:
         file.truncate(disk_bytes)
@@ -84,8 +110,8 @@ def exercise(iso, work, uefi, safe_graphics=False, apps=False, *, qualification_
         wait(work, "Confirm installation")
         vm.shot().save(work / "confirm.png")
         start = time.monotonic()
-        vm.keys(*(f"shift-{c}" for c in "erase"), "ret")
-        wait(work, "Installation complete", timeout=600 + disk_bytes // (4 << 20))
+        vm.keys(*(f"shift-{c}" for c in ("fresh" if fresh else "erase")), "ret")
+        wait(work, "Installation complete", timeout=600 if fresh else 600 + disk_bytes // (4 << 20))
         print("Installation seconds:", round(time.monotonic()-start, 3), flush=True)
         shutil.copyfile(work / "serial", work / "setup.log")
         assert "voryael> " not in (work/"serial").read_text()
@@ -124,14 +150,17 @@ def exercise(iso, work, uefi, safe_graphics=False, apps=False, *, qualification_
             # Software Argon2id may take longer than the key-release delay.
             wait(work, "Second account" if username=="alice" else "Computer name")
         vm.enter("pulsar-test")
-        wait(work,"Personalize")
-        vm.shot().save(work/"personalize.png")
-        vm.keys("2","3","ret")
+        personalize(vm, work)
         wait(work,"Privacy")
         # Automatic Ethernet defaults on even on an offline installation.
         vm.keys("2","2","ret","ret")
         wait(work,"voryael> ")
         vm.shot().save(work / "desktop.png")
+        # A serial prompt signals readiness, but the new desktop must not
+        # accept commands until the user opens a terminal.
+        vm.enter("version")
+        assert (work / "serial").read_text().count("voryael> ") == 1
+        vm.keys("meta_l-ret")
         vm.enter("hostname")
         wait(work,"\npulsar-test\n")
         vm.enter("logout")
@@ -141,28 +170,19 @@ def exercise(iso, work, uefi, safe_graphics=False, apps=False, *, qualification_
     with disk.open("rb") as file:
         file.seek(2048*512)
         record=file.read(512)
-        ext4 = record[:8] == b"VROOTEXT"
-        if qualification_disk or require_ext4:
-            assert ext4, "expected the ext4 system locator"
-        if ext4:
-            locator = record
-            record = system_update.read_root(file, locator, work / "initial-root.ext4")
-            assert record[289:292] == bytes([1,1,0])
-            if manual is not None:
-                assert system_update.bound_ranges(disk_bytes, record)[1][1] == manual << 20
-            log = subprocess.check_output(["debugfs","-R","cat /var/install.log",work/"initial-root.ext4"])
-            assert b"Verified GPT" in log and FIRST_PASSWORD.encode() not in log
-        else:
-            assert record[:8] == b"VACCOUNT", "unrecognized account format"
+        assert record[:8] == b"VROOTEXT", "expected the ext4 system locator"
+        locator = record
+        record = system_update.read_root(file, locator, work / "initial-root.ext4")
+        assert record[289:292] == bytes([1,1,0])
+        if manual is not None:
+            assert system_update.bound_ranges(disk_bytes, record)[1][1] == manual << 20
+        log = subprocess.check_output(["debugfs","-R","cat /var/install.log",work/"initial-root.ext4"])
+        assert b"Verified GPT" in log and FIRST_PASSWORD.encode() not in log
+        if fresh:
+            assert b"Blank check: installation areas." in log
+        from test_ext4_installer import inspect
         for slot in (0, 1):
-            if ext4:
-                from test_ext4_installer import inspect
-                inspect(file, work, record, slot, "initial")
-                continue
-            file.seek((4096 + 32768*slot + 1)*512 + 128)
-            inode=file.read(128)
-            assert struct.unpack_from("<H", inode, 6)[0] == 0o700
-            assert struct.unpack_from("<HH", inode, 24) == (1000+slot, 1000+slot)
+            inspect(file, work, record, slot, "initial")
     for slot,password in enumerate((FIRST_PASSWORD, SECOND_PASSWORD)):
         base=slot*96
         derived=subprocess.check_output(["openssl","kdf","-binary","-keylen","32","-kdfopt",f"pass:{password}",
@@ -170,10 +190,10 @@ def exercise(iso, work, uefi, safe_graphics=False, apps=False, *, qualification_
             "-kdfopt","iter:2","-kdfopt","lanes:1","ARGON2ID"])
         assert derived==record[base+56:base+88]
     assert record[40:56]!=record[136:152]
-    exercise_installed(work, args, safe_graphics, apps, ext4, record)
+    exercise_installed(work, args, safe_graphics, apps, record)
 
 
-def exercise_installed(work, args, safe_graphics, apps, ext4, record):
+def exercise_installed(work, args, safe_graphics, apps, record):
     disk = work / "blank.img"
     with boot(None, work, None, args, boot_media=["-boot","c"], prompt=b"Voryael Login", boot_timeout=150) as vm:
         vm.enter("alice")
@@ -183,15 +203,15 @@ def exercise_installed(work, args, safe_graphics, apps, ext4, record):
         vm.enter("alice")
         vm.enter(FIRST_PASSWORD)
         wait(work, "voryael> ")
-        if ext4:
-            vm.enter("fsinfo /")
-            wait(work, "journal inode 8")
-            vm.enter("fscheck /")
-            wait(work, "ext4 checked: verify: 0 errors, 0 warnings")
-            vm.enter("fsinfo --system")
-            wait(work, "VoryaelRoot")
-            vm.enter("fscheck --system")
-            wait(work, "ext4 checked: verify: 0 errors, 0 warnings", 2)
+        vm.keys("meta_l-ret")
+        vm.enter("fsinfo /")
+        wait(work, "journal inode 8")
+        vm.enter("fscheck /")
+        wait(work, "ext4 checked: verify: 0 errors, 0 warnings")
+        vm.enter("fsinfo --system")
+        wait(work, "VoryaelRoot")
+        vm.enter("fscheck --system")
+        wait(work, "ext4 checked: verify: 0 errors, 0 warnings", 2)
         vm.enter("touch private")
         vm.enter("put private protected")
         vm.enter("cat private")
@@ -223,6 +243,7 @@ def exercise_installed(work, args, safe_graphics, apps, ext4, record):
         vm.enter("blair")
         vm.enter(SECOND_PASSWORD)
         wait(work, "voryael> ", prompts + 1)
+        vm.keys("meta_l-ret")
         vm.enter("cat private")
         wait(work, "cat: File not found")
         if apps:
@@ -230,20 +251,18 @@ def exercise_installed(work, args, safe_graphics, apps, ext4, record):
             wait(work, "SDK v1: private process; grants denied", 2)
         vm.enter("browser")
         expect_page(vm, (25, 32, 51))
-        if ext4:
-            vm.shot().save(work / "browser.png")
-            vm.keys("meta_l-ret")
-            vm.enter("logout")
-            wait(work, "Voryael Login", 4)
-            shutil.copyfile(work / "serial", work / "accounts.log")
-    if ext4:
-        from test_ext4_installer import inspect
-        with disk.open("rb") as file:
-            file.seek(2048*512)
-            locator = file.read(512)
-            assert system_update.read_root(file, locator, work / "logout-root.ext4") == record
-            for slot in (0, 1):
-                inspect(file, work, record, slot, "logout", apps=apps)
+        vm.shot().save(work / "browser.png")
+        vm.keys("meta_l-ret")
+        vm.enter("logout")
+        wait(work, "Voryael Login", 4)
+        shutil.copyfile(work / "serial", work / "accounts.log")
+    from test_ext4_installer import inspect
+    with disk.open("rb") as file:
+        file.seek(2048*512)
+        locator = file.read(512)
+        assert system_update.read_root(file, locator, work / "logout-root.ext4") == record
+        for slot in (0, 1):
+            inspect(file, work, record, slot, "logout", apps=apps)
     print("PASS: offline install, disk-only boot, authentication, session reset and private profiles")
     if safe_graphics:
         # Select the shipped second menu entry on this test's private disk.
@@ -260,6 +279,7 @@ def exercise_installed(work, args, safe_graphics, apps, ext4, record):
             vm.enter("alice")
             vm.enter(FIRST_PASSWORD)
             wait(work, "voryael> ")
+            vm.keys("meta_l-ret")
             vm.enter("gpu on")
             wait(work, "safe graphics: firmware only")
             if apps:
@@ -278,9 +298,14 @@ if __name__ == "__main__":
     storage.add_argument("--nvme", action="store_true")
     storage.add_argument("--sata", action="store_true")
     parser.add_argument("--kvm", action="store_true")
-    parser.add_argument("--manual", type=int, help="size of second profile in MiB on a disposable 256 MiB disk")
+    parser.add_argument("--fresh", action="store_true", help="bounded check on a new disposable disk")
+    parser.add_argument("--gb", type=int, choices=(64, 256, 512, 1000, 2000))
+    parser.add_argument("--manual", type=int, help="second profile in MiB (default target with this option: 256 MiB)")
     args = parser.parse_args()
+    size = args.gb * 10**9 if args.gb else (256 if args.manual is not None else 192) << 20
+    if args.manual is not None and not 16 <= args.manual <= (size >> 20) - 176:
+        parser.error("manual split must leave at least 16 MiB per profile")
     with tempfile.TemporaryDirectory() as work:
         exercise(args.iso.resolve(), Path(work), args.uefi, args.safe_graphics, args.apps,
                  nvme=args.nvme, sata=args.sata, manual=args.manual, kvm=args.kvm,
-                 disk_bytes=(256 if args.manual else 192)<<20)
+                 disk_bytes=size, fresh=args.fresh)

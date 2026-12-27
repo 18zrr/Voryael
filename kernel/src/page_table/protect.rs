@@ -7,13 +7,26 @@ use core::{arch::asm, ptr};
 const NX: u64 = 1 << 63;
 const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 const USER: u64 = 4;
-// At most 13 leaf tables for a 24 MiB image, plus the paths across a
-// possible 1 GiB and 512 GiB boundary. No early heap or frame references.
-static mut TABLES: [PageTable; 20] = [const { PageTable([0; 512]) }; 20];
+// Space for the direct map's read-only paths and the two private paths to
+// each BSS stack array. No allocation, and no edits to an AP's loader root.
+const CAPACITY: usize = 48;
+static mut TABLES: [PageTable; CAPACITY] = [const { PageTable([0; 512]) }; CAPACITY];
 extern "C" {
     static __text_start: u8;
     static __text_end: u8;
     static __data_start: u8;
+    static boot_stack_guard: u8;
+}
+
+/// Never borrow a stack as a whole: its bottom page is unmapped in both
+/// the image and the direct map, and its payload may hold live call frames.
+#[repr(C, align(4096))]
+pub(crate) struct Stack<const SIZE: usize> {
+    guard: [u8; 4096],
+    pub(crate) bytes: [u8; SIZE],
+}
+impl<const SIZE: usize> Stack<SIZE> {
+    pub(crate) const EMPTY: Self = Self { guard: [0; 4096], bytes: [0; SIZE] };
 }
 
 unsafe fn table(entry: u64) -> *mut u64 {
@@ -24,13 +37,13 @@ unsafe fn table(entry: u64) -> *mut u64 {
 /// the cache type (the PAT bit moves from bit 12 to bit 7 at 4 KiB).
 unsafe fn descend(parent: *mut u64, shift: usize, used: &mut usize) -> *mut u64 {
     let old = parent.read();
-    assert_ne!(old & PRESENT, 0, "missing direct map");
+    assert_ne!(old & PRESENT, 0, "missing kernel mapping");
     let first = ptr::addr_of_mut!(TABLES).cast::<PageTable>();
     let start = limine::physical(first as usize);
     if old & LARGE_PAGE == 0 && (start..start + *used as u64 * 4096).contains(&(old & ADDRESS)) {
         return table(old);
     }
-    assert!(*used < 20, "kernel alias table budget");
+    assert!(*used < CAPACITY, "kernel alias table budget");
     let dest = first.add(*used).cast::<u64>();
     *used += 1;
     let flags = if old & LARGE_PAGE == 0 {
@@ -48,8 +61,24 @@ unsafe fn descend(parent: *mut u64, shift: usize, used: &mut usize) -> *mut u64 
         }
         PRESENT | WRITABLE
     };
-    parent.write(limine::physical(dest as usize) | flags | NX);
+    // NX on the direct map is already inherited from the PML4. An image
+    // directory may cover both the bootstrap stack and executable text.
+    parent.write(limine::physical(dest as usize) | flags);
     dest
+}
+
+unsafe fn unmap_guard(root: *mut u64, used: &mut usize, addr: usize) {
+    assert_eq!(addr % 4096, 0);
+    let phys = limine::physical(addr);
+    for location in [addr, (phys + limine::hhdm_offset()) as usize] {
+        let mut leaf = root;
+        for shift in [39, 30, 21] {
+            leaf = descend(leaf.add((location >> shift) & 511), shift, used);
+        }
+        let entry = leaf.add((location >> 12) & 511);
+        assert_eq!(entry.read() & (ADDRESS | PRESENT | WRITABLE), phys | PRESENT | WRITABLE);
+        entry.write(0);
+    }
 }
 
 /// SAFETY: BSP only, on the high kernel stack before any secondary CPU is
@@ -96,6 +125,13 @@ pub(crate) unsafe fn install() {
             image = table(e);
         }
     }
+    unmap_guard(root, &mut used, ptr::addr_of!(boot_stack_guard) as usize);
+    for addr in crate::task::stack_guards().into_iter()
+        .chain((0..crate::cpu::LIMIT).flat_map(crate::cpu::stack_guards)) {
+        unmap_guard(root, &mut used, addr);
+    }
+    crate::allocator::install(root);
     asm!("mov cr3, {}", in(reg) limine::physical(root as usize), options(nostack));
     diagnostics::serial_puts("[memory] kernel W^X, RO aliases, NX direct map\n");
+    diagnostics::serial_puts("[memory] guarded bootstrap, task, RSP0 and IST stacks\n");
 }

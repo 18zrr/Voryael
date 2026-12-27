@@ -10,11 +10,12 @@
 //! notifications and received frames); data queues are allocated at
 //! runtime with a firmware command.
 
-use super::{param, time, Firmware, KResult, EAGAIN, EIO, EMSGSIZE, ENOMEM, ETIMEDOUT};
+use super::{EAGAIN, EIO, EMSGSIZE, ENOMEM, ETIMEDOUT, Firmware, KResult, ownership, param, time};
 use crate::pci::dma::DmaBuffer;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{Ordering, fence};
+pub(super) use ownership::{INT_HW_ERR, INT_SW_ERR, Packet};
 
 // CSR registers.
 pub const CSR_HW_IF_CONFIG_REG: u64 = 0x000;
@@ -68,9 +69,7 @@ const MSIX_HW_INT_IML: u32 = 1 << 1;
 
 pub const INT_ALIVE: u32 = 1 << 0;
 pub const INT_RF_KILL: u32 = 1 << 7;
-pub const INT_SW_ERR: u32 = 1 << 25;
 pub const INT_FH_TX: u32 = 1 << 27;
-pub const INT_HW_ERR: u32 = 1 << 29;
 pub const INT_FH_RX: u32 = 1 << 31;
 const INT_SW_RX: u32 = 1 << 3;
 
@@ -100,11 +99,7 @@ pub fn rb_size() -> usize {
 /// Number of receive buffers for `rb` byte buffers: 504 × 4 KiB or
 /// 256 × 16 KiB (always fewer than the ring holds).
 fn rx_bufs_for(rb: usize) -> usize {
-    if rb > RB_SIZE_4K {
-        256
-    } else {
-        RX_RING - 8
-    }
+    if rb > RB_SIZE_4K { 256 } else { RX_RING - 8 }
 }
 const CMD_QUEUE: usize = 128;
 const CMD_SLOT: usize = 4096;
@@ -125,20 +120,6 @@ const PRPH_SCRATCH_RB_SIZE_4K: u32 = 1 << 16;
 const PRPH_SCRATCH_RB_SIZE_EXT_16K: u32 = 10 << 20;
 const PRPH_SCRATCH_MTR_MODE: u32 = 1 << 17;
 const PRPH_MTR_FORMAT_256B: u32 = 0xC0000;
-
-/// A received firmware packet: header fields plus payload.
-pub struct Packet {
-    pub cmd: u8,
-    pub group: u8,
-    pub seq: u16,
-    pub data: Vec<u8>,
-}
-
-impl Packet {
-    pub fn is_notification(&self) -> bool {
-        self.seq & 0x8000 != 0
-    }
-}
 
 /// A TFD ring with a byte-count table and one bounce buffer per slot.
 pub struct TxQueue {
@@ -204,11 +185,8 @@ impl TxQueue {
 
     /// Mark everything up to (not including) `idx` as done.
     pub fn reclaim_to(&mut self, idx: u32) {
-        // The scheduler reports a 12-bit SSN. A stale completion from
-        // another lap of a shorter ring must not free a live descriptor.
-        let delta = idx.wrapping_sub(self.read) & 0xfff;
-        if delta != 0 && delta <= self.used() as u32 {
-            self.read = (self.read + delta) & TFD_INDEX_MASK;
+        if let Some(next) = ownership::progress(self.read, self.write, idx) {
+            self.read = next;
             self.progress_ms = super::now();
         }
     }
@@ -242,18 +220,22 @@ impl TxQueue {
         put(&self.bufs, off, data);
         let tb0 = data.len().min(FIRST_TB);
         put(&self.first_tb, idx * 64, &data[..tb0]);
-        let mut tbs: Vec<(u64, u16)> =
-            alloc::vec![(self.first_tb.phys() + (idx * 64) as u64, tb0 as u16)];
+        let mut parts = [(0u64, 0u16); 3];
+        parts[0] = (self.first_tb.phys() + (idx * 64) as u64, tb0 as u16);
+        let mut count = 1;
         let split = split.clamp(tb0, data.len());
         if split > tb0 {
-            tbs.push((self.bufs.phys() + (off + tb0) as u64, (split - tb0) as u16));
+            parts[count] = (self.bufs.phys() + (off + tb0) as u64, (split - tb0) as u16);
+            count += 1;
         }
         if data.len() > split {
-            tbs.push((
+            parts[count] = (
                 self.bufs.phys() + (off + split) as u64,
                 (data.len() - split) as u16,
-            ));
+            );
+            count += 1;
         }
+        let tbs = &parts[..count];
         let t = idx * TFD_SIZE;
         put(&self.tfds, t, &[0u8; TFD_SIZE]);
         put(&self.tfds, t, &(tbs.len() as u16).to_le_bytes());
@@ -442,7 +424,7 @@ impl Trans {
     }
 
     /// Take ownership of the device from the platform (ME/CSME).
-    fn prepare_card_hw(&self) -> bool {
+    pub(super) fn prepare_card_hw(&self) -> bool {
         if self.set_hw_ready() {
             return true;
         }
@@ -479,13 +461,13 @@ impl Trans {
         Ok(())
     }
 
-    /// Stop DMA and reset the device (also used on shutdown).
-    pub fn stop(&mut self) {
+    /// Keep all DMA storage intact until both this and the owner's PCI
+    /// transaction drain succeed, including timeouts during firmware boot.
+    pub(super) fn quiesce(&self) -> bool {
         self.w(CSR_INT_MASK, 0);
         self.w(CSR_INT, 0xFFFF_FFFF);
         self.w(CSR_FH_INT_STATUS, 0xFFFF_FFFF);
-        // PCI bus mastering has already been disabled by the owner.
-        // Drain the receive engine and request a master stop before reset.
+        let mut idle = true;
         if self.rx_stocked {
             if self.write_umac_prph(0xa07880, 0).is_err()
                 || !time::wait_until(10, || {
@@ -493,19 +475,36 @@ impl Trans {
                     status != u32::MAX && status & (1 << 31) != 0
                 })
             {
+                idle = false;
                 log!("[iwlwifi] RX DMA did not go idle before reset");
             }
         }
         self.set(CSR_RESET, RESET_STOP_MASTER);
         if !self.poll(CSR_RESET, RESET_MASTER_DISABLED, 10) {
+            idle = false;
             log!("[iwlwifi] master stop timeout")
         }
         self.sw_reset();
         self.clear(CSR_GP_CNTRL, GP_CNTRL_INIT_DONE);
+        let reset = time::wait_until(10, || {
+            let control = self.r(CSR_GP_CNTRL);
+            let reset = self.r(CSR_RESET);
+            control & GP_CNTRL_INIT_DONE == 0
+                && reset & RESET_SW_RESET == 0
+                && control & 0xffff_fff0 != 0xa5a5_a5a0
+                && reset & 0xffff_fff0 != 0xa5a5_a5a0
+        });
+        if !reset {
+            log!("[iwlwifi] reset did not complete");
+        }
+        idle && reset
+    }
+
+    pub(super) fn release(&mut self) {
         self.iml = None;
         self.fault = false;
-        self.pending.clear();
         self.rx_stocked = false;
+        self.rx_bufs.zero();
         self.cmdq.bufs.zero();
         self.cmdq.first_tb.zero();
         self.ctxt = None;
@@ -518,11 +517,7 @@ impl Trans {
     /// Wake the NIC, lay out the boot structures and start the firmware.
     /// Returns once the ALIVE interrupt fired (the ALIVE packet itself
     /// follows on the RX ring).
-    pub fn start_fw(&mut self, fw: &Firmware) -> KResult<()> {
-        if !self.prepare_card_hw() {
-            log!("[iwlwifi] device not ready (owned by the platform?)");
-            return Err(EIO);
-        }
+    pub fn start_fw(&mut self, fw: &Firmware<'_>) -> KResult<()> {
         self.sw_reset();
         self.apm_init()?;
         self.w(CSR_INT, 0xFFFF_FFFF);
@@ -546,12 +541,20 @@ impl Trans {
         // Firmware sections in DRAM.
         let mut dram = Vec::new();
         let scratch = DmaBuffer::new(PRPH_SCRATCH_SIZE).ok_or(ENOMEM)?;
-        let groups: [(&[super::fw::Section], usize); 3] =
+        let groups: [(&[super::fw::Section<'_>], usize); 3] =
             [(&fw.umac, 0), (&fw.lmac, 1), (&fw.paging, 2)];
+        if groups
+            .iter()
+            .any(|(sections, _)| sections.len() > MAX_DRAM_ENTRY)
+        {
+            return Err(EIO);
+        }
+        dram.try_reserve_exact(groups.iter().map(|(sections, _)| sections.len()).sum())
+            .map_err(|_| ENOMEM)?;
         for (secs, which) in groups {
             for (i, s) in secs.iter().enumerate() {
                 let b = DmaBuffer::new(s.data.len()).ok_or(ENOMEM)?;
-                put(&b, 0, &s.data);
+                put(&b, 0, s.data);
                 put64(
                     &scratch,
                     PRPH_SCRATCH_DRAM + (which * MAX_DRAM_ENTRY + i) * 8,
@@ -591,7 +594,7 @@ impl Trans {
         put(&ctxt, 0x60, &(PRPH_SCRATCH_SIZE as u32).to_le_bytes());
 
         let iml = DmaBuffer::new(fw.iml.len()).ok_or(ENOMEM)?;
-        put(&iml, 0, &fw.iml);
+        put(&iml, 0, fw.iml);
 
         // Pin everything before exposing addresses. In particular a failed
         // peripheral-access request must leave these buffers owned until reset.
@@ -640,7 +643,6 @@ impl Trans {
             );
             return Err(ETIMEDOUT);
         }
-        self.iml = None;
         self.restock_all();
         Ok(())
     }
@@ -658,9 +660,16 @@ impl Trans {
     }
 
     /// Keep section DMA, including paging, pinned until reset.
-    pub fn fw_alive(&mut self) {
-        self.w(CSR_INT, 0xFFFF_FFFF);
+    pub fn fw_alive(&mut self) -> KResult<()> {
+        if ownership::firmware_error(self.ack_interrupts()) {
+            self.fault = true;
+            return Err(EIO);
+        }
+        // The ALIVE notification and any required PNVM acceptance have
+        // now been checked. The loader is no longer device-owned.
+        self.iml = None;
         self.unmask();
+        Ok(())
     }
 
     /// The BSP acknowledges causes; the ISR only counts and sends EOI.
@@ -722,7 +731,7 @@ impl Trans {
 
     /// Collect every completed RX buffer into `pending`.
     pub fn rx(&mut self) {
-        if !self.rx_stocked {
+        if self.fault || !self.rx_stocked {
             return;
         }
         let closed = self.rb_stts.read::<u16>(0) as usize % RX_RING;
@@ -758,21 +767,26 @@ impl Trans {
                         self.fault = true;
                         return;
                     }
-                    if self.pending.len() >= 256 {
+                    // This is a transport error even if a normal completion
+                    // arrived in the same batch. No command slot may be
+                    // reclaimed until the owner has fenced the engine.
+                    let Some(mut packet) =
+                        Packet::header(buf[4], buf[5], u16::from_le_bytes([buf[6], buf[7]]))
+                    else {
+                        self.fault = true;
+                        log!("[iwlwifi] firmware reported a command error");
+                        return;
+                    };
+                    if self.pending.len() >= 256
+                        || self.pending.try_reserve(1).is_err()
+                        || packet.data.try_reserve_exact(len - 4).is_err()
+                    {
                         self.fault = true;
                         return;
                     }
-                    let mut data = alloc::vec![0;len-4];
-                    self.rx_bufs.load(base + 8, &mut data);
-                    self.pending.push_back(Packet {
-                        cmd: buf[4],
-                        // Group 1 holds the legacy commands with the wide
-                        // header (DEF_ID): they are group 0's (Linux matches
-                        // either way).
-                        group: if buf[5] == 1 { 0 } else { buf[5] },
-                        seq: u16::from_le_bytes([buf[6], buf[7]]),
-                        data,
-                    });
+                    packet.data.resize(len - 4, 0);
+                    self.rx_bufs.load(base + 8, &mut packet.data);
+                    self.pending.push_back(packet);
                 }
                 self.post_rb(vid);
                 n += 1;
@@ -782,6 +796,29 @@ impl Trans {
         if n > 0 {
             self.update_rx_wptr();
         }
+    }
+
+    fn received(&mut self, group: u8, cmd: u8, seq: Option<u16>) -> KResult<Option<usize>> {
+        self.rx();
+        if self.fault {
+            return Err(EIO);
+        }
+        let causes = self.r(CSR_INT);
+        ownership::completion(&self.pending, causes, group, cmd, seq).map_err(|_| {
+            self.fault = true;
+            log!("[iwlwifi] invalid completion for {group:02x}.{cmd:02x} CSR_INT={causes:#x}");
+            EIO
+        })
+    }
+
+    /// Do this before the initiating command or PNVM doorbell. The
+    /// notification may arrive before the synchronous reply is collected.
+    pub(super) fn expect_new(&mut self, group: u8, cmd: u8) -> KResult<()> {
+        if self.received(group, cmd, None)?.is_some() {
+            self.fault = true;
+            return Err(EIO);
+        }
+        Ok(())
     }
 
     /// Send a host command and wait for its response. Notifications that
@@ -800,11 +837,18 @@ impl Trans {
         // The sequence uses the low byte of the running hardware pointer,
         // independent of the host ring's (smaller) descriptor index.
         let seq = (self.cmdq.write & 0xff) as u16;
+        // Collect any response already in the ring before the eight-bit
+        // sequence is reused. Such a response cannot belong to this TFD.
+        if self.received(group, cmd, Some(seq))?.is_some() || self.cmdq.used() != 0 {
+            self.fault = true;
+            return Err(EIO);
+        }
         // With the wide command header the firmware takes the legacy
         // commands in group 1 (Linux iwl_trans_send_cmd: DEF_ID); in group
         // 0 it asserts BAD_COMMAND. REPLY_ERROR (0x2) keeps group 0.
         let wire_group = if group == 0 && cmd != 0x2 { 1 } else { group };
-        let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(8 + data.len()));
+        let mut buf = zeroize::Zeroizing::new(Vec::new());
+        buf.try_reserve_exact(8 + data.len()).map_err(|_| ENOMEM)?;
         buf.push(cmd);
         buf.push(wire_group);
         buf.extend_from_slice(&seq.to_le_bytes());
@@ -817,59 +861,17 @@ impl Trans {
         self.w(HBUS_TARG_WRPTR, self.cmdq.write);
         let deadline = time::Deadline::after_ms(timeout_ms);
         loop {
-            self.rx();
-            if self.fault {
-                return Err(EIO);
-            }
-            if let Some(pos) = self.pending.iter().position(|p| {
-                !p.is_notification()
-                    && p.cmd == cmd
-                    && p.group == (if group == 1 { 0 } else { group })
-                    && p.seq == seq
-            }) {
+            if let Some(pos) = self.received(group, cmd, Some(seq))? {
                 let p = self.pending.remove(pos).unwrap();
                 self.cmdq.reclaim_one();
                 self.cmdq.bufs.store(idx * CMD_SLOT, &[0; CMD_SLOT]);
                 self.cmdq.first_tb.store(idx * 64, &[0; 64]);
                 return Ok(p.data);
             }
-            if let Some(pos) = self
-                .pending
-                .iter()
-                .position(|p| p.cmd == 0x2 && p.group == 0)
-            {
-                let p = self.pending.remove(pos).unwrap();
-                // An asynchronous firmware error does not transfer buffer
-                // ownership. Quiesce before reusing this command slot.
-                self.fault = true;
-                let le = |o: usize| {
-                    p.data
-                        .get(o..o + 4)
-                        .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
-                };
-                log!(
-                    "[iwlwifi] command {:02x}.{:02x} rejected: error {:#x} (cmd {:#x}, seq {:#x})",
-                    group,
-                    cmd,
-                    le(0),
-                    le(4),
-                    le(12)
-                );
-                return Err(EIO);
-            }
             if deadline.expired() {
                 self.fault = true;
                 log!("[iwlwifi] command {:02x}.{:02x} timed out", group, cmd);
                 return Err(ETIMEDOUT);
-            }
-            if self.r(CSR_INT) & (INT_SW_ERR | INT_HW_ERR) != 0 {
-                self.fault = true;
-                log!(
-                    "[iwlwifi] firmware error while waiting for {:02x}.{:02x}",
-                    group,
-                    cmd
-                );
-                return Err(EIO);
             }
             time::delay_us(100);
         }
@@ -879,22 +881,12 @@ impl Trans {
     pub fn wait_notif(&mut self, group: u8, cmd: u8, timeout_ms: u64) -> KResult<Vec<u8>> {
         let deadline = time::Deadline::after_ms(timeout_ms);
         loop {
-            self.rx();
-            if self.fault {
-                return Err(EIO);
-            }
-            if let Some(pos) = self
-                .pending
-                .iter()
-                .position(|p| p.is_notification() && p.group == group && p.cmd == cmd)
-            {
+            if let Some(pos) = self.received(group, cmd, None)? {
                 return Ok(self.pending.remove(pos).unwrap().data);
             }
             if deadline.expired() {
+                self.fault = true;
                 return Err(ETIMEDOUT);
-            }
-            if self.r(CSR_INT) & (INT_SW_ERR | INT_HW_ERR) != 0 {
-                return Err(EIO);
             }
             time::delay_us(200);
         }
@@ -906,16 +898,17 @@ impl Trans {
     pub fn tx(
         q: &mut TxQueue,
         mmio: u64,
-        cmd: &[u8],
+        cmd: &mut [u8],
         tb1_end: usize,
         frame_len: u16,
     ) -> KResult<()> {
         // The command header carries the queue/index pair the firmware
         // echoes back in the TX response.
         let seq = ((q.id & 0x1F) << 8) | (q.next_index() as u16 & 0xFF);
-        let mut c = cmd.to_vec();
-        c[2..4].copy_from_slice(&seq.to_le_bytes());
-        q.enqueue(&c, tb1_end, Some(frame_len))?;
+        cmd.get_mut(2..4)
+            .ok_or(EMSGSIZE)?
+            .copy_from_slice(&seq.to_le_bytes());
+        q.enqueue(cmd, tb1_end, Some(frame_len))?;
         w32(mmio + HBUS_TARG_WRPTR, q.write | ((q.id as u32) << 16));
         Ok(())
     }

@@ -12,6 +12,9 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 
 #[no_mangle]
 pub extern "C" fn window_main() -> i32 {
+    if sdk::key() != -13 {
+        return 2;
+    }
     if !sdk::present(&PIXELS) {
         sdk::write(b"window denied\n");
         return 1;

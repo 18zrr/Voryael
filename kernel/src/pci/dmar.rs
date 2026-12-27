@@ -9,8 +9,29 @@ pub(crate) struct Description {
 impl Description {
     pub fn covers(&self, bus: u8, slot: u8, function: u8) -> bool {
         let n = 8 * slot as usize + function as usize;
-        bus == 0 && n < 256 && self.endpoints[n / 64] & (1 << (n % 64)) != 0
+        bus == 0 && slot < 32 && function < 8 && self.endpoints[n / 64] & (1 << (n % 64)) != 0
     }
+}
+
+/// CAP.ND is a two-bit increment in the width of the domain ID, starting
+/// at four bits. The all-ones encoding is reserved. Keep DID 0 unused.
+pub(crate) fn max_id(cap: u32) -> Option<usize> {
+    let nd = cap & 7;
+    (nd <= 6).then(|| (1usize << (4 + 2 * nd)) - 1)
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_domain_id_width_and_scope() {
+    for (nd, limit) in [15, 63, 255, 1023, 4095, 16383, 65535].into_iter().enumerate() {
+        assert_eq!(max_id(0x7ff8 | nd as u32), Some(limit));
+    }
+    assert_eq!(max_id(7), None);
+    let all = Description { base: 4096, endpoints: [u64::MAX; 4] };
+    assert!(all.covers(0, 31, 7));
+    assert!(!all.covers(0, 32, 0));
+    assert!(!all.covers(0, 0, 8));
+    assert!(!all.covers(1, 0, 0));
 }
 pub(crate) fn unit(table: &[u8]) -> Option<Description> {
     let d = table.get(48..)?;

@@ -1,7 +1,7 @@
 //! Trusted Browser controls live outside the pixels supplied by web content.
 use super::*;
 use crate::native::desktop::{self, event};
-use alloc::string::String;
+use arrayvec::ArrayString;
 
 const BAR: usize = 38;
 const BUTTON: usize = 38;
@@ -35,7 +35,7 @@ pub(super) fn viewport(w: &Window) -> Rect {
 
 #[derive(Default)]
 pub(super) struct Controls {
-    address: Option<String>,
+    address: Option<ArrayString<2048>>,
     selected: bool,
 }
 
@@ -48,7 +48,11 @@ impl Controls {
     }
 
     fn edit(&mut self) {
-        self.address = Some(desktop::chrome(|url, _, _, _, _| url.into()));
+        // Enter address mode even under heap pressure: typed URLs must
+        // never fall through to the page's keyboard handler.
+        let mut address = ArrayString::new();
+        desktop::chrome(|url, _, _, _, _| address.push_str(url));
+        self.address = Some(address);
         self.selected = true;
         invalidate();
     }
@@ -138,39 +142,44 @@ impl Controls {
                 status,
                 palette.muted,
             );
-            let label = match self.address.as_deref() {
-                Some(input) => alloc::format!("{input}|"),
-                None => alloc::format!("{tab}/{count}   {url}"),
+            let prefix = TextBuffer::formatted(format_args!("{tab}/{count}   "));
+            let (before, mut shown, after) = match self.address.as_deref() {
+                Some(input) => ("", input, "|"),
+                None => (prefix.as_str(), url, ""),
             };
             // While editing a long URL keep the caret in view. Otherwise
             // retain the leading origin instead of showing the URL tail.
-            let mut shown = label.as_str();
             if self.address.is_some() && !self.selected {
-                let mut room = address.w.saturating_sub(16) as i32;
-                let mut start = label.len();
-                for (i, c) in label.char_indices().rev() {
-                    room -= ui_art::text_width(&label[i..i + c.len_utf8()]);
+                let mut room = address.w.saturating_sub(16) as i32 - ui_art::text_width(after);
+                let mut start = shown.len();
+                for (i, c) in shown.char_indices().rev() {
+                    room -= ui_art::text_width(&shown[i..i + c.len_utf8()]);
                     if room < 0 {
                         break;
                     }
                     start = i;
                 }
-                shown = &label[start..];
+                shown = &shown[start..];
             }
-            draw_text(
-                frame,
-                stride,
-                height,
-                x + 8,
-                top + 6,
-                address.right() - 6,
-                shown,
-                if self.selected {
-                    palette.good
-                } else {
-                    palette.fg
-                },
-            );
+            let color = if self.selected {
+                palette.good
+            } else {
+                palette.fg
+            };
+            let mut left = x + 8;
+            for part in [before, shown, after] {
+                draw_text(
+                    frame,
+                    stride,
+                    height,
+                    left,
+                    top + 6,
+                    address.right() - 6,
+                    part,
+                    color,
+                );
+                left += ui_art::text_width(part);
+            }
             if let Some(reason) = error {
                 rounded_rect(
                     frame,
@@ -205,8 +214,10 @@ impl Controls {
                 } else {
                     event::FORWARD
                 };
-                desktop::input(kind, 0, 0, 0, "");
-                self.address = None;
+                if desktop::input(kind, 0, 0, 0, "") {
+                    self.address = None;
+                    self.selected = false;
+                }
             }
             return;
         }
@@ -230,8 +241,10 @@ impl Controls {
             };
             if let Some(kind) = action {
                 if e.pressed && !e.repeat {
-                    desktop::input(kind, 0, 0, 0, "");
-                    self.address = None;
+                    if desktop::input(kind, 0, 0, 0, "") {
+                        self.address = None;
+                        self.selected = false;
+                    }
                 }
                 return;
             }
@@ -242,7 +255,9 @@ impl Controls {
             }
             match e.key {
                 Key::Enter => {
-                    desktop::input(event::NAVIGATE, 0, 0, 0, input);
+                    if !desktop::input(event::NAVIGATE, 0, 0, 0, input) {
+                        return;
+                    }
                     self.address = None;
                 }
                 Key::Escape => self.address = None,
@@ -254,15 +269,13 @@ impl Controls {
                     if self.selected {
                         input.clear();
                     }
-                    for byte in crate::clipboard::text()
-                        .bytes()
-                        .filter(|b| (32..=126).contains(b))
-                    {
-                        if input.len() >= 2048 {
-                            break;
+                    crate::clipboard::read(|text| {
+                        for byte in text.bytes().filter(|b| (32..=126).contains(b)) {
+                            if input.try_push(byte as char).is_err() {
+                                break;
+                            }
                         }
-                        input.push(byte as char);
-                    }
+                    });
                 }
                 Key::Backspace => {
                     if self.selected {
@@ -353,8 +366,10 @@ impl Wm {
                     ACTIONS.get(offset / BUTTON)
                 };
                 if let Some((_, action)) = action {
-                    desktop::input(*action, 0, 0, 0, "");
-                    self.browser_controls.address = None;
+                    if desktop::input(*action, 0, 0, 0, "") {
+                        self.browser_controls.address = None;
+                        self.browser_controls.selected = false;
+                    }
                 } else if !second_row {
                     self.browser_controls.edit();
                 }
@@ -386,6 +401,7 @@ impl Wm {
         match e.kind {
             mouse::EVENT_BUTTON_DOWN => {
                 self.browser_controls.address = None;
+                self.browser_controls.selected = false;
                 self.browser_buttons |= e.button;
                 desktop::input(event::POINTER_DOWN, x, y, button, "");
             }
@@ -393,7 +409,9 @@ impl Wm {
                 self.browser_buttons &= !e.button;
                 desktop::input(event::POINTER_UP, x, y, button, "");
             }
-            mouse::EVENT_MOVE => desktop::input(event::POINTER_MOVE, x, y, 0, ""),
+            mouse::EVENT_MOVE => {
+                desktop::input(event::POINTER_MOVE, x, y, 0, "");
+            }
             mouse::EVENT_PAN | mouse::EVENT_WHEEL => {
                 let direction = match (e.kind == mouse::EVENT_PAN, e.scroll > 0) {
                     (false, true) => 4,

@@ -69,6 +69,7 @@ impl Record {
         words[3] = cs & 0xffff | (error & 0xffff) << 16;
         words[4] = flags & 0x003f_7fd7;
         words[5] = crate::timer::ticks();
+        words[29] = u64::from_le_bytes(*b"TEXTREL1");
         if let Some(id) = super::build_id() {
             for (i, &byte) in id.iter().enumerate() {
                 words[6 + i / 8] |= (byte as u64) << (8 * (i % 8));
@@ -79,7 +80,7 @@ impl Record {
 
     /// The winner of FATAL is the sole writer. Retain the previous slot
     /// until a later boot; publish the new marker only after the checksum.
-    pub(super) fn publish(mut self) {
+    pub(super) fn publish(&mut self) {
         let dest = DEST.load(Acquire);
         if dest == 0 { return; }
         self.0[0] = SEQUENCE.load(Relaxed);

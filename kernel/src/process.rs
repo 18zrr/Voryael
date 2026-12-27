@@ -47,106 +47,26 @@ pub fn check_boot_images() {
     log::serial_puts("[elfcheck] complete (images not executed)\n");
 }
 
-/// Application state at the last broker handoff.
-#[derive(Debug, Clone, Copy)]
-pub enum ProcessState {
-    Running,
-    Waiting,
-    Terminated,
-}
-
-/// Snapshot only. Execution registers and address spaces live with their
-/// owners, never behind the registry lock.
-#[derive(Debug, Clone, Copy)]
-pub struct Process {
-    pub id: u32,
-    pub name: &'static str,
-    pub state: ProcessState,
-    pub parent: u32,
-    pub uid: u16,
-    pub stack_pointer: usize,
-    pub program_counter: usize,
-}
-
-impl Process {
-    /// Create a new process
-    pub fn new(id: u32, name: &'static str) -> Self {
-        Process {
-            id,
-            name,
-            state: ProcessState::Running,
-            parent: 0,
-            uid: 0,
-            stack_pointer: 0,
-            program_counter: 0,
-        }
-    }
-}
-
-/// Bounded process inventory. PID zero is reserved; a stale identifier must
-/// not become valid again after the slot is recycled.
-pub struct ProcessManager {
-    processes: [Option<Process>; 32], // Max 32 processes
-    next_id: u32,
-}
-
-impl ProcessManager {
-    /// Create a new process manager  
-    pub const fn new() -> Self {
-        ProcessManager {
-            processes: [None; 32],
-            next_id: 1,
-        }
-    }
-
-    /// Create a new process
-    pub fn create_process(&mut self, name: &'static str) -> u32 {
-        self.register(name, 0, 0).unwrap_or(0)
-    }
-
-    fn register(&mut self, name: &'static str, parent: u32, uid: u16) -> Option<u32> {
-        if parent != 0 && self.get_process(parent)?.uid != uid { return None; }
-        let slot = self.processes.iter_mut().find(|p| p.is_none())?;
-        let id = self.next_id;
-        if id > i32::MAX as u32 { return None; }
-        self.next_id += 1;
-        *slot = Some(Process { parent, uid, ..Process::new(id, name) });
-        Some(id)
-    }
-
-    /// Get a process by ID  
-    pub fn get_process(&self, id: u32) -> Option<&Process> {
-        for process in &self.processes {
-            if let Some(p) = process {
-                if p.id == id {
-                    return Some(p);
-                }
-            }
-        }
-        None
-    }
-
-    /// Terminate a process by ID
-    pub fn terminate_process(&mut self, id: u32) -> bool {
-        for i in 0..32 {
-            if let Some(p) = &self.processes[i] {
-                if p.id == id {
-                    self.processes[i] = None;
-                    return true;
-                }
-            }
-        }
-        false
-    }
-}
+#[path = "process_table.rs"]
+mod table;
+pub use table::{Limits, Process, ProcessManager, ProcessState};
+#[cfg(feature = "native-run")]
+pub(crate) use table::vacant;
 
 static PROCESS_MANAGER: crate::sync::SpinLock<ProcessManager> =
     crate::sync::SpinLock::new(ProcessManager::new());
 
 /// Initialize the process management system 
 pub fn init_process_manager() {
+    if let Some(limits) = Limits::parse(crate::limine::cmdline()) {
+        PROCESS_MANAGER.lock().limits = limits;
+    } else {
+        crate::diagnostics::println("[process] invalid limits, using defaults");
+    }
     crate::diagnostics::println("Process manager initialized");
 }
+
+pub(crate) fn limits() -> Limits { PROCESS_MANAGER.lock().limits }
 
 /// Create a new process
 pub fn create_new_process(name: &'static str) -> u32 {
@@ -161,14 +81,30 @@ pub(crate) struct Lease(u32);
 #[cfg(feature = "native-run")]
 impl Lease {
     pub(crate) fn new(name: &'static str, parent: u32, uid: i64) -> Result<Self, &'static str> {
+        Self::in_job(name, parent, uid, None)
+    }
+    pub(crate) fn in_job(name: &'static str, parent: u32, uid: i64,
+                         leader: Option<u32>) -> Result<Self, &'static str> {
         let owner = u16::try_from(uid).ok().filter(|v| *v != 0).ok_or("no user session")?;
-        PROCESS_MANAGER.lock().register(name, parent, owner).map(Self).ok_or("cannot register process")
+        PROCESS_MANAGER.lock().register(name, parent, owner, leader).map(Self).ok_or("cannot register process")
     }
     pub(crate) fn id(&self) -> u32 { self.0 }
+    pub(crate) fn fork(&self) -> Result<Self, i64> {
+        PROCESS_MANAGER.lock().fork(self.0).map(Self).ok_or(-11)
+    }
+    pub(crate) fn exit(&self) { PROCESS_MANAGER.lock().exit(self.0); }
+    pub(crate) fn info(&self) -> Process {
+        *PROCESS_MANAGER.lock().get_process(self.0).expect("live process")
+    }
     pub(crate) fn state(&self, state: ProcessState) {
+        PROCESS_MANAGER.lock().get_mut(self.0).expect("live process").state = state;
+    }
+    pub(crate) fn account(&self, threads: usize, runtime_tsc: u64, migrations: u64) {
         let mut table = PROCESS_MANAGER.lock();
-        let p = table.processes.iter_mut().flatten().find(|p| p.id == self.0).unwrap();
-        p.state = state;
+        let p = table.get_mut(self.0).expect("live process");
+        p.threads = threads;
+        p.runtime_tsc = p.runtime_tsc.saturating_add(runtime_tsc);
+        p.migrations = p.migrations.saturating_add(migrations);
     }
 }
 
@@ -180,10 +116,14 @@ impl Drop for Lease {
 }
 
 pub(crate) fn report() {
-    let rows = PROCESS_MANAGER.lock().processes;
-    crate::diagnostics::println(&alloc::format!("[process] active={}", rows.iter().flatten().count()));
-    for p in rows.iter().flatten() {
-        crate::diagnostics::println(&alloc::format!(
-            "[process] pid={} parent={} uid={} {:?} {}", p.id, p.parent, p.uid, p.state, p.name));
+    // The BSP brokers lifecycle changes. Copy one row at a time and
+    // release the registry lock before entering the console.
+    let count = PROCESS_MANAGER.lock().processes.len();
+    crate::diagnostics::record(format_args!("[process] active={count}\n"), true);
+    for i in 0..count {
+        let Some(p) = PROCESS_MANAGER.lock().processes.get(i).copied() else { break };
+        crate::diagnostics::record(format_args!(
+            "[process] pid={} parent={} uid={} {:?} {} group={} session={} threads={} runtime_tsc={} migrations={}\n",
+            p.id, p.parent, p.uid, p.state, p.name, p.group, p.session, p.threads, p.runtime_tsc, p.migrations), true);
     }
 }

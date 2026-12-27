@@ -1,11 +1,11 @@
 //! Opt-in secondary VirtIO GPU scanout. CPU composition remains authoritative.
-use super::queue::Queue;
+use super::{queue::Queue, scanout::{Scanout, MAX_PIXELS}};
 use crate::{
-    framebuffer as fb, limine,
-    pci::device::{Dma, Result},
+    framebuffer as fb, wm::Viewport,
+    pci::device::{Dma, Identity, Result},
     sync::SpinLock,
 };
-use alloc::{format, string::String, vec::Vec};
+use alloc::{format, string::String};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use voryael_ui::geometry::Rect;
 
@@ -23,7 +23,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 
 struct Gpu {
     queue: Queue,
-    backing: Vec<u32>,
+    backing: Scanout,
     probe: Dma,
     width: usize,
     height: usize,
@@ -37,8 +37,19 @@ struct Gpu {
     blit: bool,
     blits: u64,
     enabled_heads: u16,
+    quarantined: bool,
 }
 impl Gpu {
+    fn new(queue: Queue) -> Result<Self> {
+        Ok(Self {
+            probe: Dma::new(queue.identity.function, true)?,
+            queue, backing: Scanout::default(),
+            width: 0, height: 0, head: 0, scale: 1, firmware_scale: 1,
+            extend: false, left: false, edid: false, submissions: 0,
+            blit: false, blits: 0, enabled_heads: 0, quarantined: false,
+        })
+    }
+
     fn geometry(&self) -> (usize, usize) {
         let (w, h) = (self.width / self.scale, self.height / self.scale);
         if self.extend {
@@ -58,8 +69,10 @@ impl Gpu {
             0
         }
     }
-    fn configure(&mut self) -> Result<()> {
+    fn configure(&mut self) -> Result<Viewport> {
         self.queue.start()?;
+        // start() successfully reset the previous queue and all resources.
+        self.backing = Scanout::default();
         self.queue.cmd(0x100, 0, &[], 0x1101, 408)?;
         self.enabled_heads = (0..16)
             .filter(|i| self.queue.response(6 + 6 * i + 4) != 0)
@@ -80,7 +93,7 @@ impl Gpu {
             || !(480..=super::MAX_HEIGHT).contains(&h)
             || self.width > 3840
             || self.height > 2160
-            || self.width * self.height > 3_145_728
+            || self.width * self.height > MAX_PIXELS
         {
             return Err("unsupported output geometry");
         }
@@ -96,13 +109,10 @@ impl Gpu {
                 && edid[..8] == [0, 255, 255, 255, 255, 255, 255, 0]
                 && edid.iter().fold(0u8, |a, b| a.wrapping_add(*b)) == 0;
         }
-        self.backing.clear();
+        let viewport = Viewport::prepare(w, h, true)?;
         let scale = if self.blit { self.scale } else { 1 };
         let pixels = (self.width / scale) * (self.height / scale);
-        self.backing
-            .try_reserve_exact(pixels)
-            .map_err(|_| "insufficient scanout memory")?;
-        self.backing.resize(pixels, 0);
+        self.backing = Scanout::new(self.queue.identity.function, pixels)?;
         let w = self.width as u32;
         let h = self.height as u32;
         self.queue.cmd(0x101, 0, &[RESOURCE, 2, w, h], OK, 24)?;
@@ -145,25 +155,10 @@ impl Gpu {
         } else {
             RESOURCE
         };
-        // The global allocator's arena is in the contiguous Limine kernel image.
-        let phys = limine::physical(self.backing.as_ptr() as usize);
-        self.queue.cmd(
-            0x106,
-            0,
-            &[
-                upload,
-                1,
-                phys as u32,
-                (phys >> 32) as u32,
-                pixels as u32 * 4,
-                0,
-            ],
-            OK,
-            24,
-        )?;
+        self.backing.attach(&mut self.queue, upload)?;
         self.queue
             .cmd(0x103, 0, &[0, 0, w, h, self.head, RESOURCE], OK, 24)?;
-        Ok(())
+        Ok(viewport)
     }
     fn paint(&mut self, frame: &[u32], stride: usize, r: Rect) -> Result<()> {
         if stride == 0 {
@@ -196,7 +191,7 @@ impl Gpu {
             for j in 0..r.h {
                 let src = (sy + j) * stride + r.x as usize;
                 let dst = (sy + j) * pitch + sx;
-                self.backing[dst..dst + r.w].copy_from_slice(&frame[src..src + r.w]);
+                self.backing.row(dst, &frame[src..src + r.w], 1);
             }
             let offset = ((sy * pitch + sx) * 4) as u32;
             let (sx, sy, sw, sh) = (sx as u32, sy as u32, r.w as u32, r.h as u32);
@@ -266,14 +261,7 @@ impl Gpu {
             let src = &frame[src..src + r.w];
             for sub in 0..self.scale {
                 let dst = (y + row * self.scale + sub) * self.width + x;
-                let dst = &mut self.backing[dst..dst + width];
-                if self.scale == 1 {
-                    dst.copy_from_slice(src)
-                } else {
-                    for (&pixel, block) in src.iter().zip(dst.chunks_exact_mut(self.scale)) {
-                        block.fill(pixel);
-                    }
-                }
+                self.backing.row(dst, src, self.scale);
             }
         }
         let rect = [x as u32, y as u32, width as u32, (r.h * self.scale) as u32];
@@ -318,7 +306,7 @@ impl Gpu {
                     + (x + i % 32) / self.scale;
                 let rgb = self.probe.get(i) & 0xffffff;
                 varied |= *first.get_or_insert(rgb) != rgb;
-                errors += usize::from(rgb != self.backing[src] & 0xffffff);
+                errors += usize::from(rgb != self.backing.read(src) & 0xffffff);
             }
         }
         q.cmd(0x107, 0, &[RESOURCE, 0], OK, 24)?;
@@ -412,18 +400,24 @@ pub fn split() -> Option<usize> {
         }
     })
 }
-fn halt(g: &mut Gpu) {
+fn halt(g: &mut Gpu) -> bool {
     LISTENING.store(false, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
     // Keep DMA storage pinned on timeout. A completed reset releases the
     // large scanout allocation before the next credential KDF.
-    if g.queue.reset().is_ok() {
-        g.backing = Vec::new();
+    let stopped = !g.quarantined && g.queue.reset().is_ok();
+    if stopped {
+        g.backing = Scanout::default();
+    } else if !g.quarantined {
+        g.quarantined = true;
+        crate::diagnostics::serial_puts("[gpu] reset uncertain; DMA retained\n");
     }
     g.blit = false;
     RECOVER.store(true, Ordering::Release);
+    stopped
 }
 pub fn paint(frame: &[u32], stride: usize, r: Rect) {
+    if !active() { return; }
     let mut slot = GPU.lock();
     if let Some(g) = slot.as_mut() {
         if let Err(e) = g.paint(frame, stride, r) {
@@ -432,14 +426,15 @@ pub fn paint(frame: &[u32], stride: usize, r: Rect) {
         }
     }
 }
-fn configure(g: &mut Gpu) -> Result<(usize, usize)> {
+fn configure(g: &mut Gpu) -> Result<Viewport> {
+    if g.quarantined { return Err("GPU DMA ownership uncertain; restart required"); }
     match g.configure() {
-        Ok(()) => {
+        Ok(viewport) => {
             LISTENING.store(true, Ordering::Release);
             fb::clear(0);
             RECOVER.store(false, Ordering::Release);
             ACTIVE.store(true, Ordering::Release);
-            Ok(g.geometry())
+            Ok(viewport)
         }
         Err(DISCONNECTED) => {
             ACTIVE.store(false, Ordering::Release);
@@ -465,26 +460,10 @@ pub fn command(args: &str) -> Result<String> {
         if !matches!(args, "on" | "extend") {
             return Err("gpu on|extend|off|left|right|1x|2x|status|clear");
         }
-        let queue = Queue::discover()?;
-        *slot = Some(Gpu {
-            probe: Dma::new(queue.function, true)?,
-            queue,
-            backing: Vec::new(),
-            width: 0,
-            height: 0,
-            head: 0,
-            scale: 1,
-            firmware_scale: 1,
-            extend: false,
-            left: false,
-            edid: false,
-            submissions: 0,
-            blit: false,
-            blits: 0,
-            enabled_heads: 0,
-        });
+        *slot = Some(Gpu::new(Queue::discover()?)?);
     }
     let g = slot.as_mut().unwrap();
+    if g.quarantined { return Err("GPU DMA ownership uncertain; restart required"); }
     match args {
         "status" => {
             return Ok(format!(
@@ -510,13 +489,12 @@ pub fn command(args: &str) -> Result<String> {
             }
             let result = g.clear_test();
             if result.is_err() {
-                halt(g)
+                halt(g);
             }
             return result;
         }
         "off" => {
-            g.blit = false;
-            halt(g);
+            if !halt(g) { return Err("GPU reset unconfirmed"); }
             return Ok("CPU firmware output".into());
         }
         "blit" if active() && g.queue.features & 1 != 0 => g.blit = true,
@@ -539,15 +517,18 @@ pub fn command(args: &str) -> Result<String> {
         }
         _ => return Err("gpu on|extend|off|left|right|1x|2x|status|clear|blit|verify|2d"),
     }
-    let size = configure(g)?;
+    let viewport = configure(g)?;
+    let size = g.geometry();
     drop(slot);
-    crate::wm::on_display_change(size.0, size.1);
+    crate::wm::on_display_change(viewport);
     Ok(format!("VirtIO desktop {}x{}", size.0, size.1))
 }
 pub fn poll() {
     if RECOVER.swap(false, Ordering::AcqRel) {
         let (w, h) = fb::dimensions();
-        crate::wm::on_display_change(w, h);
+        if let Ok(plan) = Viewport::prepare(w, h, false) {
+            crate::wm::on_display_change(plan);
+        }
     }
     let now = crate::timer::ticks();
     if !LISTENING.load(Ordering::Acquire) || now < NEXT.load(Ordering::Relaxed) {
@@ -560,20 +541,82 @@ pub fn poll() {
         g.queue.device.put(4, 1);
         let size = configure(g);
         drop(slot);
-        if let Ok((w, h)) = size {
-            crate::wm::on_display_change(w, h)
+        if let Ok(plan) = size {
+            crate::wm::on_display_change(plan)
         }
     }
 }
 /// Direct firmware UIs (including the session lock) must revoke both scanouts.
 pub(crate) fn firmware_console() {
-    if LISTENING.load(Ordering::Acquire) {
-        if let Some(g) = GPU.lock().as_mut() {
-            // Revoke scanout explicitly before reset. A reset on its own
-            // can leave the last frame visible on a disconnected presenter.
-            let _ = g.queue.cmd(0x103, 0, &[0, 0, 0, 0, g.head, 0], OK, 24);
-            halt(g);
-        }
-        poll();
+    if let Err(e) = suspend() {
+        crate::diagnostics::record(format_args!("[gpu] {e}\n"), false);
     }
+}
+
+/// Preserve only presentation policy. Even the three command, response
+/// and probe pages must lose their translations before standby.
+struct Selection {
+    identity: Identity,
+    head: u32,
+    scale: usize,
+    firmware_scale: usize,
+    extend: bool,
+    left: bool,
+    blit: bool,
+    submissions: u64,
+    blits: u64,
+}
+
+pub(crate) struct Suspended(Option<Selection>);
+
+pub(crate) fn check_suspend() -> Result<()> {
+    if GPU.lock().as_ref().is_some_and(|g| g.quarantined) {
+        return Err("GPU DMA ownership uncertain; restart required");
+    }
+    Ok(())
+}
+
+impl Suspended {
+    pub(crate) fn resume(self) -> Result<()> {
+        let Some(s) = self.0 else { return Ok(()) };
+        let viewport = {
+            let mut slot = GPU.lock();
+            if slot.is_some() { return Err("GPU already assigned"); }
+            let g = slot.insert(Gpu::new(Queue::open(s.identity)?)?);
+            g.head = s.head;
+            g.scale = s.scale;
+            g.firmware_scale = s.firmware_scale;
+            g.extend = s.extend;
+            g.left = s.left;
+            g.blit = s.blit;
+            g.submissions = s.submissions;
+            g.blits = s.blits;
+            configure(g)?
+        };
+        crate::wm::on_display_change(viewport);
+        Ok(())
+    }
+}
+
+/// Explicitly revoke the scanout before reset: a reset alone can leave
+/// the last image visible. A failed reset keeps all DMA backing pinned.
+pub(crate) fn suspend() -> Result<Suspended> {
+    let (selection, ok) = {
+        let mut slot = GPU.lock();
+        let Some(g) = slot.as_mut() else { return Ok(Suspended(None)) };
+        if g.quarantined { return Err("GPU DMA ownership uncertain; restart required"); }
+        let selection = LISTENING.load(Ordering::Acquire).then_some(Selection {
+            identity: g.queue.identity, head: g.head, scale: g.scale,
+            firmware_scale: g.firmware_scale, extend: g.extend, left: g.left,
+            blit: g.blit, submissions: g.submissions, blits: g.blits,
+        });
+        let revoked = !active() || (g.queue.identity.memory_enabled() &&
+            g.queue.cmd(0x103, 0, &[0, 0, 0, 0, g.head, 0], OK, 24).is_ok());
+        let stopped = halt(g);
+        if stopped { *slot = None; }
+        (selection, stopped && revoked)
+    };
+    poll();
+    if !ok { return Err("scanout retirement unconfirmed"); }
+    Ok(Suspended(selection))
 }

@@ -15,12 +15,16 @@ boot entry points. See [Development Guide](Development-Guide.md).
 ## How do I boot it?
 
 ```bash
-cargo build --workspace && cargo test --workspace
-./build_iso.sh
-qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -cdrom voryael.iso -boot d -serial stdio
+cargo build --workspace --locked
+cargo test --workspace --locked
+./build_iso.sh --live
+qemu-system-x86_64 -m 1024 -cpu max -nic user,model=e1000 -cdrom voryael-v0.7.1-pulsar-x86_64-live.iso -boot d -serial stdio
 ```
 
-Omitting `-display none` shows the graphical desktop. `cd kernel && make qemu`
+This boots the Live desktop with a temporary ext4 profile. To keep files
+between boots, see [Live profiles](Filesystems.md#live-profiles).
+For installation, build `./build_iso.sh` and follow the
+[blank disk example](../../README.md#install-voryael). `cd kernel && make qemu`
 (PVH direct load) boots the text shell only, because that path has no linear
 framebuffer. See [Getting Started](Getting-Started.md).
 
@@ -74,9 +78,7 @@ There is a window manager, but it is CPU-drawn, not GPU-accelerated. See
 
 ## What is the current test status?
 
-See the [Pulsar kernel matrix](../overhaul-progress.md#pulsar-kernel-checkpoints)
-for current development results. The locked workspace build passed, as did all 61 workspace tests for the
-v0.6.0 Eclipse release. The installer ISO completes a BIOS and UEFI disk
-install and the installed disk boots to the login prompt; the Live image
-reaches the graphical desktop. See
-[Status](Status.md) and [Release Notes](Release-Notes.md).
+The [development record](../filesystem-overhaul-progress.md#current-verification)
+lists the locked build, automated tests, QEMU installations, journal recovery
+and Linux interoperability checks. See [Status](Status.md) for the distinction
+between the development tree and the [published release](Release-Notes.md).

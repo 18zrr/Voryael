@@ -31,6 +31,7 @@ def exercise(disk, output, mode=None):
             vm.enter(FIRST_PASSWORD)
             wait(work, "voryael> ")
             if mode:
+                vm.keys("meta_l-ret")
                 vm.enter("display " + mode)
                 wait(work, "[display] applied " + mode, timeout=15)
             capture("desktop")

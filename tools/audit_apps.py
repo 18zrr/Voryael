@@ -10,7 +10,7 @@ import tempfile
 import tomllib
 from pathlib import Path
 
-from build_apps import LUA, NAMES, PICO, PYTHON, ROOT, WORK, build, checkout
+from build_apps import LUA, NAMES, PICO, PICO_BUILD, PYTHON, ROOT, WORK, build, checkout
 
 PINS = {
     "redox-os/ion": "e9b3ca48b7ab6444498d5c3aa902d471ce29f759",
@@ -83,7 +83,7 @@ def linked_objects():
     lua = checkout("lua/lua", LUA)
     mp = checkout("micropython/micropython", PYTHON)
     sources = {}
-    for row in json.loads((WORK / "picolibc-build/compile_commands.json").read_text()):
+    for row in json.loads((PICO_BUILD / "compile_commands.json").read_text()):
         filename = Path(row["directory"], row["file"]).resolve().relative_to(pico)
         sources.setdefault(Path(row["output"]).name, set()).add(filename)
     result = {}

@@ -6,14 +6,27 @@ dual-firmware Live ISO. See the [rebrand test record](../overhaul-progress.md).
 The [Pulsar development installer ISO](../filesystem-overhaul-progress.md#pulsar-kernel-media)
 uses Limine, BIOS boot and the FAT32 ESP. Setup moves GPT 5 (ESP) and
 GPT 6 (ext4 root) together to make room for the profiles on larger disks.
+The development installer supports 192 MiB through 2 TiB. The [blank
+check choice](../filesystem-overhaul-progress.md#installer-and-recovery-guide)
+is bound to the interrupted-copy receipt. Only successful system and profile
+readback permits publication of the first-run locator.
 The installed kernel checks both GPT copies against the selected disk capacity,
 opens the UUID-selected GPT 6 root, verifies `/etc/accounts` and authenticates
 before opening the selected profile by GPT slot and expected filesystem
 UUID. A verified `VINITEXT`/`VOOBE001` pair opens first-run setup instead
 of login. Enrollment publishes `VROOTEXT`/`VACCEXT4` before the owner's
 desktop opens. Missing or invalid records never request new credentials.
-The desktop sees that profile at `/`. The earlier v5 layout requires
-a matching older kernel or a separate copy-based migration.
+The desktop sees that profile at `/`. Live starts with an ext4 profile in
+RAM unless the operator chooses [USB persistence](Filesystems.md#live-profiles)
+or explicitly supplies a developer fixture.
+
+On the [tested development images](../visual-overhaul-progress.md#pulsar-kernel-media-checks),
+normal Live and Installer **Try Voryael** start the desktop with Terminal
+closed. Press **Super+Enter** to open it. Safe graphics keeps the firmware
+display and declines `gpu on`. Text recovery starts at the framebuffer
+console. Safe and text entries skip AP initialization even if the virtual
+machine exposes several CPUs. A normal boot can also fall back to the
+console if the initial compositor allocation fails.
 
 ## 1. QEMU PVH direct load
 

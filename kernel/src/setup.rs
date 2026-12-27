@@ -4,14 +4,11 @@ use crate::{
     block,
     keyboard::{self, Key},
 };
-use alloc::format;
-#[cfg(feature = "installed-system")]
-use alloc::{string::String, vec::Vec};
+use alloc::{format, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU16, Ordering::Relaxed};
 #[cfg(feature = "installed-system")]
 use subtle::ConstantTimeEq;
-#[cfg(feature = "ext4-qualification")]
-use voryael_fs::partition::install::Layout;
+use voryael_storage::partition::install::Layout;
 use zeroize::Zeroizing;
 #[cfg(feature = "installer-media")]
 mod deploy;
@@ -23,30 +20,30 @@ pub(crate) mod profiles;
 mod ui;
 #[cfg(feature = "installer-media")]
 pub(crate) use install::installer;
-#[cfg(all(feature = "installed-system", feature = "ext4-qualification"))]
+#[cfg(feature = "installed-system")]
 mod first_run;
 
 const ACCOUNT_LBA: u32 = 2048;
 const PENDING: &[u8; 8] = b"VOOBE001";
 const PENDING_ROOT: &[u8; 8] = b"VINITEXT";
 const ROOT_MAGIC: &[u8; 8] = b"VROOTEXT";
-#[cfg(feature = "ext4-qualification")]
 const MAGIC: &[u8; 8] = b"VACCEXT4";
-#[cfg(not(feature = "ext4-qualification"))]
-const MAGIC: &[u8; 8] = b"VACCOUNT";
 static SPANISH: AtomicBool = AtomicBool::new(false);
 static NETWORK: AtomicBool = AtomicBool::new(false);
 static SESSION: AtomicU16 = AtomicU16::new(0);
 #[cfg(feature = "installed-system")]
-static HOST: crate::sync::SpinLock<String> = crate::sync::SpinLock::new(String::new());
+static HOST: crate::sync::SpinLock<[u8; 28]> = crate::sync::SpinLock::new([0; 28]);
 #[cfg(feature = "installed-system")]
-pub(crate) fn hostname() -> String {
-    let host = HOST.lock();
-    if host.is_empty() {
-        "Voryael".into()
-    } else {
-        host.clone()
+pub(crate) fn hostname() -> impl core::ops::Deref<Target = str> {
+    struct Name([u8; 28]);
+    impl core::ops::Deref for Name {
+        type Target = str;
+        fn deref(&self) -> &str {
+            let name = core::str::from_utf8(&self.0).unwrap_or("").trim_end_matches('\0');
+            if name.is_empty() { "Voryael" } else { name }
+        }
     }
+    Name(*HOST.lock())
 }
 type Record = [u8; 512];
 type Result<T> = core::result::Result<T, &'static str>;
@@ -62,26 +59,24 @@ fn profile_uuid(record: &Record, slot: usize) -> [u8; 16] {
     record[208 + slot * 16..224 + slot * 16].try_into().unwrap()
 }
 
-#[cfg(feature = "ext4-qualification")]
 pub(crate) fn account_layout(
     sectors: usize,
     record: &Record,
-) -> core::result::Result<Layout, voryael_fs::FsError> {
+) -> core::result::Result<Layout, voryael_storage::FsError> {
     if &record[256..260] != b"SET1" {
         return Layout::new(sectors, record[104] != 0);
     }
     let dual = record[202] == 2;
     if !matches!(record[202], 1 | 2) || (&record[..8] == MAGIC && dual != (record[104] != 0)) {
-        return Err(voryael_fs::FsError::InvalidMagicNumber);
+        return Err(voryael_storage::FsError::InvalidMagicNumber);
     }
     let second = u32::from_le_bytes(record[304..308].try_into().unwrap()) as usize;
     if !dual && second != 16 {
-        return Err(voryael_fs::FsError::InvalidBlockNumber);
+        return Err(voryael_storage::FsError::InvalidBlockNumber);
     }
     Layout::with_second(sectors, second)
 }
 
-#[cfg(feature = "ext4-qualification")]
 fn publish(record: &Record) -> Result<()> {
     let mut locator = [0; 512];
     locator[..8].copy_from_slice(if &record[..8] == PENDING {
@@ -103,7 +98,7 @@ fn publish(record: &Record) -> Result<()> {
 
 fn screen(title: &str, detail: &str) {
     crate::display::gpu::firmware_console();
-    crate::diagnostics::serial_puts(&format!("{title}\n"));
+    crate::diagnostics::record(format_args!("{title}\n"), false);
     crate::framebuffer::clear(0x171527);
     crate::framebuffer::text(32, 30, title, 0xddd4ff);
     for (i, line) in detail.lines().enumerate() {
@@ -113,6 +108,7 @@ fn screen(title: &str, detail: &str) {
 fn wait_key(mut idle: impl FnMut()) -> Key {
     loop {
         idle();
+        crate::diagnostics::trace::progress();
         crate::usb::poll();
         keyboard::poll();
         while let Some(e) = keyboard::take_event() {
@@ -120,7 +116,7 @@ fn wait_key(mut idle: impl FnMut()) -> Key {
                 return e.key;
             }
         }
-        unsafe { core::arch::asm!("hlt") }
+        crate::task::park(crate::smp::idle::Reason::Input, keyboard::pending);
     }
 }
 pub(crate) fn disks() {
@@ -140,17 +136,23 @@ pub(crate) fn disks() {
 }
 
 fn digest(password: &[u8], salt: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
-    use argon2::{Algorithm, Argon2, Params, Version};
+    use argon2::{Algorithm, Argon2, Block, Params, Version};
     let params = Params::new(19 * 1024, 2, 1, Some(32)).map_err(|_| "Invalid KDF settings")?;
+    // The library's allocating entry point frees its scratch blocks without
+    // clearing them. Own the full workspace so every return wipes it before
+    // the kernel allocator can cache or reissue the mapping.
+    let mut memory = Zeroizing::new(Vec::new());
+    memory.try_reserve_exact(params.block_count()).map_err(|_| "Insufficient memory for credential hashing")?;
+    memory.resize_with(params.block_count(), Block::new);
     let mut out = Zeroizing::new([0; 32]);
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(password, salt, &mut out[..])
+        .hash_password_into_with_memory(password, salt, &mut out[..], &mut memory[..])
         .map_err(|_| "Credential hashing failed")?;
     Ok(out)
 }
 #[cfg(feature = "installed-system")]
 fn input(title: &str, hint: &str, secret: bool) -> Zeroizing<Vec<u8>> {
-    field(title, hint, secret, false).unwrap_or_default()
+    field(title, hint, secret, false).unwrap_or_else(|| incomplete("Insufficient memory for login"))
 }
 #[cfg(feature = "installed-system")]
 fn field(title: &str, hint: &str, secret: bool, cancel: bool) -> Option<Zeroizing<Vec<u8>>> {
@@ -158,8 +160,9 @@ fn field(title: &str, hint: &str, secret: bool, cancel: bool) -> Option<Zeroizin
     crate::display::gpu::firmware_console();
     fb::clear(0x171527);
     let (x, y) = crate::wm::authentication_surface(title, hint, secret, cancel);
-    crate::diagnostics::serial_puts(&format!("{title}\n"));
-    let mut value = Zeroizing::new(Vec::with_capacity(64));
+    crate::diagnostics::record(format_args!("{title}\n"), false);
+    let mut value = Zeroizing::new(Vec::new());
+    value.try_reserve_exact(64).ok()?;
     let mut reveal = false;
     let mut next_clock = 0;
     loop {
@@ -184,6 +187,9 @@ fn field(title: &str, hint: &str, secret: bool, cancel: bool) -> Option<Zeroizin
             }
             Key::F(2) if secret && !cancel => reveal = !reveal,
             Key::Backspace => {
+                if let Some(last) = value.last_mut() {
+                    zeroize::Zeroize::zeroize(last);
+                }
                 value.pop();
             }
             Key::Char(c @ 32..=126) if value.len() < 64 => value.push(c),
@@ -192,7 +198,7 @@ fn field(title: &str, hint: &str, secret: bool, cancel: bool) -> Option<Zeroizin
         fb::fill_rect(x, y, 344, 26, 0x14111f);
         let tail = &value[value.len().saturating_sub(20)..];
         if secret && !reveal {
-            fb::text(x, y, &"*".repeat(tail.len()), 0xffffff);
+            fb::text(x, y, &"********************"[..tail.len()], 0xffffff);
         } else if let Ok(s) = core::str::from_utf8(tail) {
             fb::text(x, y, s, 0xffffff);
         }
@@ -200,9 +206,11 @@ fn field(title: &str, hint: &str, secret: bool, cancel: bool) -> Option<Zeroizin
 }
 #[cfg(feature = "installed-system")]
 pub(crate) fn login() {
-    #[cfg(feature = "ext4-qualification")]
     match first_run::start() {
         Ok(true) => {
+            crate::usb::poll();
+            keyboard::flush();
+            crate::mouse::isolate();
             crate::updater::login();
             return;
         }
@@ -214,14 +222,12 @@ pub(crate) fn login() {
 }
 #[cfg(feature = "installed-system")]
 fn incomplete(reason: &str) -> ! {
-    screen(
-        "Installation incomplete",
-        &format!(
-            "{reason}\nPress Enter to restart. Use read-only diagnostics on installation media."
-        ),
-    );
+    screen("Installation incomplete", reason);
+    crate::framebuffer::text(32, 108,
+        "Press Enter to restart. Use read-only diagnostics on installation media.", 0xffffff);
     while wait_key(|| {}) != Key::Enter {}
-    crate::acpi::restart()
+    // Setup dropped its UI; a locked session has already retired touch.
+    crate::acpi::restart(None)
 }
 pub(crate) fn session_owner() -> bool {
     SESSION.load(Relaxed) == 1000
@@ -229,22 +235,40 @@ pub(crate) fn session_owner() -> bool {
 #[cfg(feature = "installed-system")]
 pub(crate) fn session_uid() -> u16 { SESSION.load(Relaxed) }
 #[cfg(feature = "installed-system")]
-pub(crate) fn lock() {
-    profiles::lock();
-    keyboard::flush();
-    crate::mouse::flush_events();
-    crate::wm::suspend_session();
-    authenticate(true);
-    crate::mouse::flush_events();
+pub(crate) fn lock(touch: &mut Option<crate::touch::Touch>) {
+    use crate::{diagnostics, display::gpu, touch::Touch};
+    // A session lock must still require credentials if a controller has
+    // failed. Rebuild only devices whose retirement was confirmed.
+    let contacts = Touch::suspend(touch);
+    let display = gpu::suspend();
+    lock_during(|| {});
+    if let Err(e) = contacts.and_then(|id| Touch::resume(touch, id)) {
+        diagnostics::record(format_args!("[lock] touch unavailable: {e}\n"), false);
+    }
+    if let Err(e) = display.and_then(|d| d.resume()) {
+        diagnostics::record(format_args!("[lock] firmware display: {e}\n"), false);
+    }
     crate::wm::invalidate();
     crate::wm::render_now();
+    diagnostics::record(format_args!("[lock] desktop restored\n"), false);
+}
+/// Discard credential material before sleeping. Keep the original account
+/// and the desktop inaccessible until it authenticates again.
+#[cfg(feature = "installed-system")]
+pub(crate) fn lock_during(wait: impl FnOnce()) {
+    profiles::lock();
+    crate::usb::poll();
+    keyboard::flush();
+    crate::mouse::isolate();
+    crate::wm::suspend_session();
+    wait();
+    authenticate(true);
 }
 #[cfg(feature = "installed-system")]
 fn load_login(record: &mut Record, _locked: bool) -> bool {
     if block::read_sector(ACCOUNT_LBA, record).is_err() {
         return false;
     }
-    #[cfg(feature = "ext4-qualification")]
     {
         if &record[..8] != ROOT_MAGIC || record[56..].iter().any(|&b| b != 0) {
             return false;
@@ -267,8 +291,10 @@ fn activate(record: &Record, slot: usize) -> Result<()> {
         .map_err(|_| "Cannot mount this private profile")?;
     SESSION.store(uid, Relaxed);
     if &record[256..260] == b"SET1" {
-        let end = 261 + usize::from(record[260].min(28));
-        *HOST.lock() = core::str::from_utf8(&record[261..end]).unwrap_or("").into();
+        let len = usize::from(record[260].min(28));
+        let mut name = [0; 28];
+        name[..len].copy_from_slice(&record[261..261 + len]);
+        *HOST.lock() = name;
         crate::rtc::configure(record[203], record[204], record[205]);
         crate::wm::setup_preferences(record, slot);
         if record[289] == 1 && !NETWORK.swap(true, Relaxed) {
@@ -277,13 +303,12 @@ fn activate(record: &Record, slot: usize) -> Result<()> {
     } else if !NETWORK.swap(true, Relaxed) {
         crate::net::init();
     }
-    keyboard::flush();
     Ok(())
 }
 #[cfg(feature = "installed-system")]
 fn authenticate(locked: bool) {
     loop {
-        let mut record = [0; 512];
+        let mut record = Zeroizing::new([0; 512]);
         if !load_login(&mut record, locked) {
             incomplete("The account record could not be verified.");
         }
@@ -303,6 +328,9 @@ fn authenticate(locked: bool) {
             language("Enter your password", "Escriba su clave"),
             true,
         );
+        // The verifier and denial screen take no input. Track physical
+        // releases without applying lock-key toggles to the next context.
+        keyboard::isolate(true);
         let slot = (0..2).find(|s| {
             let base = s * 96;
             (1..=24).contains(&name.len())
@@ -310,8 +338,9 @@ fn authenticate(locked: bool) {
                 && record[base + 16..base + 16 + name.len()] == name[..]
         });
         let base = slot.unwrap_or(0) * 96;
-        let ok = digest(&password, &record[base + 40..base + 56])
-            .is_ok_and(|hash| bool::from(hash[..].ct_eq(&record[base + 56..base + 88])));
+        let verified = digest(&password, &record[base + 40..base + 56])
+            .map(|hash| bool::from(hash[..].ct_eq(&record[base + 56..base + 88])));
+        let ok = verified == Ok(true);
         if let Some(s) = slot.filter(|_| ok) {
             if (locked && SESSION.load(Relaxed) == 1000 + s as u16)
                 || (!locked && activate(&record, s).is_ok())
@@ -321,16 +350,26 @@ fn authenticate(locked: bool) {
                     Err(e) => crate::notifications::post("Settings", e),
                     _ => {}
                 }
+                crate::usb::poll();
                 keyboard::flush();
+                crate::mouse::isolate();
                 return;
             }
         }
-        screen("Login denied", "Try again");
+        drop(password);
+        drop(name);
+        drop(record);
+        if let Err(e) = verified {
+            crate::diagnostics::record(format_args!("[login] {e}\n"), false);
+        }
+        screen("Login denied", verified.err().unwrap_or("Try again"));
         let start = crate::timer::ticks();
         while crate::timer::ticks() - start < 100 {
-            unsafe {
-                core::arch::asm!("hlt");
-            }
+            crate::usb::poll();
+            crate::diagnostics::trace::progress();
+            crate::task::idle_until_event(|| crate::timer::ticks() - start >= 100);
         }
+        crate::usb::poll();
+        keyboard::flush();
     }
 }

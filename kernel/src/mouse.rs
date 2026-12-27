@@ -2,9 +2,11 @@
 //!
 //! The 8042 controller is programmed for a three-byte stream and upgraded to
 //! four-byte IntelliMouse packets when the device supports a wheel or the two
-//! extra side buttons. USB reports are fed in by the UHCI driver. Both paths
+//! extra side buttons. USB reports are fed in by the UHCI and xHCI drivers. All paths
 //! push into one queue that the window manager drains from the shell task.
 
+mod buttons;
+use buttons::Buttons;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::io::{inb, outb};
@@ -43,6 +45,7 @@ pub const BUTTON_BACK: u8 = 8;
 pub const BUTTON_FORWARD: u8 = 16;
 
 const QUEUE_CAPACITY: usize = 128;
+const PS2: usize = crate::usb::MAX_DEVICES + crate::xhci::SLOTS;
 const DEFAULT_WIDTH: i32 = 1024;
 const DEFAULT_HEIGHT: i32 = 768;
 
@@ -60,13 +63,14 @@ struct Mouse {
     usb: bool,
     packet: [u8; 4],
     packet_index: usize,
+    inherited_packet: bool,
     wheel: bool,
     explorer: bool,
     x: i32,
     y: i32,
     width: i32,
     height: i32,
-    buttons: u8,
+    buttons: Buttons<{ PS2 + 1 }>,
     events: [MouseEvent; QUEUE_CAPACITY],
     head: usize,
     tail: usize,
@@ -79,13 +83,14 @@ impl Mouse {
             usb: false,
             packet: [0; 4],
             packet_index: 0,
+            inherited_packet: false,
             wheel: false,
             explorer: false,
             x: DEFAULT_WIDTH / 2,
             y: DEFAULT_HEIGHT / 2,
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
-            buttons: 0,
+            buttons: Buttons::new(),
             events: [MouseEvent {
                 kind: EVENT_MOVE,
                 button: 0,
@@ -152,6 +157,7 @@ impl Mouse {
             return;
         }
         self.packet_index = 0;
+        let inherited = core::mem::take(&mut self.inherited_packet);
 
         let flags = self.packet[0];
         if flags & 0xC0 != 0 {
@@ -176,20 +182,21 @@ impl Mouse {
                 scroll = extra as i8 as i32;
             }
         }
+        if inherited {
+            self.buttons.report(PS2, buttons, true);
+            return;
+        }
         // PS/2 reports positive Y upwards; the screen grows downwards.
-        self.apply(buttons, dx, -dy, -scroll, 0);
+        self.apply(PS2, buttons, dx, -dy, -scroll, 0);
     }
 
     /// Apply a decoded report. USB HID and PS/2 share the button-bit layout,
     /// but USB reports positive Y downwards.
-    fn apply(&mut self, buttons: u8, dx: i32, dy: i32, wheel: i32, pan: i32) {
+    fn apply(&mut self, device: usize, buttons: u8, dx: i32, dy: i32, wheel: i32, pan: i32) {
+        let (pressed, released) = self.buttons.report(device, buttons, false);
         self.x = self.x.saturating_add(dx);
         self.y = self.y.saturating_add(dy);
         self.clamp();
-
-        let pressed = buttons & !self.buttons;
-        let released = self.buttons & !buttons;
-        self.buttons = buttons;
 
         if dx != 0 || dy != 0 || pressed != 0 || released != 0 {
             self.push(EVENT_MOVE, 0, 0);
@@ -361,7 +368,8 @@ pub fn init() -> bool {
     mouse.wheel = wheel;
     mouse.explorer = explorer;
     mouse.packet_index = 0;
-    mouse.buttons = 0;
+    mouse.inherited_packet = false;
+    mouse.buttons = Buttons::new();
     crate::diagnostics::serial_puts("[mouse] ");
     crate::diagnostics::serial_puts(describe(&mouse));
     crate::diagnostics::serial_puts("\n");
@@ -394,7 +402,7 @@ pub fn position() -> (i32, i32) {
 
 /// Current button mask (left 1, right 2, middle 4, back 8, forward 16).
 pub fn buttons() -> u8 {
-    crate::interrupt::without_interrupts(|| MOUSE.lock().buttons)
+    crate::interrupt::without_interrupts(|| MOUSE.lock().buttons.visible)
 }
 
 /// Whether any pointing device (PS/2 or USB) was detected.
@@ -436,23 +444,33 @@ pub fn source() -> &'static str {
 }
 
 /// Feed a HID boot-mouse report (`buttons`, dx, dy, optional wheel).
-pub fn usb_report(report: &[u8], length: usize) {
+pub fn usb_report(index: usize, report: &[u8], length: usize) {
     if length < 3 || report.len() < 3 {
         return;
     }
     let buttons = report[0] & 0x1F;
     let wheel = report.get(3).filter(|_| length >= 4).map_or(0, |b| *b as i8 as i32);
-    usb_input(buttons, report[1] as i8 as i32, report[2] as i8 as i32, wheel, 0);
+    usb_input(index, buttons, report[1] as i8 as i32, report[2] as i8 as i32, wheel, 0);
 }
 
 /// Feed an already-decoded HID report. `buttons` uses the same bit order as
 /// `BUTTON_LEFT` through `BUTTON_FORWARD`; `dx`/`dy` are screen deltas.
-pub fn usb_input(buttons: u8, dx: i32, dy: i32, wheel: i32, pan: i32) {
+pub fn usb_input(index: usize, buttons: u8, dx: i32, dy: i32, wheel: i32, pan: i32) {
     crate::interrupt::without_interrupts(|| {
         let mut mouse = MOUSE.lock();
         mouse.usb = true;
-        mouse.apply(buttons & 0x1F, dx, dy, wheel, pan);
+        mouse.apply(index, buttons & 0x1F, dx, dy, wheel, pan);
     });
+}
+
+pub(crate) fn usb_disconnected(index: usize) {
+    MOUSE.with_irqs_masked(|mouse| mouse.apply(index, 0, 0, 0, 0, 0));
+}
+
+/// Check for queued input during the final masked readiness check.
+#[cfg(feature = "accounts")]
+pub(crate) fn pending() -> bool {
+    MOUSE.with_irqs_masked(|mouse| mouse.head != mouse.tail)
 }
 
 /// Remove the next queued event.
@@ -468,11 +486,13 @@ pub fn take_event() -> Option<MouseEvent> {
     })
 }
 
-/// Discard queued input (used while a modal surface owns the screen).
-pub fn flush_events() {
-    crate::interrupt::without_interrupts(|| {
-        let mut mouse = MOUSE.lock();
+/// A press from a prior session must not finish a click or drag on the
+/// next surface. A fresh press is accepted after its physical release.
+pub(crate) fn isolate() {
+    MOUSE.with_irqs_masked(|mouse| {
         mouse.head = mouse.tail;
+        mouse.inherited_packet = mouse.packet_index != 0;
+        mouse.buttons.isolate();
     });
 }
 

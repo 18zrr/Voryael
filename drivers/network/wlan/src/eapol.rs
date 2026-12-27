@@ -5,6 +5,8 @@ use crate::Mac;
 use crate::crypto::{self, min_max};
 use crate::ie::{self, Akm, Cipher};
 use alloc::vec::Vec;
+use arrayvec::ArrayVec;
+use zeroize::Zeroizing;
 
 pub const KI_TYPE_MASK: u16 = 0x0007;
 pub const KI_PAIRWISE: u16 = 1 << 3;
@@ -53,16 +55,21 @@ impl KeyFrame {
             iv: b[49..65].try_into().unwrap(),
             rsc: b[65..73].try_into().unwrap(),
             mic: b[MIC_OFF..MIC_OFF + MIC_LEN].try_into().unwrap(),
-            data: b[99..99 + dlen].to_vec(),
+            data: crate::frame::copy_bytes(&b[99..99 + dlen])?,
         })
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        let body = 95 + self.data.len();
-        let mut b = Vec::with_capacity(4 + body);
+    pub fn encode(&self) -> Option<Vec<u8>> {
+        self.encode_with(&self.data)
+    }
+
+    fn encode_with(&self, data: &[u8]) -> Option<Vec<u8>> {
+        let body = u16::try_from(95usize.checked_add(data.len())?).ok()?;
+        let mut b = Vec::new();
+        b.try_reserve_exact(4 + usize::from(body)).ok()?;
         b.push(self.eapol_version.max(1));
         b.push(3);
-        b.extend_from_slice(&(body as u16).to_be_bytes());
+        b.extend_from_slice(&body.to_be_bytes());
         b.push(2);
         b.extend_from_slice(&self.info.to_be_bytes());
         b.extend_from_slice(&self.key_len.to_be_bytes());
@@ -72,25 +79,27 @@ impl KeyFrame {
         b.extend_from_slice(&self.rsc);
         b.extend_from_slice(&[0; 8]);
         b.extend_from_slice(&self.mic);
-        b.extend_from_slice(&(self.data.len() as u16).to_be_bytes());
-        b.extend_from_slice(&self.data);
-        b
+        b.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        b.extend_from_slice(data);
+        Some(b)
     }
 }
+
+/// On early driver return every unconsumed key still has a wiping owner.
+pub type Key = Zeroizing<ArrayVec<u8, 32>>;
 
 /// Pairwise transient key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ptk {
-    pub kck: Vec<u8>,
-    pub kek: Vec<u8>,
-    pub tk: Vec<u8>,
+    pub kck: [u8; 16],
+    pub kek: [u8; 16],
+    pub tk: Key,
 }
 impl Drop for Ptk {
     fn drop(&mut self) {
         use zeroize::Zeroize;
         self.kck.zeroize();
         self.kek.zeroize();
-        self.tk.zeroize();
     }
 }
 
@@ -103,27 +112,27 @@ pub fn descriptor_version(akm: Akm) -> u16 {
     }
 }
 
-/// Raw PTK bytes (KCK || KEK || TK || extra) of `len` bytes.
-pub fn ptk_bytes(
+/// Raw PTK bytes (KCK || KEK || TK || extra) in the caller's workspace.
+fn ptk_bytes(
     akm: Akm,
     pmk: &[u8],
     aa: &Mac,
     spa: &Mac,
     anonce: &[u8; 32],
     snonce: &[u8; 32],
-    len: usize,
-) -> Vec<u8> {
+    out: &mut [u8],
+) {
     let (a1, a2) = min_max(aa, spa);
     let (n1, n2) = min_max(anonce, snonce);
-    let mut ctx = Vec::with_capacity(76);
-    ctx.extend_from_slice(a1);
-    ctx.extend_from_slice(a2);
-    ctx.extend_from_slice(n1);
-    ctx.extend_from_slice(n2);
+    let mut ctx = [0; 76];
+    ctx[..6].copy_from_slice(a1);
+    ctx[6..12].copy_from_slice(a2);
+    ctx[12..44].copy_from_slice(n1);
+    ctx[44..].copy_from_slice(n2);
     if akm.sha256() {
-        crypto::kdf_sha256(pmk, b"Pairwise key expansion", &ctx, len * 8)
+        crypto::kdf_sha256(pmk, b"Pairwise key expansion", &ctx, out)
     } else {
-        crypto::prf_sha1(pmk, b"Pairwise key expansion", &ctx, len)
+        crypto::prf_sha1(pmk, b"Pairwise key expansion", &ctx, out)
     }
 }
 
@@ -136,11 +145,13 @@ pub fn derive_ptk(
     anonce: &[u8; 32],
     snonce: &[u8; 32],
 ) -> Ptk {
-    let raw = ptk_bytes(akm, pmk, aa, spa, anonce, snonce, 32 + cipher.key_len());
+    let mut workspace = Zeroizing::new([0; 64]);
+    let raw = &mut workspace[..32 + cipher.key_len()];
+    ptk_bytes(akm, pmk, aa, spa, anonce, snonce, raw);
     Ptk {
-        kck: raw[..16].to_vec(),
-        kek: raw[16..32].to_vec(),
-        tk: raw[32..].to_vec(),
+        kck: raw[..16].try_into().unwrap(),
+        kek: raw[16..32].try_into().unwrap(),
+        tk: Zeroizing::new(ArrayVec::try_from(&raw[32..]).unwrap()),
     }
 }
 
@@ -156,20 +167,21 @@ pub fn mic(akm: Akm, kck: &[u8], frame: &[u8]) -> [u8; 16] {
     out
 }
 
-fn sign(akm: Akm, kck: &[u8], k: &KeyFrame) -> Vec<u8> {
-    let mut k = k.clone();
-    k.mic = [0; 16];
-    let mut b = k.encode();
+fn sign(akm: Akm, kck: &[u8], k: &KeyFrame, data: &[u8]) -> Option<Vec<u8>> {
+    let mut b = k.encode_with(data)?;
+    b[MIC_OFF..MIC_OFF + MIC_LEN].fill(0);
     let m = mic(akm, kck, &b);
     b[MIC_OFF..MIC_OFF + MIC_LEN].copy_from_slice(&m);
-    b
+    Some(b)
 }
 
 fn verify(akm: Akm, kck: &[u8], raw: &[u8]) -> bool {
     if raw.len() < MIC_OFF + MIC_LEN {
         return false;
     }
-    let mut z = raw.to_vec();
+    let Some(mut z) = crate::frame::copy_bytes(raw) else {
+        return false;
+    };
     z[MIC_OFF..MIC_OFF + MIC_LEN].fill(0);
     let expect = mic(akm, kck, &z);
     crypto::ct_eq(&expect, &raw[MIC_OFF..MIC_OFF + MIC_LEN])
@@ -182,18 +194,21 @@ pub const KDE_IGTK: u8 = 9;
 
 /// Pad and wrap key data with the KEK.
 pub fn wrap_key_data(kek: &[u8], data: &[u8]) -> Option<Vec<u8>> {
-    let mut d = data.to_vec();
+    let mut d = Zeroizing::new(Vec::new());
+    d.try_reserve_exact(data.len().checked_add(8)?.max(16))
+        .ok()?;
+    d.extend_from_slice(data);
     if d.len() < 16 || d.len() % 8 != 0 {
         d.push(0xDD);
         while d.len() < 16 || d.len() % 8 != 0 {
             d.push(0);
         }
     }
-    crypto::aes_wrap(&kek[..16].try_into().ok()?, &d)
+    crypto::aes_wrap(kek.get(..16)?.try_into().ok()?, &d)
 }
 
 pub fn unwrap_key_data(kek: &[u8], data: &[u8]) -> Option<Vec<u8>> {
-    crypto::aes_unwrap(&kek[..16].try_into().ok()?, data)
+    crypto::aes_unwrap(kek.get(..16)?.try_into().ok()?, data)
 }
 
 /// Find a KDE of `kind` in (decrypted) key data.
@@ -204,10 +219,14 @@ pub fn find_kde(data: &[u8], kind: u8) -> Option<&[u8]> {
     })
 }
 
-pub fn kde(kind: u8, body: &[u8]) -> Vec<u8> {
-    let mut v = alloc::vec![0xDD, (4 + body.len()) as u8, 0x00, 0x0F, 0xAC, kind];
+/// Build one key data element without truncating its one-octet length.
+pub fn kde(kind: u8, body: &[u8]) -> Option<Vec<u8>> {
+    let len = u8::try_from(body.len().checked_add(4)?).ok()?;
+    let mut v = Vec::new();
+    v.try_reserve_exact(2 + usize::from(len)).ok()?;
+    v.extend_from_slice(&[0xDD, len, 0x00, 0x0F, 0xAC, kind]);
     v.extend_from_slice(body);
-    v
+    Some(v)
 }
 
 /// What the supplicant wants the driver to do.
@@ -217,23 +236,26 @@ pub enum Action {
     Send(Vec<u8>),
     InstallPairwise {
         cipher: Cipher,
-        key: Vec<u8>,
+        key: Key,
     },
     InstallGroup {
         idx: u8,
         cipher: Cipher,
-        key: Vec<u8>,
+        key: Key,
         rsc: [u8; 8],
     },
     InstallIgtk {
         idx: u16,
-        key: Vec<u8>,
+        key: Key,
         ipn: [u8; 6],
     },
     /// The 4-way handshake finished; the port is open.
     Connected,
     Failed(&'static str),
 }
+
+/// The largest batch is message 4, PTK, GTK, IGTK and port authorization.
+pub type Actions = ArrayVec<Action, 5>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -246,7 +268,7 @@ pub struct Supplicant {
     pub akm: Akm,
     pub pairwise: Cipher,
     pub group: Cipher,
-    pmk: Vec<u8>,
+    pmk: [u8; 32],
     aa: Mac,
     spa: Mac,
     /// Our RSN element as sent in the association request.
@@ -274,7 +296,7 @@ impl Supplicant {
         akm: Akm,
         pairwise: Cipher,
         group: Cipher,
-        pmk: &[u8],
+        pmk: &[u8; 32],
         aa: Mac,
         spa: Mac,
         own_rsne: Vec<u8>,
@@ -287,7 +309,7 @@ impl Supplicant {
             akm,
             pairwise,
             group,
-            pmk: pmk.to_vec(),
+            pmk: *pmk,
             aa,
             spa,
             own_rsne,
@@ -308,17 +330,16 @@ impl Supplicant {
         descriptor_version(self.akm)
     }
 
-    fn reply(&self, k: &KeyFrame, info: u16, nonce: [u8; 32], data: Vec<u8>) -> Vec<u8> {
+    fn reply(&self, k: &KeyFrame, info: u16, nonce: [u8; 32], data: &[u8]) -> Option<Vec<u8>> {
         let f = KeyFrame {
             eapol_version: k.eapol_version,
             info: self.version() | info | KI_MIC,
             key_len: 0,
             replay: k.replay,
             nonce,
-            data,
             ..Default::default()
         };
-        sign(self.akm, &self.ptk.as_ref().unwrap().kck, &f)
+        sign(self.akm, &self.ptk.as_ref()?.kck, &f, data)
     }
 
     fn replay_ok(&self, r: &[u8; 8]) -> bool {
@@ -326,7 +347,7 @@ impl Supplicant {
             .is_none_or(|l| u64::from_be_bytes(*r) > u64::from_be_bytes(l))
     }
 
-    fn install_group(&self, data: &[u8], out: &mut Vec<Action>, rsc: [u8; 8]) -> bool {
+    fn install_group(&self, data: &[u8], out: &mut Actions, rsc: [u8; 8]) -> bool {
         let Some(g) = find_kde(data, KDE_GTK) else {
             return false;
         };
@@ -336,7 +357,7 @@ impl Supplicant {
         out.push(Action::InstallGroup {
             idx: g[0] & 3,
             cipher: self.group,
-            key: g[2..].to_vec(),
+            key: Zeroizing::new(ArrayVec::try_from(&g[2..]).unwrap()),
             rsc,
         });
         if let Some(i) = find_kde(data, KDE_IGTK)
@@ -347,7 +368,7 @@ impl Supplicant {
             ipn.copy_from_slice(&i[2..8]);
             out.push(Action::InstallIgtk {
                 idx: u16::from_le_bytes([i[0], i[1]]),
-                key: i[8..].to_vec(),
+                key: Zeroizing::new(ArrayVec::try_from(&i[8..]).unwrap()),
                 ipn,
             });
         }
@@ -355,11 +376,13 @@ impl Supplicant {
     }
 
     /// Process a received EAPOL frame.
-    pub fn rx(&mut self, raw: &[u8]) -> Vec<Action> {
-        let mut out = Vec::new();
+    pub fn rx(&mut self, raw: &[u8]) -> Actions {
+        let mut out = Actions::new();
         let Some(k) = KeyFrame::parse(raw) else {
             return out;
         };
+        // Exclude any Ethernet padding beyond the declared EAPOL length.
+        let raw = &raw[..99 + k.data.len()];
         if k.info & (KI_ERROR | KI_REQUEST) != 0
             || k.info & KI_ACK == 0
             || k.info & KI_TYPE_MASK != self.version()
@@ -385,8 +408,11 @@ impl Supplicant {
                     &k.nonce,
                     &self.snonce,
                 ));
+                let Some(msg2) = self.reply(&k, KI_PAIRWISE, self.snonce, &self.own_rsne) else {
+                    out.push(Action::Failed("cannot allocate message 2"));
+                    return out;
+                };
                 self.last_replay = Some(k.replay);
-                let msg2 = self.reply(&k, KI_PAIRWISE, self.snonce, self.own_rsne.clone());
                 out.push(Action::Send(msg2));
                 self.state = State::WaitMsg3;
                 return out;
@@ -417,16 +443,21 @@ impl Supplicant {
                 out.push(Action::Failed("RSN element mismatch in message 3"));
                 return out;
             }
-            self.last_replay = Some(k.replay);
-            let msg4 = self.reply(&k, KI_PAIRWISE | KI_SECURE, [0; 32], Vec::new());
+            let Some(msg4) = self.reply(&k, KI_PAIRWISE | KI_SECURE, [0; 32], &[]) else {
+                out.push(Action::Failed("cannot allocate message 4"));
+                return out;
+            };
             out.push(Action::Send(msg4));
             out.push(Action::InstallPairwise {
                 cipher: self.pairwise,
                 key: ptk.tk.clone(),
             });
             if !self.install_group(&data, &mut out, k.rsc) {
-                return alloc::vec![Action::Failed("invalid group key")];
+                out.clear();
+                out.push(Action::Failed("invalid group key"));
+                return out;
             }
+            self.last_replay = Some(k.replay);
             self.state = State::Done;
             out.push(Action::Connected);
             return out;
@@ -445,9 +476,13 @@ impl Supplicant {
         let Some(data) = unwrap_key_data(&ptk.kek, &k.data).map(zeroize::Zeroizing::new) else {
             return out;
         };
-        self.last_replay = Some(k.replay);
         if self.install_group(&data, &mut out, k.rsc) {
-            let reply = self.reply(&k, KI_SECURE, [0; 32], Vec::new());
+            let Some(reply) = self.reply(&k, KI_SECURE, [0; 32], &[]) else {
+                out.clear();
+                out.push(Action::Failed("cannot allocate group reply"));
+                return out;
+            };
+            self.last_replay = Some(k.replay);
             out.insert(0, Action::Send(reply));
         }
         out
@@ -511,6 +546,7 @@ pub(crate) mod tests {
                 ..Default::default()
             }
             .encode()
+            .unwrap()
         }
 
         /// Returns message 3 if message 2 checks out.
@@ -531,10 +567,10 @@ pub(crate) mod tests {
             let mut data = self.rsne.clone();
             let mut g = alloc::vec![1u8, 0];
             g.extend_from_slice(&self.gtk);
-            data.extend_from_slice(&kde(KDE_GTK, &g));
+            data.extend_from_slice(&kde(KDE_GTK, &g)?);
             let mut i = alloc::vec![4u8, 0, 0, 0, 0, 0, 0, 0];
             i.extend_from_slice(&self.igtk);
-            data.extend_from_slice(&kde(KDE_IGTK, &i));
+            data.extend_from_slice(&kde(KDE_IGTK, &i)?);
             self.replay += 1;
             let f = KeyFrame {
                 eapol_version: 2,
@@ -551,7 +587,7 @@ pub(crate) mod tests {
                 data: wrap_key_data(&ptk.kek, &data)?,
                 ..Default::default()
             };
-            let out = sign(self.akm, &ptk.kck, &f);
+            let out = sign(self.akm, &ptk.kck, &f, &f.data)?;
             self.ptk = Some(ptk);
             Some(out)
         }
@@ -570,13 +606,13 @@ pub(crate) mod tests {
                 info: descriptor_version(self.akm) | KI_ACK | KI_MIC | KI_SECURE | KI_ENC_DATA,
                 key_len: 16,
                 replay: self.replay.to_be_bytes(),
-                data: wrap_key_data(&ptk.kek, &kde(KDE_GTK, &g)).unwrap(),
+                data: wrap_key_data(&ptk.kek, &kde(KDE_GTK, &g).unwrap()).unwrap(),
                 ..Default::default()
             };
-            sign(self.akm, &ptk.kck, &f)
+            sign(self.akm, &ptk.kck, &f, &f.data).unwrap()
         }
 
-        pub fn tk(&self) -> Vec<u8> {
+        pub fn tk(&self) -> Key {
             self.ptk.as_ref().unwrap().tk.clone()
         }
     }
@@ -591,9 +627,10 @@ pub(crate) mod tests {
             group_mgmt: Some(Cipher::BipCmac128),
         }
         .element()
+        .unwrap()
     }
 
-    pub fn run(akm: Akm, sta_pmk: &[u8], ap_pmk: &[u8]) -> Result<Vec<Action>, &'static str> {
+    pub fn run(akm: Akm, sta_pmk: &[u8; 32], ap_pmk: &[u8]) -> Result<Actions, &'static str> {
         let ap_rsne = rsne(akm);
         let mut ap = Authenticator::new(akm, ap_pmk, ap_rsne.clone());
         let mut r = rng();
@@ -630,7 +667,7 @@ pub(crate) mod tests {
         assert!(matches!(g.first(), Some(Action::Send(_))));
         assert!(
             g.iter().any(
-                |a| matches!(a, Action::InstallGroup { idx: 2, key, .. } if key == &[0x42; 16])
+                |a| matches!(a, Action::InstallGroup { idx: 2, key, .. } if key.as_slice() == [0x42; 16])
             )
         );
         Ok(a3)
@@ -659,7 +696,8 @@ pub(crate) mod tests {
         let Action::Send(m2) = &actions[0] else {
             panic!()
         };
-        let m3 = ap.msg3(m2).unwrap();
+        let mut m3 = ap.msg3(m2).unwrap();
+        m3.extend_from_slice(&[0; 12]); // outside the authenticated frame length
         assert!(sta.rx(&m3).contains(&Action::Connected));
         assert!(sta.rx(&m3).is_empty());
         let rekey = ap.group_msg1([0x42; 16]);
@@ -673,7 +711,7 @@ pub(crate) mod tests {
         let a = run(Akm::Psk, &pmk, &pmk).unwrap();
         assert!(
             a.iter().any(
-                |x| matches!(x, Action::InstallGroup { idx: 1, key, .. } if key == &[0x77; 16])
+                |x| matches!(x, Action::InstallGroup { idx: 1, key, .. } if key.as_slice() == [0x77; 16])
             )
         );
         assert!(
@@ -714,7 +752,8 @@ pub(crate) mod tests {
         let sn: [u8; 32] = h("404b012ffb43ed0fb43ea1f287c91f2506d21b4a92d74b5ea50c943350ce8671")
             .try_into()
             .unwrap();
-        let raw = ptk_bytes(Akm::Sae, &pmk, &aa, &spa, &an, &sn, 16 + 16 + 16 + 32);
+        let mut raw = [0; 16 + 16 + 16 + 32];
+        ptk_bytes(Akm::Sae, &pmk, &aa, &spa, &an, &sn, &mut raw);
         assert_eq!(raw[..16].to_vec(), h("cd7b9e7555362df0b63568484a8112f5"));
         assert_eq!(raw[16..32].to_vec(), h("99cad3588da0f1e63fd190191039bb4b"));
         assert_eq!(raw[32..48].to_vec(), h("9e2e9377e7532e737a1bc250fe194a03"));
@@ -735,6 +774,11 @@ pub(crate) mod tests {
             data: alloc::vec![1, 2, 3],
             ..Default::default()
         };
-        assert_eq!(KeyFrame::parse(&k.encode()).unwrap(), k);
+        assert_eq!(KeyFrame::parse(&k.encode().unwrap()).unwrap(), k);
+        let mut k = k;
+        k.data.resize(usize::from(u16::MAX) - 95, 0);
+        assert_eq!(KeyFrame::parse(&k.encode().unwrap()).unwrap(), k);
+        k.data.push(1);
+        assert!(k.encode().is_none());
     }
 }

@@ -175,6 +175,9 @@ name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "ash"
@@ -1380,6 +1383,9 @@ dependencies = [
 [[package]]
 name = "filemanager"
 version = "0.1.0"
+dependencies = [
+ "voryael-storage",
+]
 
 [[package]]
 name = "filetime"
@@ -4611,6 +4617,9 @@ dependencies = [
 [[package]]
 name = "terminal"
 version = "0.1.0"
+dependencies = [
+ "filemanager",
+]
 
 [[package]]
 name = "text-size"
@@ -4793,6 +4802,12 @@ checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
 ]
+
+[[package]]
+name = "triomphe"
+version = "0.1.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d15f4f5898bcfc5d8a8e45ed30b2f108d710c1a2e5489dbf80e078f707181bc"
 
 [[package]]
 name = "typed-index-collections"
@@ -4983,21 +4998,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "voryael-fs"
-version = "0.1.0"
-dependencies = [
- "sha2 0.11.3",
- "spinning_top",
- "voryael-ext4",
-]
-
-[[package]]
 name = "voryael-hid"
 version = "0.1.0"
 
 [[package]]
 name = "voryael-install-ui"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "slint",
  "slint-build",
@@ -5005,21 +5011,35 @@ dependencies = [
 
 [[package]]
 name = "voryael-kernel"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "argon2",
+ "arrayvec",
  "chacha20",
+ "chacha20poly1305",
  "linked_list_allocator",
+ "sha2 0.11.3",
  "smoltcp",
  "subtle",
+ "triomphe",
  "voryael-elf",
- "voryael-fs",
  "voryael-hid",
  "voryael-install-ui",
+ "voryael-storage",
  "voryael-ui",
  "voryael-update",
  "wlan",
  "zeroize",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "voryael-storage"
+version = "0.1.0"
+dependencies = [
+ "spinning_top",
+ "triomphe",
+ "voryael-ext4",
 ]
 
 [[package]]
@@ -5028,7 +5048,7 @@ version = "0.1.0"
 
 [[package]]
 name = "voryael-update"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "ed25519-dalek",
  "sha2 0.11.3",
@@ -5602,6 +5622,7 @@ version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
  "aes-kw 0.2.1",
+ "arrayvec",
  "chacha20poly1305",
  "cmac",
  "hkdf",

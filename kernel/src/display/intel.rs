@@ -44,7 +44,7 @@ impl Driver {
         if base == 0 || base % (16 << 20) != 0 || base >= 1 << 48 {
             return Err("invalid GTTMMADR");
         }
-        let page = |off| unsafe { pci::device::map(base + off, 4096) };
+        let page = |off| unsafe { pci::device::map(pci::aperture::Owner::IntelDisplay, base + off, 4096) };
         Ok(Self {
             commands: Dma::new(pci::device::Function(0, 2, 0), false)?,
             target: Dma::new(pci::device::Function(0, 2, 0), false)?,

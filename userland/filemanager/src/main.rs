@@ -1,12 +1,18 @@
 //! Main entry point for the File Manager application.
 //!
-//! The library is `no_std`; this host-side harness is a demo front-end that
-//! will be replaced by the Voryael UI shell when kernel integration lands.
+//! The standalone harness only uses an isolated RAM profile. Explorer uses
+//! the active account mount in the graphical kernel.
 
 use filemanager::FileManager;
 
 fn main() {
-    let _fm = FileManager::new();
-    println!("File Manager for Voryael");
-    println!("Usage: filemgr [command] [arguments]");
+    let fm = FileManager::new();
+    let entries = fm
+        .list_directory("/")
+        .expect("cannot open temporary profile");
+    println!(
+        "Voryael File Manager: temporary ext4 profile, {} entries",
+        entries.len()
+    );
+    fm.finish().expect("cannot close temporary profile");
 }
